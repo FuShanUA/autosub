@@ -1,0 +1,257 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+AUTOSUB_DIR = os.path.dirname(CURRENT_DIR)
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(AUTOSUB_DIR)))
+for path in (PROJECT_ROOT, AUTOSUB_DIR, CURRENT_DIR):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+try:
+    from Library.Tools.autosub import smart_translate
+    from Library.Tools.hardsubber import srt_to_ass
+except ModuleNotFoundError:  # flat checkout layout
+    import smart_translate
+    import srt_to_ass
+
+
+def _blocks(n, step=6.0):
+    out = []
+    for i in range(1, n + 1):
+        out.append({
+            "index": str(i),
+            "time": "",
+            "start": (i - 1) * step,
+            "end": i * step,
+            "lines": [f"line {i}"],
+        })
+    return out
+
+
+class FakeNotesClient:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = 0
+
+    def generate_content(self, prompt, **kwargs):
+        self.calls += 1
+        return json.dumps(self.payload)
+
+
+class DetectAnnotationTermsTests(unittest.TestCase):
+    def setUp(self):
+        self.blocks = _blocks(8)
+        self.source_lines = {b["index"]: f"source {b['index']}" for b in self.blocks}
+
+    def test_dedupes_repeated_terms_and_keeps_first_occurrence(self):
+        client = FakeNotesClient([
+            {"index": 1, "term": "Palantir", "note": "美国一家做政府数据分析的公司", "kind": "proper_noun"},
+            {"index": 5, "term": "palantir", "note": "重复出现不应再注释", "kind": "proper_noun"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="rich",
+        )
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["start"], 0.0)
+
+    def test_truncates_overlong_notes(self):
+        client = FakeNotesClient([
+            {"index": 2, "term": "FDE", "note": "x" * 80, "kind": "concept"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="rich",
+        )
+        self.assertEqual(len(notes), 1)
+        self.assertLessEqual(len(notes[0]["note"]), smart_translate.NOTES_MAX_NOTE_CHARS)
+
+    def test_min_gap_drops_back_to_back_notes_on_standard(self):
+        client = FakeNotesClient([
+            {"index": 1, "term": "A", "note": "甲", "kind": "concept"},
+            {"index": 2, "term": "B", "note": "乙", "kind": "concept"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="standard",
+        )
+        self.assertEqual([n["term"] for n in notes], ["A"])
+
+    def test_invalid_records_are_skipped(self):
+        client = FakeNotesClient([
+            {"index": 99, "term": "Ghost", "note": "不存在的块", "kind": "concept"},
+            {"index": 3, "term": "", "note": "没有词", "kind": "concept"},
+            {"index": 4, "term": "CTOL", "note": "一种巡航起降构型", "kind": "concept"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="rich",
+        )
+        self.assertEqual([n["term"] for n in notes], ["CTOL"])
+
+    def test_off_level_is_not_a_budget(self):
+        self.assertNotIn("off", smart_translate.NOTES_BUDGETS)
+
+
+class WriteAnnotationOutputsTests(unittest.TestCase):
+    def test_writes_json_and_timed_srt_with_min_display(self):
+        notes = [{"index": "1", "start": 3.0, "end": 4.0, "term": "FDE",
+                  "note": "常驻客户现场的工程师", "kind": "concept"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "video")
+            srt_path = smart_translate.write_annotation_outputs(notes, base)
+            self.assertTrue(srt_path.endswith(".notes.srt"))
+            with open(srt_path, encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn("FDE：常驻客户现场的工程师", content)
+            self.assertIn("00:00:03,000 --> 00:00:05,500", content)
+            with open(base + ".annotations.json", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)[0]["term"], "FDE")
+
+    def test_empty_notes_write_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "video")
+            self.assertIsNone(smart_translate.write_annotation_outputs([], base))
+            self.assertFalse(os.path.exists(base + ".notes.srt"))
+
+
+class NoteOverlayRenderTests(unittest.TestCase):
+    def _config(self, notes):
+        config = srt_to_ass.TkinterConfig()
+        config.mode = "bilingual"
+        config.width = 1920
+        config.height = 1080
+        config.annotations = notes
+        return config
+
+    def _note_lines(self, ass_text):
+        return [l for l in ass_text.splitlines() if ",NoteText," in l]
+
+    def test_notes_render_below_the_top_edge(self):
+        notes = [{"start": 1.0, "end": 4.0, "text": "FDE：常驻客户现场的工程师"}]
+        config = self._config(notes)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.ass")
+            srt_to_ass.generate_ass([], out, config)
+            with open(out, encoding="utf-8") as f:
+                ass = f.read()
+        lines = self._note_lines(ass)
+        self.assertEqual(len(lines), 1)
+        top = int(config.height * config.note_top / 100.0)
+        pos = lines[0].split("\\pos(")[1].split(")")[0]
+        x, y = (int(v) for v in pos.split(","))
+        self.assertGreaterEqual(y, top)
+        self.assertLess(y, config.height * 0.42)
+        self.assertIn("Style: NoteText", ass)
+        # Default look: white italic text with a black outline and no box.
+        self.assertNotIn(",NoteBox,", ass)
+        style = next(l for l in ass.splitlines() if l.startswith("Style: NoteText"))
+        fields = style.split(",")
+        self.assertEqual(fields[3], "&H00FFFFFF")
+        self.assertEqual(fields[5], "&H00000000")
+        self.assertEqual(fields[8], "-1")  # italic
+        self.assertEqual(fields[16], "2")  # outline width
+
+    def test_note_box_is_opt_in(self):
+        notes = [{"start": 1.0, "end": 4.0, "text": "FDE：常驻客户现场的工程师"}]
+        config = self._config(notes)
+        config.note_box = True
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.ass")
+            srt_to_ass.generate_ass([], out, config)
+            with open(out, encoding="utf-8") as f:
+                ass = f.read()
+        self.assertIn(",NoteBox,", ass)
+        self.assertEqual(len(self._note_lines(ass)), 1)
+
+    def test_overlapping_notes_use_a_second_lane_then_drop(self):
+        notes = [
+            {"start": 0.0, "end": 30.0, "text": "第一条注释内容"},
+            {"start": 2.0, "end": 30.0, "text": "第二条注释内容"},
+            {"start": 4.0, "end": 30.0, "text": "第三条应当被丢弃"},
+        ]
+        config = self._config(notes)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.ass")
+            srt_to_ass.generate_ass([], out, config)
+            with open(out, encoding="utf-8") as f:
+                ass = f.read()
+        lines = self._note_lines(ass)
+        self.assertEqual(len(lines), 2)
+        ys = sorted(int(l.split("\\pos(")[1].split(")")[0].split(",")[1]) for l in lines)
+        self.assertGreater(ys[1], ys[0])
+
+    def test_parse_annotations_reads_srt_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srt = os.path.join(tmp, "v.notes.srt")
+            with open(srt, "w", encoding="utf-8") as f:
+                f.write("1\n00:00:02,000 --> 00:00:05,000\nFDE：常驻客户现场的工程师\n\n")
+            notes = srt_to_ass.parse_annotations(srt)
+            self.assertEqual(notes[0]["start"], 2.0)
+            self.assertEqual(notes[0]["text"], "FDE：常驻客户现场的工程师")
+
+            js = os.path.join(tmp, "v.annotations.json")
+            with open(js, "w", encoding="utf-8") as f:
+                json.dump([{"start": 7.5, "end": 9.0, "term": "CTOL",
+                            "note": "常规起降构型", "kind": "concept"}], f)
+            notes = srt_to_ass.parse_annotations(js)
+            self.assertEqual(notes[0]["text"], "CTOL：常规起降构型")
+
+
+class SubtitleTypeAndMarginTests(unittest.TestCase):
+    def _ass(self, **overrides):
+        config = srt_to_ass.TkinterConfig()
+        config.width = 1920
+        config.height = 1080
+        for key, value in overrides.items():
+            setattr(config, key, value)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.ass")
+            srt_to_ass.generate_ass([], out, config)
+            with open(out, encoding="utf-8") as f:
+                return f.read()
+
+    def _style(self, ass, name):
+        line = next(l for l in ass.splitlines() if l.startswith(f"Style: {name},"))
+        return line.split(",")
+
+    def test_per_track_type_styles(self):
+        ass = self._ass(cn_type="italic", en_type="normal")
+        cn = self._style(ass, "TextCN")
+        en = self._style(ass, "TextEN")
+        self.assertEqual(cn[7], "0")   # bold off
+        self.assertEqual(cn[8], "-1")  # italic on
+        self.assertEqual(en[7], "0")
+        self.assertEqual(en[8], "0")
+        self.assertEqual(en[16], "0")  # plain styles render without a stroke
+
+    def test_outline_type_is_the_only_stroked_style(self):
+        ass = self._ass(cn_type="outline")
+        flags = self._style(ass, "TextCN")
+        self.assertEqual(flags[16], "2")
+        self.assertEqual(flags[8], "0")
+        plain = self._style(self._ass(cn_type="bold"), "TextCN")
+        self.assertEqual(plain[16], "0")
+
+    def test_type_combinations_parse(self):
+        flags = srt_to_ass.subtitle_type_flags("italic+bold+outline")
+        self.assertEqual(flags, {"bold": 1, "italic": 1, "outline": 2})
+        # 正常 never survives next to italic/bold in the canonical string.
+        self.assertEqual(srt_to_ass.normalize_subtitle_type("normal+italic"), "italic")
+        self.assertEqual(srt_to_ass.normalize_subtitle_type(""), srt_to_ass.DEFAULT_SUBTITLE_TYPE)
+        self.assertEqual(srt_to_ass.normalize_subtitle_type(None, "italic+outline"), "italic+outline")
+
+    def test_unknown_type_falls_back_to_default(self):
+        self.assertEqual(
+            srt_to_ass.subtitle_type_flags("nonsense"),
+            srt_to_ass.subtitle_type_flags(srt_to_ass.DEFAULT_SUBTITLE_TYPE),
+        )
+
+    def test_sub_bottom_moves_the_subtitle_margin(self):
+        ass = self._ass(sub_bottom=8.0)
+        cn = self._style(ass, "TextCN")
+        self.assertEqual(int(cn[21]), int(1080 * 0.08))
+
+
+if __name__ == "__main__":
+    unittest.main()

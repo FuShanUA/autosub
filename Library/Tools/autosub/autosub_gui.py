@@ -11,7 +11,7 @@ import shutil
 import locale
 import psutil
 from datetime import datetime
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 import customtkinter as ctk
 from ttkbootstrap.style import Style
 
@@ -563,6 +563,11 @@ PREVIEW_WIDTH = 520
 PREVIEW_HEIGHT = 293
 PREVIEW_SAMPLE_CN = "数据要素正在成为新的生产资料"
 PREVIEW_SAMPLE_EN = "Data is becoming a factor of production"
+PREVIEW_SAMPLE_NOTE = "数据要素：数据作为生产不可或缺的元素"
+# Group widths inside a background-box row: checkbox, opacity, colour, offset.
+BOX_GROUP_WIDTHS = (30, 200, 100, 210)
+# Column widths of the subtitle style matrix: font, size, type, colour, stroke.
+STYLE_MATRIX_WIDTHS = (170, 60, 210, 92, 92)
 PREVIEW_BACKDROP_TOP = (0x3B, 0x42, 0x52)
 PREVIEW_BACKDROP_BOTTOM = (0x14, 0x16, 0x1C)
 PREVIEW_BACKDROPS = {
@@ -600,6 +605,8 @@ CHOICE_LABELS = {
     "main_lang": {"cn": "中文", "en": "英文"},
     "cookies": {"None": "不使用"},
 }
+TYPE_LABELS = {"normal": "正常", "italic": "斜体", "bold": "加粗", "outline": "描边"}
+SUBTITLE_TYPE_VALUES = ["normal", "italic", "bold", "outline"]
 COLOR_LABELS = {
     "White": "白", "Gold": "金", "Yellow": "黄", "Orange": "橙", "Red": "红",
     "Pink": "粉", "Purple": "紫", "Blue": "蓝", "Cyan": "青", "Green": "绿",
@@ -613,6 +620,9 @@ BOX_COLOR_LABELS = {
 NOTE_TOP_MIN = 4
 NOTE_TOP_MAX = 30
 NOTE_TOP_DEFAULT = 12
+SUB_BOTTOM_MIN = 1.0
+SUB_BOTTOM_MAX = 15.0
+SUB_BOTTOM_DEFAULT = 3.5
 
 
 def _clamp_note_top(value):
@@ -622,6 +632,15 @@ def _clamp_note_top(value):
     except (TypeError, ValueError):
         return float(NOTE_TOP_DEFAULT)
     return float(min(NOTE_TOP_MAX, max(NOTE_TOP_MIN, parsed)))
+
+
+def _clamp_sub_bottom(value):
+    """Coerce a stored bottom-margin setting into the slider's usable range."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return float(SUB_BOTTOM_DEFAULT)
+    return float(min(SUB_BOTTOM_MAX, max(SUB_BOTTOM_MIN, parsed)))
 
 
 _SRT_TO_ASS = None
@@ -719,7 +738,7 @@ def subtitle_preview_plan(width, height, options):
     config = module.TkinterConfig()
     config.mode = str(options.get("mode") or config.mode)
     config.main_lang = str(options.get("main_lang") or config.main_lang)
-    for key in ("cn_font", "en_font", "cn_size", "en_size"):
+    for key in ("cn_font", "en_font", "cn_size", "en_size", "note_font", "note_size"):
         value = str(options.get(key) or "").strip()
         if value:
             setattr(config, key, value)
@@ -748,17 +767,28 @@ def subtitle_preview_plan(width, height, options):
 
     tracks = [(samples[key], max(sizes[key], 1), fonts[key], colors[key]) for key in order]
     bands = [int(size * 1.35) for _, size, _, _ in tracks]
-    baseline_y = height - int(height * 0.035)
+    try:
+        sub_bottom = float(options.get("sub_bottom", 3.5))
+    except (TypeError, ValueError):
+        sub_bottom = 3.5
+    sub_bottom = min(25.0, max(0.0, sub_bottom))
+    baseline_y = height - int(height * sub_bottom / 100.0)
+    types = {key: module.subtitle_type_flags(options.get(f"{key}_type")) for key in ("cn", "en")}
 
     lines = []
     top = baseline_y - sum(bands)
-    for (text, size, font, color), band in zip(tracks, bands):
+    for key, (text, size, font, color), band in zip(order, tracks, bands):
+        flags = types[key]
         lines.append({
             "text": text,
             "font": font,
             "size": size,
             "color": ass_color_to_rgb(color),
             "center_y": top + band / 2.0,
+            "bold": bool(flags["bold"]),
+            "italic": bool(flags["italic"]),
+            "outline": int(flags["outline"]),
+            "outline_color": ass_color_to_rgb(options.get(f"{key}_outline_color") or "Black"),
         })
         top += band
 
@@ -782,12 +812,62 @@ def subtitle_preview_plan(width, height, options):
     except (TypeError, ValueError):
         opacity = 81.0
 
+    # Glossary note band, mirroring _write_note_events(): top-anchored below
+    # the platform chrome, single lane, boxed only when the box is enabled.
+    note = None
+    note_box = None
+    if options.get("note_on"):
+        note_flags = module.subtitle_type_flags(
+            options.get("note_type"), module.DEFAULT_NOTE_TYPE
+        )
+        try:
+            note_size_cfg = int(str(config.note_size).strip())
+        except (TypeError, ValueError):
+            note_size_cfg = None
+        note_size_1080 = note_size_cfg or max(16, int(config.get_metrics("cn")[0] * 0.52))
+        note_size = max(int(round(note_size_1080 * scale)), 6)
+        try:
+            note_top = float(options.get("note_top", 12))
+        except (TypeError, ValueError):
+            note_top = 12.0
+        note_top = min(40.0, max(0.0, note_top))
+        band = note_size * 1.35
+        note = {
+            "text": PREVIEW_SAMPLE_NOTE,
+            "font": config.note_font or config.cn_font,
+            "size": note_size,
+            "color": ass_color_to_rgb(options.get("note_color") or "White"),
+            "outline_color": ass_color_to_rgb(options.get("note_outline_color") or "Black"),
+            "center_y": height * note_top / 100.0 + band / 2.0,
+            "bold": bool(note_flags["bold"]),
+            "italic": bool(note_flags["italic"]),
+            "outline": int(note_flags["outline"]),
+        }
+        if options.get("note_box"):
+            note_width = module.get_visual_length(note["text"]) * note_size + note_size * 1.4
+            note_height = band + note_size * 0.7
+            note_box = (
+                int(width / 2 - note_width / 2),
+                int(note["center_y"] - note_height / 2),
+                int(width / 2 + note_width / 2),
+                int(note["center_y"] + note_height / 2),
+            )
+
+    try:
+        note_opacity = float(options.get("note_box_opacity", 62))
+    except (TypeError, ValueError):
+        note_opacity = 62.0
+
     return {
         "center_x": width / 2.0,
         "box": box,
         "box_opacity": min(max(opacity, 0.0), 100.0) / 100.0,
         "box_color": ass_box_color_to_rgb(options.get("bg_color") or "Black"),
         "lines": lines,
+        "note": note,
+        "note_box": note_box,
+        "note_box_opacity": min(max(note_opacity, 0.0), 100.0) / 100.0,
+        "note_box_color": ass_box_color_to_rgb(options.get("note_box_color") or "Black"),
     }
 
 
@@ -917,9 +997,13 @@ class AutoSubGUI:
             "remove_sensitive": False, "sensitive_level": "strict",
             "ad_detector": "auto", "ad_cut_mode": "auto", "quality": "high",
             "notes_level": NOTES_LEVEL_DEFAULT, "note_top": NOTE_TOP_DEFAULT,
+            "cn_outline_color": "Black", "en_outline_color": "Black",
+            "note_color": "White", "note_outline_color": "Black",
+            "note_box_color": "Black", "note_box_opacity": 62,
             "layout": "bilingual", "main_lang": "cn",
             "cn_font": "STKaiti", "en_font": "Calibri",
             "jp_font": "Hiragino Maru Gothic ProN", "jp_size": "36",
+            "jp_type": "bold", "jp_color": "White", "jp_outline_color": "Black",
             "cn_size": "60", "en_size": "36",
             "cn_color": "Gold", "en_color": "White",
             "bg_box": True,
@@ -1124,23 +1208,6 @@ class AutoSubGUI:
         ctk.CTkLabel(fm, text="术语注释:").grid(row=3, column=4, sticky="w", pady=FIELD_ROW_PADY)
         self._choice_combo(fm, "notes_level", NOTES_LEVELS, width=FIELD_CONTROL_MIN).grid(row=3, column=5, sticky="w", padx=5, pady=FIELD_ROW_PADY)
 
-        ctk.CTkLabel(fm, text="注释顶部留白:").grid(row=4, column=0, sticky="w", pady=FIELD_ROW_PADY)
-        note_top_wrap = ctk.CTkFrame(fm, fg_color="transparent")
-        note_top_wrap.grid(row=4, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
-        self.note_top_var = tk.DoubleVar(value=_clamp_note_top(self.settings.get("note_top", NOTE_TOP_DEFAULT)))
-        self.note_top_slider = ctk.CTkSlider(
-            note_top_wrap,
-            from_=NOTE_TOP_MIN,
-            to=NOTE_TOP_MAX,
-            width=170,
-            variable=self.note_top_var,
-            command=self._update_note_top_label,
-        )
-        self.note_top_slider.pack(side="left")
-        self.note_top_value = ctk.CTkLabel(note_top_wrap, text="", width=44, text_color="#86868B")
-        self.note_top_value.pack(side="left", padx=(8, 0))
-        self._update_note_top_label(self.note_top_var.get())
-
         # 2.5 Video processing (Parent: tab1)
         fp = self._section(self.tab1_body, "影片处理")
         fp.pack(fill="x", pady=(0, 12))
@@ -1149,17 +1216,24 @@ class AutoSubGUI:
         ctk.CTkLabel(fp, text="压制画质:").grid(row=0, column=0, sticky="w", pady=FIELD_ROW_PADY)
         self._choice_combo(fp, "quality", ["standard", "high", "lossless"], width=FIELD_CONTROL_MIN).grid(row=0, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
 
-        self.remove_sensitive_var = tk.BooleanVar(value=bool(self.settings.get("remove_sensitive", False)))
-        self._checkbox(fp, "剪除政治敏感内容（严格）", self.remove_sensitive_var).grid(row=0, column=2, columnspan=2, sticky="w", pady=FIELD_ROW_PADY)
-        ctk.CTkLabel(fp, text="政审标准:").grid(row=0, column=4, sticky="w", pady=FIELD_ROW_PADY)
-        self._choice_combo(fp, "sensitive_level", ["strict", "balanced", "loose"], width=FIELD_CONTROL_MIN).grid(row=0, column=5, sticky="w", padx=5, pady=FIELD_ROW_PADY)
-
+        # The cut toggles and their mode dropdowns are packed into one strip so
+        # each label sits right next to the checkbox it belongs to instead of
+        # being pushed to the next grid column pair.
+        ad_row = ctk.CTkFrame(fp, fg_color="transparent")
+        ad_row.grid(row=1, column=0, columnspan=6, sticky="w", pady=FIELD_ROW_PADY)
         self.remove_ads_var = tk.BooleanVar(value=bool(self.settings.get("remove_ads", False)))
-        self._checkbox(fp, "剪除广告片段", self.remove_ads_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=FIELD_ROW_PADY)
-        ctk.CTkLabel(fp, text="广告检测:").grid(row=1, column=2, sticky="w", pady=FIELD_ROW_PADY)
-        self._choice_combo(fp, "ad_detector", ["auto", "visual", "llm"], width=FIELD_CONTROL_MIN).grid(row=1, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
-        ctk.CTkLabel(fp, text="剪切方式:").grid(row=1, column=4, sticky="w", pady=FIELD_ROW_PADY)
-        self._choice_combo(fp, "ad_cut_mode", ["auto", "precise", "reencode", "legacy"], width=FIELD_CONTROL_MIN).grid(row=1, column=5, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self._checkbox(ad_row, "剪除广告片段", self.remove_ads_var).pack(side="left")
+        ctk.CTkLabel(ad_row, text="广告检测:").pack(side="left", padx=(18, 4))
+        self._choice_combo(ad_row, "ad_detector", ["auto", "visual", "llm"], width=170).pack(side="left")
+        ctk.CTkLabel(ad_row, text="剪切方式:").pack(side="left", padx=(18, 4))
+        self._choice_combo(ad_row, "ad_cut_mode", ["auto", "precise", "reencode", "legacy"], width=170).pack(side="left")
+
+        sens_row = ctk.CTkFrame(fp, fg_color="transparent")
+        sens_row.grid(row=2, column=0, columnspan=6, sticky="w", pady=FIELD_ROW_PADY)
+        self.remove_sensitive_var = tk.BooleanVar(value=bool(self.settings.get("remove_sensitive", False)))
+        self._checkbox(sens_row, "剪除政治敏感内容（严格）", self.remove_sensitive_var).pack(side="left")
+        ctk.CTkLabel(sens_row, text="政审标准:").pack(side="left", padx=(18, 4))
+        self._choice_combo(sens_row, "sensitive_level", ["strict", "balanced", "loose"], width=170).pack(side="left")
 
         # 3. Subtitle Style (Parent: tab2)
         f3 = self._section(self.tab2_body, "字幕样式")
@@ -1174,73 +1248,56 @@ class AutoSubGUI:
         cn_choices, cn_map = system_font_choices("cn", self.settings.get("cn_font", "STKaiti"))
         en_choices, en_map = system_font_choices("en", self.settings.get("en_font", "Calibri"))
         jp_choices, jp_map = system_font_choices("jp", self.settings.get("jp_font", "Hiragino Maru Gothic ProN"))
+        note_choices, note_map = system_font_choices(
+            "cn", self.settings.get("note_font") or self.settings.get("cn_font", "STKaiti")
+        )
         color_values = [c for c in STYLE_COLOR_CHOICES if c in ass_color_map()] or list(ass_color_map())
         color_map = {COLOR_LABELS.get(c, c): c for c in color_values}
         color_choices = list(color_map)
-        self.create_style_row(
-            f3, "中文样式:", "cn_font_var", cn_choices,
-            "字号:", "cn_size_var", None, 1, w2=STYLE_SIZE_WIDTH, m1=cn_map,
-        )
-        self.create_style_row(
-            f3, "英文样式:", "en_font_var", en_choices,
-            "字号:", "en_size_var", None, 2, w2=STYLE_SIZE_WIDTH, m1=en_map,
-        )
-        self.create_style_row(
-            f3, "日文样式:", "jp_font_var", jp_choices,
-            "字号:", "jp_size_var", None, 3, w2=STYLE_SIZE_WIDTH, m1=jp_map,
-        )
-        self.create_style_row(
-            f3, "中文颜色:", "cn_color_var", color_choices,
-            "原语言颜色:", "en_color_var", color_choices, 4,
-            w1=STYLE_COLOR_WIDTH, w2=STYLE_COLOR_WIDTH,
-            m1=color_map, m2=color_map,
-        )
-
-        # Settings saved before localized labels existed hold canonical family
-        # names; show their label so the entry matches the dropdown list.
-        for var_name in ("cn_font_var", "en_font_var", "jp_font_var"):
-            var = getattr(self, var_name)
-            mapping = self.font_family_maps.get(var_name, {})
-            label = next((key for key, value in mapping.items() if value == var.get()), None)
-            if label:
-                var.set(label)
-
-        self.bg_box_var = tk.BooleanVar(value=bool(self.settings.get("bg_box", True)))
-        self._checkbox(f3, "启用背景框", self.bg_box_var).grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=STYLE_ROW_PADY
-        )
-        ctk.CTkLabel(f3, text="背景不透明度:").grid(row=5, column=2, sticky="w", padx=10, pady=STYLE_ROW_PADY)
-        self.bg_opacity_var = tk.DoubleVar(value=float(self.settings.get("bg_opacity", 81)))
-        self.bg_opacity_slider = ctk.CTkSlider(
-            f3,
-            from_=0,
-            to=100,
-            width=200,
-            variable=self.bg_opacity_var,
-            command=self._update_bg_opacity_label,
-        )
-        self.bg_opacity_slider.grid(row=5, column=3, sticky="ew", padx=5, pady=STYLE_ROW_PADY)
-        self.bg_opacity_value = ctk.CTkLabel(f3, text="81%", width=48)
-        self.bg_opacity_value.grid(row=5, column=4, sticky="w", pady=STYLE_ROW_PADY)
-        self._update_bg_opacity_label(self.bg_opacity_var.get())
-
-        ctk.CTkLabel(f3, text="背景框颜色:").grid(row=6, column=0, sticky="w", pady=STYLE_ROW_PADY)
         box_values = list(ass_box_color_map()) or ["Black"]
         box_map = {BOX_COLOR_LABELS.get(c, c): c for c in box_values}
-        self.bg_color_var = self._stored_choice_var("bg_color_var", list(box_map), box_map)
-        if self._choice_value("bg_color_var") not in ass_box_color_map():
-            self.bg_color_var.set(box_map.get("Black", "Black"))
-        self._combo(
-            f3,
-            variable=self.bg_color_var,
-            values=list(box_map),
-            state="readonly",
-            width=STYLE_COLOR_WIDTH,
-        ).grid(row=6, column=1, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+
+        # The three rendered tracks share one column grid whose labels sit on
+        # top, so every setting of the same kind lines up vertically.
+        for col, width in enumerate(STYLE_MATRIX_WIDTHS, start=1):
+            f3.grid_columnconfigure(col, minsize=width)
+        for col, text in enumerate(("字体", "字号", "字型", "字体颜色", "描边颜色"), start=1):
+            ctk.CTkLabel(
+                f3, text=text, text_color="#86868B",
+                font=(self.ui_font[0], self.ui_font[1] - 1, "bold"),
+            ).grid(row=1, column=col, sticky="w", padx=5, pady=(0, 2))
+        self._style_track_row(f3, 2, "中文字幕", "cn", cn_choices, cn_map, color_choices, color_map)
+        self._style_track_row(f3, 3, "英文字幕", "en", en_choices, en_map, color_choices, color_map)
+        self._style_track_row(f3, 4, "日文字幕", "jp", jp_choices, jp_map, color_choices, color_map)
+        self._style_track_row(f3, 5, "注释", "note", note_choices, note_map, color_choices, color_map)
+
+        box_header = ctk.CTkFrame(f3, fg_color="transparent")
+        box_header.grid(row=6, column=1, columnspan=5, sticky="w", pady=(8, 2))
+        for col, width in enumerate(BOX_GROUP_WIDTHS):
+            box_header.grid_columnconfigure(col, minsize=width)
+        for col, text in enumerate(("启用", "不透明度", "颜色", "垂直位置")):
+            ctk.CTkLabel(
+                box_header, text=text, text_color="#86868B",
+                font=(self.ui_font[0], self.ui_font[1] - 1, "bold"),
+            ).grid(row=0, column=col, sticky="w", padx=(0, 0) if col == 0 else (6, 0))
+        self.bg_box_var = tk.BooleanVar(value=bool(self.settings.get("bg_box", True)))
+        self._style_box_row(
+            f3, 7, "字幕背景框", self.bg_box_var, "bg_opacity", 81, "bg_color", box_map,
+            margin_key="sub_bottom", margin_suffix="（距底）",
+            margin_range=(SUB_BOTTOM_MIN, SUB_BOTTOM_MAX),
+            margin_clamp=_clamp_sub_bottom, margin_default=SUB_BOTTOM_DEFAULT,
+        )
+        self.note_box_var = tk.BooleanVar(value=bool(self.settings.get("note_box", False)))
+        self._style_box_row(
+            f3, 8, "注释背景框", self.note_box_var, "note_box_opacity", 62, "note_box_color", box_map,
+            margin_key="note_top", margin_suffix="（距顶）",
+            margin_range=(NOTE_TOP_MIN, NOTE_TOP_MAX),
+            margin_clamp=_clamp_note_top, margin_default=NOTE_TOP_DEFAULT,
+        )
 
         # Live preview of the burned subtitle, redrawn whenever a style changes.
         preview_frame = ctk.CTkFrame(f3, fg_color="transparent")
-        preview_frame.grid(row=0, column=5, rowspan=7, sticky="n", padx=(32, 12), pady=STYLE_ROW_PADY)
+        preview_frame.grid(row=0, column=6, rowspan=9, sticky="n", padx=(32, 12), pady=STYLE_ROW_PADY)
         self.preview_backdrop_var = tk.StringVar(
             value=str(self.settings.get("preview_backdrop", "dark"))
         )
@@ -1547,27 +1604,24 @@ class AutoSubGUI:
         frame.grid_columnconfigure(4, pad=10)
         return frame
 
-    def _update_note_top_label(self, value=None):
-        top = int(round(_clamp_note_top(self.note_top_var.get())))
-        self.note_top_var.set(top)
-        self.note_top_value.configure(text=f"{top}%")
-
     def _checkbox(self, parent, text, variable):
-        return ctk.CTkCheckBox(
-            parent,
-            text=text,
-            variable=variable,
-            checkbox_width=22,
-            checkbox_height=22,
-            corner_radius=6,
-            border_width=1,
-            fg_color="#007AFF",
-            hover_color="#0066D6",
-            border_color="#D2D2D7",
-            checkmark_color="#FFFFFF",
-            text_color="#1D1D1F",
-            font=self.ui_font,
-        )
+        return self._checkbox_sized(parent, text, variable)
+
+    def _checkbox_sized(self, parent, text, variable, **kwargs):
+        defaults = {
+            "checkbox_width": 22,
+            "checkbox_height": 22,
+            "corner_radius": 6,
+            "border_width": 1,
+            "fg_color": "#007AFF",
+            "hover_color": "#0066D6",
+            "border_color": "#D2D2D7",
+            "checkmark_color": "#FFFFFF",
+            "text_color": "#1D1D1F",
+            "font": self.ui_font,
+        }
+        defaults.update(kwargs)
+        return ctk.CTkCheckBox(parent, text=text, variable=variable, **defaults)
 
     def _entry(self, parent, **kwargs):
         defaults = {
@@ -1755,6 +1809,137 @@ class AutoSubGUI:
         if val2: self._combo(p, variable=var2, values=val2, width=w2).grid(row=r, column=3, sticky="w", padx=5, pady=STYLE_ROW_PADY)
         else: self._entry(p, textvariable=var2, width=w2).grid(row=r, column=3, sticky="w", padx=5, pady=STYLE_ROW_PADY)
 
+    def _style_track_row(self, frame, row, label, prefix, font_choices, font_map,
+                         color_choices, color_map):
+        """One matrix row: font, size, type, text colour and stroke colour."""
+        ctk.CTkLabel(frame, text=label, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).grid(row=row, column=0, sticky="w", pady=STYLE_ROW_PADY)
+        self._stored_choice_var(prefix + "_font_var", font_choices, font_map)
+        self._combo(frame, variable=getattr(self, prefix + "_font_var"), values=font_choices, width=STYLE_MATRIX_WIDTHS[0]).grid(row=row, column=1, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        stored_size = str(self.settings.get(prefix + "_size", "")).strip()
+        if not stored_size and prefix == "note":
+            # Show the size the burner would derive instead of an empty box.
+            try:
+                cn_size = float(self.settings.get("cn_size", 60))
+            except (TypeError, ValueError):
+                cn_size = 60.0
+            stored_size = str(max(16, int(cn_size * 0.52)))
+        size_var = tk.StringVar(value=stored_size)
+        setattr(self, prefix + "_size_var", size_var)
+        self._entry(frame, textvariable=size_var, width=STYLE_MATRIX_WIDTHS[1]).grid(row=row, column=2, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        type_var = tk.StringVar(value=self._normalized_type(prefix))
+        setattr(self, prefix + "_type_var", type_var)
+        type_wrap = ctk.CTkFrame(frame, fg_color="transparent")
+        type_wrap.grid(row=row, column=3, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        type_checks = {}
+        for key in SUBTITLE_TYPE_VALUES:
+            var = tk.BooleanVar(value=key in type_var.get().split("+"))
+            type_checks[key] = var
+            self._checkbox_sized(
+                type_wrap, TYPE_LABELS[key], var,
+                checkbox_width=16, checkbox_height=16,
+                font=(self.ui_font[0], self.ui_font[1] - 1),
+                command=lambda changed=key: _recompute_type(changed),
+            ).pack(side="left", padx=(0, 5))
+        setattr(self, prefix + "_type_checks", type_checks)
+        self._stored_choice_var(prefix + "_color_var", color_choices, color_map)
+        self._combo(frame, variable=getattr(self, prefix + "_color_var"), values=color_choices, state="readonly", width=STYLE_MATRIX_WIDTHS[3]).grid(row=row, column=4, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        self._stored_choice_var(prefix + "_outline_color_var", color_choices, color_map)
+        outline_combo = self._combo(frame, variable=getattr(self, prefix + "_outline_color_var"), values=color_choices, state="readonly", width=STYLE_MATRIX_WIDTHS[4])
+        outline_combo.grid(row=row, column=5, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+
+        def _recompute_type(changed=None):
+            """正常 is exclusive with 斜体/加粗; 描边 combines with any of them."""
+            if changed == "normal" and type_checks["normal"].get():
+                type_checks["italic"].set(False)
+                type_checks["bold"].set(False)
+            elif changed in ("italic", "bold") and (type_checks["italic"].get() or type_checks["bold"].get()):
+                type_checks["normal"].set(False)
+            parts = [k for k in ("italic", "bold", "outline") if type_checks[k].get()]
+            type_var.set("+".join(parts) if parts else "normal")
+            # 正常 is the derived state: no italic and no bold.
+            type_checks["normal"].set(not (type_checks["italic"].get() or type_checks["bold"].get()))
+            # The stroke colour only means something while 描边 is ticked.
+            outline_combo.configure(state="readonly" if type_checks["outline"].get() else "disabled")
+
+        _recompute_type()
+        setattr(self, prefix + "_recompute_type", _recompute_type)
+
+    def _style_box_row(self, frame, row, label, box_var, opacity_key, opacity_default,
+                       color_key, box_map, margin_key=None, margin_suffix="",
+                       margin_range=(0, 100), margin_clamp=None, margin_default=0.0):
+        """One row for a background box: a bare checkbox followed closely by
+        opacity, colour and the vertical offset of the band it belongs to.
+        The controls stay visible (showing their defaults) but are only
+        editable while the checkbox is ticked."""
+        ctk.CTkLabel(frame, text=label, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).grid(row=row, column=0, sticky="w", pady=STYLE_ROW_PADY)
+        strip = ctk.CTkFrame(frame, fg_color="transparent")
+        strip.grid(row=row, column=1, columnspan=5, sticky="w", pady=STYLE_ROW_PADY)
+        for col, width in enumerate(BOX_GROUP_WIDTHS):
+            strip.grid_columnconfigure(col, minsize=width)
+
+        self._checkbox_sized(strip, "", box_var, width=BOX_GROUP_WIDTHS[0]).grid(row=0, column=0, sticky="w")
+
+        opacity_var = tk.DoubleVar(value=float(self.settings.get(opacity_key, opacity_default)))
+        setattr(self, opacity_key + "_var", opacity_var)
+        wrap = ctk.CTkFrame(strip, fg_color="transparent")
+        wrap.grid(row=0, column=1, sticky="w", padx=(6, 0))
+        slider = ctk.CTkSlider(wrap, from_=0, to=100, width=140, variable=opacity_var)
+        slider.pack(side="left")
+        setattr(self, opacity_key + "_slider", slider)
+        value = ctk.CTkLabel(wrap, text="", width=44, text_color="#86868B")
+        value.pack(side="left", padx=(6, 0))
+        setattr(self, opacity_key + "_value", value)
+
+        def _sync(*_args):
+            value.configure(text=f"{int(round(opacity_var.get()))}%")
+
+        opacity_var.trace_add("write", _sync)
+        _sync()
+
+        self._stored_choice_var(color_key + "_var", list(box_map), box_map)
+        if self._choice_value(color_key + "_var") not in ass_box_color_map():
+            getattr(self, color_key + "_var").set(box_map.get("Black", "Black"))
+        color_combo = self._combo(
+            strip, variable=getattr(self, color_key + "_var"), values=list(box_map),
+            state="readonly", width=92,
+        )
+        color_combo.grid(row=0, column=2, sticky="w", padx=(6, 0))
+
+        editable = [slider, color_combo]
+        if margin_key:
+            clamp = margin_clamp or (lambda v: float(v))
+            margin_var = tk.DoubleVar(value=clamp(self.settings.get(margin_key, margin_default)))
+            setattr(self, margin_key + "_var", margin_var)
+            mwrap = ctk.CTkFrame(strip, fg_color="transparent")
+            mwrap.grid(row=0, column=3, sticky="w", padx=(6, 0))
+            margin_slider = ctk.CTkSlider(
+                mwrap, from_=margin_range[0], to=margin_range[1], width=110, variable=margin_var,
+            )
+            margin_slider.pack(side="left")
+            setattr(self, margin_key + "_slider", margin_slider)
+            margin_value = ctk.CTkLabel(mwrap, text="", width=92, text_color="#86868B")
+            margin_value.pack(side="left", padx=(6, 0))
+            setattr(self, margin_key + "_value", margin_value)
+
+            def _sync_margin(*_args):
+                clamped = clamp(margin_var.get())
+                margin_var.set(clamped)
+                margin_value.configure(text=f"{clamped:.1f}%{margin_suffix}")
+
+            margin_var.trace_add("write", _sync_margin)
+            _sync_margin()
+            editable.append(margin_slider)
+
+        def _sync_enabled(*_args):
+            state = "normal" if box_var.get() else "disabled"
+            for widget in editable:
+                widget.configure(state=state)
+
+        box_var.trace_add("write", _sync_enabled)
+        _sync_enabled()
+        return strip
+
+
     def _choice_map(self, key, values):
         """Display label -> canonical value map for one dropdown's options."""
         labels = CHOICE_LABELS.get(key, {})
@@ -1782,7 +1967,17 @@ class AutoSubGUI:
 
     def _resolve_choice(self, var_name, value):
         """Canonical value for a dropdown label; canonical values pass through."""
-        return self.font_family_maps.get(var_name, {}).get(value, value)
+        maps = getattr(self, "font_family_maps", None) or {}
+        return maps.get(var_name, {}).get(value, value)
+
+    def _normalized_type(self, prefix):
+        """Canonical +-joined type string for one track from stored settings."""
+        module = ass_module()
+        stored = str(self.settings.get(prefix + "_type", "")).strip()
+        if module is None:
+            return stored or ("italic+outline" if prefix == "note" else "bold")
+        default = module.DEFAULT_NOTE_TYPE if prefix == "note" else module.DEFAULT_SUBTITLE_TYPE
+        return module.normalize_subtitle_type(stored, default)
 
     def _choice_combo(self, parent, key, values, readonly=True, **kwargs):
         """Dropdown showing Chinese labels while the var keeps canonical values."""
@@ -1795,11 +1990,6 @@ class AutoSubGUI:
             **kwargs,
         )
         return combo
-
-    def _update_bg_opacity_label(self, value):
-        opacity = int(round(float(value)))
-        self.bg_opacity_var.set(opacity)
-        self.bg_opacity_value.configure(text=f"{opacity}%")
 
     def _style_preview_options(self):
         """Current style settings, in the shape subtitle_preview_plan expects."""
@@ -1815,6 +2005,21 @@ class AutoSubGUI:
             "bg_box": self.bg_box_var.get(),
             "bg_opacity": self.bg_opacity_var.get(),
             "bg_color": self._choice_value("bg_color_var"),
+            "cn_type": self._choice_value("cn_type_var"),
+            "en_type": self._choice_value("en_type_var"),
+            "sub_bottom": self.sub_bottom_var.get(),
+            "cn_outline_color": self._choice_value("cn_outline_color_var"),
+            "en_outline_color": self._choice_value("en_outline_color_var"),
+            "note_on": True,
+            "note_font": self._font_family("note_font_var"),
+            "note_size": self.note_size_var.get().strip(),
+            "note_type": self._choice_value("note_type_var"),
+            "note_color": self._choice_value("note_color_var"),
+            "note_outline_color": self._choice_value("note_outline_color_var"),
+            "note_box": self.note_box_var.get(),
+            "note_box_opacity": self.note_box_opacity_var.get(),
+            "note_box_color": self._choice_value("note_box_color_var"),
+            "note_top": self.note_top_var.get(),
         }
 
     def _font_family(self, var_name):
@@ -1825,7 +2030,14 @@ class AutoSubGUI:
         self._preview_refresh_pending = False
         for name in ("layout_var", "main_lang_var", "cn_font_var", "cn_size_var",
                      "cn_color_var", "en_font_var", "en_size_var", "en_color_var",
-                     "bg_box_var", "bg_opacity_var", "bg_color_var"):
+                     "bg_box_var", "bg_opacity_var", "bg_color_var",
+                     "cn_type_var", "en_type_var", "sub_bottom_var",
+                     "cn_outline_color_var", "en_outline_color_var",
+                     "note_font_var", "note_size_var", "note_type_var",
+                     "note_color_var", "note_outline_color_var",
+                     "note_box_var", "note_box_opacity_var", "note_box_color_var",
+                     "note_top_var", "jp_type_var", "jp_color_var",
+                     "jp_outline_color_var"):
             getattr(self, name).trace_add("write", self._on_style_setting_change)
 
     def _on_style_setting_change(self, *_args):
@@ -1853,20 +2065,104 @@ class AutoSubGUI:
             )
             return
 
-        for line in plan["lines"]:
-            # Negative sizes are pixels, matching the ASS font size unit.
-            font = (line["font"], -max(int(round(line["size"])), 1), "bold")
-            # ASS draws a black outline around every glyph; fake it so the
-            # preview keeps the same contrast against a bright frame.
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                canvas.create_text(
-                    plan["center_x"] + dx, line["center_y"] + dy, text=line["text"],
-                    font=font, fill="#000000", anchor="center",
-                )
+        scale = PREVIEW_HEIGHT / 1080.0
+        photos = []
+        entries = list(plan["lines"])
+        if plan.get("note"):
+            entries.append(plan["note"])
+        for line in entries:
+            outline = int(line.get("outline") or 0)
+            photo = self._preview_text_photo(
+                canvas,
+                line["text"],
+                line["font"],
+                max(int(round(line["size"])), 6),
+                bool(line.get("bold")),
+                bool(line.get("italic")),
+                line["color"],
+                line.get("outline_color") or (0, 0, 0),
+                max(1, int(round(outline * scale))) if outline else 0,
+            )
+            if photo is not None:
+                canvas.create_image(plan["center_x"], line["center_y"], image=photo, anchor="center")
+                photos.append(photo)
+                continue
+            # Fallback when the family cannot be resolved to a font file.
+            modifiers = " ".join(
+                name for name, on in (("bold", line.get("bold")), ("italic", line.get("italic"))) if on
+            )
+            font = (line["font"], -max(int(round(line["size"])), 1), modifiers or "normal")
+            if outline:
+                radius = 2 if outline >= 3 else 1
+                for dx, dy in ((-radius, 0), (radius, 0), (0, -radius), (0, radius)):
+                    canvas.create_text(
+                        plan["center_x"] + dx, line["center_y"] + dy, text=line["text"],
+                        font=font, fill=rgb_to_hex(line.get("outline_color") or (0, 0, 0)), anchor="center",
+                    )
             canvas.create_text(
                 plan["center_x"], line["center_y"], text=line["text"],
                 font=font, fill=rgb_to_hex(line["color"]), anchor="center",
             )
+        # Tk drops photos once the reference goes away.
+        self._preview_text_photos = photos
+
+    def _font_file_path(self, family):
+        """Resolve a font family to a file so PIL can render it like ASS does."""
+        cache = getattr(self, "_font_file_cache", None)
+        if cache is None:
+            cache = self._font_file_cache = {}
+        if family not in cache:
+            path = ""
+            try:
+                out = subprocess.run(
+                    ["fc-match", "-f", "%{file}", str(family)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if out.returncode == 0 and out.stdout.strip():
+                    path = out.stdout.strip()
+            except Exception:
+                path = ""
+            cache[family] = path
+        return cache[family]
+
+    def _preview_text_photo(self, canvas, text, family, size, bold, italic,
+                            fill, outline, outline_width):
+        """Render one preview line with PIL: shear for italic, stroke for the
+        ASS outline, so the preview matches what libass will burn."""
+        path = self._font_file_path(family)
+        if not path:
+            return None
+        try:
+            font = ImageFont.truetype(path, max(int(size), 6))
+        except Exception:
+            return None
+        shear = 0.22 if italic else 0.0
+        stroke = max(int(outline_width), 0)
+        bold_stroke = 1 if bold else 0
+        probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+        left, top, right, bottom = probe.textbbox(
+            (0, 0), text, font=font, stroke_width=max(stroke, bold_stroke)
+        )
+        pad = max(stroke, bold_stroke) + 4
+        slant = int(abs(shear) * (bottom - top)) + 2
+        width = right - left + pad * 2 + slant
+        height = bottom - top + pad * 2
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        x = pad - left + slant
+        y = pad - top
+        if stroke:
+            draw.text((x, y), text, font=font, fill=(*outline, 255),
+                      stroke_width=stroke, stroke_fill=(*outline, 255))
+        draw.text((x, y), text, font=font, fill=(*fill, 255),
+                  stroke_width=bold_stroke, stroke_fill=(*fill, 255))
+        if shear:
+            img = img.transform(
+                (width, height), Image.AFFINE,
+                (1, shear, -shear * (height - pad), 0, 1, 0),
+                resample=Image.BICUBIC,
+            )
+        return ImageTk.PhotoImage(img, master=canvas)
 
     def _draw_preview_backdrop(self, canvas, plan):
         """Paint an interview frame, compositing the subtitle box with real alpha."""
@@ -1882,29 +2178,48 @@ class AutoSubGUI:
                 canvas.create_rectangle(
                     0, top, PREVIEW_WIDTH, bottom, width=0, fill=rgb_to_hex(color)
                 )
-            if plan and plan["box"]:
-                left, top, right, bottom = plan["box"]
+            for rect, color, opacity in self._preview_boxes(plan):
+                left, top, right, bottom = rect
                 backdrop = mix_colors(
                     PREVIEW_BACKDROP_TOP, PREVIEW_BACKDROP_BOTTOM,
                     ((top + bottom) / 2.0) / PREVIEW_HEIGHT,
                 )
                 canvas.create_rectangle(
                     left, top, right, bottom, width=0,
-                    fill=rgb_to_hex(mix_colors(backdrop, plan["box_color"], plan["box_opacity"])),
+                    fill=rgb_to_hex(mix_colors(backdrop, color, opacity)),
                 )
             return
 
         frame = base.convert("RGBA")
-        if plan and plan["box"]:
+        for rect, color, opacity in self._preview_boxes(plan):
             overlay = Image.new("RGBA", frame.size, (0, 0, 0, 0))
             ImageDraw.Draw(overlay).rectangle(
-                plan["box"],
-                fill=(*plan["box_color"], int(round(plan["box_opacity"] * 255))),
+                rect,
+                fill=(*color, int(round(opacity * 255))),
             )
             frame = Image.alpha_composite(frame, overlay)
         # Kept alive on self: Tk drops the image once the reference goes away.
         self._preview_photo = ImageTk.PhotoImage(frame.convert("RGB"), master=canvas)
         canvas.create_image(0, 0, anchor="nw", image=self._preview_photo)
+
+    def _preview_boxes(self, plan):
+        """(rect, rgb, opacity) for every translucent box the preview shows."""
+        if not plan:
+            return []
+        boxes = []
+        if plan.get("box"):
+            boxes.append((
+                plan["box"],
+                plan.get("box_color", (16, 16, 16)),
+                plan.get("box_opacity", 0.81),
+            ))
+        if plan.get("note_box"):
+            boxes.append((
+                plan["note_box"],
+                plan.get("note_box_color", (16, 16, 16)),
+                plan.get("note_box_opacity", 0.62),
+            ))
+        return boxes
 
     def _preview_backdrop_image(self, mode):
         cache = getattr(self, "_preview_backdrop_cache", None)
@@ -2416,6 +2731,12 @@ class AutoSubGUI:
             "--en-font", self._font_family("en_font_var"),
         ])
         cmd.extend(["--ja-font", self._font_family("jp_font_var")])
+        if self._choice_value("jp_type_var"):
+            cmd.extend(["--ja-type", self._choice_value("jp_type_var")])
+        if self._choice_value("jp_color_var"):
+            cmd.extend(["--ja-color", self._choice_value("jp_color_var")])
+        if self._choice_value("jp_outline_color_var"):
+            cmd.extend(["--ja-outline-color", self._choice_value("jp_outline_color_var")])
         cmd.extend(["--cn-size", self.cn_size_var.get(), "--en-size", self.en_size_var.get()])
         cmd.extend(["--ja-size", self.jp_size_var.get()])
         if not self.bg_box_var.get(): cmd.append("--no-bg-box")
@@ -2428,6 +2749,28 @@ class AutoSubGUI:
         if notes_level not in NOTES_LEVELS:
             notes_level = NOTES_LEVEL_DEFAULT
         cmd.extend(["--notes-level", notes_level, "--note-top", str(int(round(_clamp_note_top(self.note_top_var.get()))))])
+        if self.note_box_var.get():
+            cmd.append("--note-box")
+        cmd.extend([
+            "--cn-type", self._choice_value("cn_type_var"),
+            "--en-type", self._choice_value("en_type_var"),
+            "--note-type", self._choice_value("note_type_var"),
+            "--sub-bottom", f"{_clamp_sub_bottom(self.sub_bottom_var.get()):g}",
+        ])
+        note_font = self._font_family("note_font_var")
+        if note_font:
+            cmd.extend(["--note-font", note_font])
+        note_size = self.note_size_var.get().strip()
+        if note_size:
+            cmd.extend(["--note-size", note_size])
+        cmd.extend([
+            "--cn-outline-color", self._choice_value("cn_outline_color_var"),
+            "--en-outline-color", self._choice_value("en_outline_color_var"),
+            "--note-color", self._choice_value("note_color_var"),
+            "--note-outline-color", self._choice_value("note_outline_color_var"),
+            "--note-box-color", self._choice_value("note_box_color_var"),
+            "--note-box-opacity", str(int(round(self.note_box_opacity_var.get()))),
+        ])
         c_val = self._choice_value("cookies_var").strip()
         if c_val:
             cmd.extend(["--cookies", c_val])
@@ -3434,6 +3777,22 @@ class AutoSubGUI:
             "ad_cut_mode": self._choice_value("ad_cut_mode_var"),
             "notes_level": self._choice_value("notes_level_var"),
             "note_top": int(round(_clamp_note_top(self.note_top_var.get()))),
+            "note_box": self.note_box_var.get(),
+            "note_type": self._choice_value("note_type_var"),
+            "note_font": self._font_family("note_font_var"),
+            "note_size": self.note_size_var.get().strip(),
+            "cn_type": self._choice_value("cn_type_var"),
+            "en_type": self._choice_value("en_type_var"),
+            "sub_bottom": float(f"{_clamp_sub_bottom(self.sub_bottom_var.get()):g}"),
+            "note_box_opacity": int(round(self.note_box_opacity_var.get())),
+            "note_box_color": self._choice_value("note_box_color_var"),
+            "note_color": self._choice_value("note_color_var"),
+            "note_outline_color": self._choice_value("note_outline_color_var"),
+            "cn_outline_color": self._choice_value("cn_outline_color_var"),
+            "en_outline_color": self._choice_value("en_outline_color_var"),
+            "jp_type": self._choice_value("jp_type_var"),
+            "jp_color": self._choice_value("jp_color_var"),
+            "jp_outline_color": self._choice_value("jp_outline_color_var"),
             "sync_gdrive": self.sync_gdrive_var.get(),
             "gdrive_enabled": self.gdrive_enabled_var.get(),
             "transcription_enabled": self.transcription_enabled_var.get(),

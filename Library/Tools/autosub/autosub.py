@@ -6493,7 +6493,7 @@ def merge_bilingual(src_srt, zh_srt, main_lang="cn", llm_model=DEFAULTS.get("llm
         print(f"❌ Merge launch error: {e}")
         return None
 
-def burn_subtitle(video_path, srt_path, layout, main_lang, cn_font, en_font, ja_font, cn_size, en_size, cn_color, en_color, bg_box=True, quality="high", ja_size=None, bg_opacity=81, bg_color="Black"):
+def burn_subtitle(video_path, srt_path, layout, main_lang, cn_font, en_font, ja_font, cn_size, en_size, cn_color, en_color, bg_box=True, quality="high", ja_size=None, bg_opacity=81, bg_color="Black", notes_path=None, note_top=12, note_box=False, ass_extra=None):
     print("🔥 Burning subtitles...", flush=True)
     base_srt, _ = os.path.splitext(srt_path)
     ass_path = base_srt + ".ass"
@@ -6502,6 +6502,16 @@ def burn_subtitle(video_path, srt_path, layout, main_lang, cn_font, en_font, ja_
     width, height = get_video_dimensions(video_path)
     print(f"📐 Video Resolution: {width}x{height}")
  
+    # A cached ASS from a run without glossary notes would silently drop the
+    # overlay, so rebuild it when notes are requested but missing inside.
+    if notes_path and os.path.exists(ass_path):
+        try:
+            with open(ass_path, "r", encoding="utf-8", errors="ignore") as fh:
+                if "NoteText" not in fh.read(8192):
+                    os.remove(ass_path)
+        except OSError:
+            pass
+
     if not os.path.exists(ass_path):
          cmd = list(SRT2ASS_CMD) + [srt_path, ass_path, "--layout", layout, "--main-lang", main_lang, "--cn-font", cn_font, "--en-font", en_font, "--ja-font", ja_font, "--cn-size", cn_size, "--en-size", en_size, "--cn-color", cn_color, "--en-color", en_color]
          if ja_size: cmd += ["--ja-size", str(ja_size)]
@@ -6509,6 +6519,10 @@ def burn_subtitle(video_path, srt_path, layout, main_lang, cn_font, en_font, ja_
          if not bg_box: cmd.append("--no-bg-box")
          cmd += ["--bg-opacity", str(max(0, min(100, int(bg_opacity))))]
          cmd += ["--bg-color", str(bg_color)]
+         if notes_path:
+             cmd += ["--annotations", notes_path, "--note-top", str(max(0, min(40, int(note_top))))]
+             if note_box: cmd += ["--note-box"]
+             if ass_extra: cmd += list(ass_extra)
          subprocess.run(cmd, check=True, creationflags=CREATE_NO_WINDOW)
         
     video_base = os.path.splitext(os.path.basename(video_path))[0]
@@ -6613,7 +6627,7 @@ def extract_cover_art(audio_path, out_path):
     return None
 
 
-def burn_audio_subtitles(audio_path, srt_path, layout, main_lang, cn_font, en_font, ja_font, cn_size, en_size, cn_color, en_color, bg_box=True, quality="high", ja_size=None, bg_opacity=81, bg_color="Black"):
+def burn_audio_subtitles(audio_path, srt_path, layout, main_lang, cn_font, en_font, ja_font, cn_size, en_size, cn_color, en_color, bg_box=True, quality="high", ja_size=None, bg_opacity=81, bg_color="Black", notes_path=None, note_top=12, note_box=False, ass_extra=None):
     """Burn subtitles into an audio-only file by looping the embedded cover art
     into a video stream and rendering the ASS subtitles onto it. Output is an MP4
     (so the result is uploadable to Bilibili etc.). Returns output path or None."""
@@ -6627,6 +6641,14 @@ def burn_audio_subtitles(audio_path, srt_path, layout, main_lang, cn_font, en_fo
     width, height = get_video_dimensions(audio_path)  # cover-art dims (e.g. 500x500)
     print(f"📐 Cover Resolution: {width}x{height}")
  
+    if notes_path and os.path.exists(ass_path):
+        try:
+            with open(ass_path, "r", encoding="utf-8", errors="ignore") as fh:
+                if "NoteText" not in fh.read(8192):
+                    os.remove(ass_path)
+        except OSError:
+            pass
+
     if not os.path.exists(ass_path):
          cmd = list(SRT2ASS_CMD) + [srt_path, ass_path, "--layout", layout, "--main-lang", main_lang,
                                     "--cn-font", cn_font, "--en-font", en_font, "--ja-font", ja_font,
@@ -6637,6 +6659,10 @@ def burn_audio_subtitles(audio_path, srt_path, layout, main_lang, cn_font, en_fo
          if not bg_box: cmd.append("--no-bg-box")
          cmd += ["--bg-opacity", str(max(0, min(100, int(bg_opacity))))]
          cmd += ["--bg-color", str(bg_color)]
+         if notes_path:
+             cmd += ["--annotations", notes_path, "--note-top", str(max(0, min(40, int(note_top))))]
+             if note_box: cmd += ["--note-box"]
+             if ass_extra: cmd += list(ass_extra)
          subprocess.run(cmd, check=True, creationflags=CREATE_NO_WINDOW)
 
     cover_path = os.path.join(workdir, f"tmp_cover_{uid}.jpg")
@@ -6879,6 +6905,56 @@ def main():
         help="Upload destinations; overrides the individual upload flags",
     )
     parser.add_argument("--multilang", action="store_true", help="Enable per-segment language detection for mixed-language videos")
+    parser.add_argument(
+        "--notes-level",
+        default=DEFAULTS.get("notes_level", "off"),
+        choices=["off", "minimal", "standard", "rich"],
+        help="On-screen glossary note density (off/minimal/standard/rich)",
+    )
+    parser.add_argument(
+        "--note-top",
+        type=int,
+        default=DEFAULTS.get("note_top", 12),
+        help="Glossary band offset from the top edge, percent of frame height",
+    )
+    parser.add_argument(
+        "--note-box",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULTS.get("note_box", False),
+        help="Draw a translucent box behind glossary notes",
+    )
+    parser.add_argument(
+        "--cn-type",
+        default=DEFAULTS.get("cn_type", "bold"),
+        help="Chinese subtitle type style",
+    )
+    parser.add_argument(
+        "--en-type",
+        default=DEFAULTS.get("en_type", "bold"),
+        help="English subtitle type style",
+    )
+    parser.add_argument(
+        "--note-type",
+        default=DEFAULTS.get("note_type", "italic"),
+        help="Glossary note type style",
+    )
+    parser.add_argument(
+        "--sub-bottom",
+        type=float,
+        default=DEFAULTS.get("sub_bottom", 3.5),
+        help="Subtitle block offset from the bottom edge, percent of frame height",
+    )
+    parser.add_argument("--note-font", default=DEFAULTS.get("note_font", ""), help="Font family for glossary notes")
+    parser.add_argument("--note-size", default=DEFAULTS.get("note_size", ""), help="Font size for glossary notes")
+    parser.add_argument("--ja-type", default=DEFAULTS.get("ja_type", ""), help="Japanese run type style, +-joined (normal/italic/bold/outline)")
+    parser.add_argument("--ja-color", default=DEFAULTS.get("ja_color", ""), help="Japanese run text colour")
+    parser.add_argument("--ja-outline-color", default=DEFAULTS.get("ja_outline_color", ""), help="Japanese run stroke colour")
+    parser.add_argument("--cn-outline-color", default=DEFAULTS.get("cn_outline_color", "Black"), help="Stroke colour for the Chinese track")
+    parser.add_argument("--en-outline-color", default=DEFAULTS.get("en_outline_color", "Black"), help="Stroke colour for the foreign track")
+    parser.add_argument("--note-color", default=DEFAULTS.get("note_color", "White"), help="Glossary note text colour")
+    parser.add_argument("--note-outline-color", default=DEFAULTS.get("note_outline_color", "Black"), help="Stroke colour for glossary notes")
+    parser.add_argument("--note-box-color", default=DEFAULTS.get("note_box_color", "Black"), help="Glossary note background box colour")
+    parser.add_argument("--note-box-opacity", type=int, default=DEFAULTS.get("note_box_opacity", 62), help="Glossary note background opacity percentage")
     args = parser.parse_args()
 
     upload_targets = resolve_upload_targets(args)
@@ -7246,6 +7322,8 @@ def main():
         try:
             py_exe = get_python_exe()
             cmd = [py_exe, SMART_TRANSLATE_CMD[1], src_srt, "--style", args.style, "--model", args.llm_model, "--trans-mode", getattr(args, "trans_mode", "balanced")]
+            if getattr(args, "notes_level", "off") not in (None, "", "off"):
+                cmd.extend(["--notes-level", args.notes_level])
             if getattr(args, "llm_provider", None):
                 cmd.extend(["--provider", args.llm_provider])
             # Stream output in real-time so the user sees progress
@@ -7290,6 +7368,39 @@ def main():
     
     print(f"📍 Final subtitle for burning: {os.path.basename(final_srt)}", flush=True)
     
+    notes_path = None
+    if getattr(args, "notes_level", "off") not in (None, "", "off"):
+        notes_path = find_notes_srt(final_srt)
+        if notes_path:
+            print(f"📚 Glossary notes: {os.path.basename(notes_path)}", flush=True)
+        else:
+            print("⚠️ Glossary notes requested but none generated for this project.", flush=True)
+    note_top = max(0, min(40, int(getattr(args, "note_top", 12))))
+    ass_extra = [
+        "--cn-type", str(getattr(args, "cn_type", "bold")),
+        "--en-type", str(getattr(args, "en_type", "bold")),
+        "--note-type", str(getattr(args, "note_type", "italic+outline")),
+        "--sub-bottom", str(max(0.0, min(25.0, float(getattr(args, "sub_bottom", 3.5))))),
+    ]
+    if getattr(args, "note_font", ""):
+        ass_extra += ["--note-font", str(args.note_font)]
+    if getattr(args, "note_size", ""):
+        ass_extra += ["--note-size", str(args.note_size)]
+    if getattr(args, "ja_type", ""):
+        ass_extra += ["--ja-type", str(args.ja_type)]
+    if getattr(args, "ja_color", ""):
+        ass_extra += ["--ja-color", str(args.ja_color)]
+    if getattr(args, "ja_outline_color", ""):
+        ass_extra += ["--ja-outline-color", str(args.ja_outline_color)]
+    ass_extra += [
+        "--cn-outline-color", str(args.cn_outline_color),
+        "--en-outline-color", str(args.en_outline_color),
+        "--note-color", str(args.note_color),
+        "--note-outline-color", str(args.note_outline_color),
+        "--note-box-color", str(args.note_box_color),
+        "--note-box-opacity", str(max(0, min(100, int(args.note_box_opacity)))),
+    ]
+
     video_base = os.path.splitext(os.path.basename(video_path))[0]
     marker_file = os.path.join(workdir, ".burn_complete")
     
@@ -7301,7 +7412,7 @@ def main():
         if os.path.exists(out_video) and os.path.getsize(out_video) > 1024 * 1024 and os.path.exists(marker_file):
             print(f"✅ Found existing hardsub: {os.path.basename(out_video)} (Skipping burn stage)")
         else:
-            burn_audio_subtitles(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color)
+            burn_audio_subtitles(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color, notes_path=notes_path, note_top=note_top, note_box=bool(getattr(args, "note_box", False)), ass_extra=ass_extra)
     else:
        # Check if hardsub already exists (video path)
        video_ext = os.path.splitext(video_path)[1]
@@ -7309,7 +7420,7 @@ def main():
        if os.path.exists(out_video) and os.path.getsize(out_video) > 1024 * 1024 and os.path.exists(marker_file):
             print(f"✅ Found existing hardsub: {os.path.basename(out_video)} (Skipping burn stage)")
        else:
-            burn_subtitle(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color)
+            burn_subtitle(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color, notes_path=notes_path, note_top=note_top, note_box=bool(getattr(args, "note_box", False)), ass_extra=ass_extra)
     
     print("✅ All done!", flush=True)
 

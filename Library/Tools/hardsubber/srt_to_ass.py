@@ -271,6 +271,34 @@ def parse_annotations(path):
     return notes
 
 
+# Per-track type styles are a multi-select of normal / italic / bold /
+# outline, stored as a "+"-joined canonical string (e.g. "italic+outline").
+# Only "outline" draws a stroke, so its colour control is gated on it.
+SUBTITLE_TYPE_PARTS = ("normal", "italic", "bold", "outline")
+DEFAULT_SUBTITLE_TYPE = "bold"
+DEFAULT_NOTE_TYPE = "italic+outline"
+
+
+def normalize_subtitle_type(value, default=DEFAULT_SUBTITLE_TYPE):
+    raw = [p.strip().lower() for p in str(value or "").split("+")]
+    parts = [p for p in raw if p in SUBTITLE_TYPE_PARTS]
+    if not parts:
+        parts = [p for p in str(default).split("+") if p in SUBTITLE_TYPE_PARTS] or ["normal"]
+    parts = [p for p in parts if p != "normal"]
+    if not parts:
+        return "normal"
+    return "+".join(p for p in SUBTITLE_TYPE_PARTS if p in parts)
+
+
+def subtitle_type_flags(value, default=DEFAULT_SUBTITLE_TYPE):
+    parts = set(normalize_subtitle_type(value, default).split("+"))
+    return {
+        "bold": 1 if "bold" in parts else 0,
+        "italic": 1 if "italic" in parts else 0,
+        "outline": 2 if "outline" in parts else 0,
+    }
+
+
 try:
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -294,6 +322,12 @@ class TkinterConfig:
         # Japanese font: used for kana-bearing text. Shares color/size with EN.
         # Hiragino Sans on macOS, Yu Gothic on Windows, fallback to en_font.
         self.ja_font = "Hiragino Sans"
+        # Japanese runs inside either track. None follows the English track so
+        # existing projects keep their current look until configured.
+        self.ja_size = None
+        self.ja_type = None
+        self.ja_color = None
+        self.ja_outline_color = None
 
         # On-screen glossary notes, drawn as a band near the top of the frame.
         self.annotations = []      # [{'start','end','text'}] in seconds
@@ -303,7 +337,22 @@ class TkinterConfig:
         # Percent of frame height. Kept off the very top edge so platform
         # chrome (player nav, badges, live counters) never sits on the notes.
         self.note_top = 12
+        # Default note look: plain white italic text with a black outline and
+        # no background box, so the band reads as a caption rather than a
+        # second subtitle. All of it is overridable from the CLI/GUI.
+        self.note_box = False
+        self.note_outline_color = "&H00000000"
+        self.note_box_color = "Black"
         self.note_box_opacity = 62
+        # Type styles per track: normal / italic / bold / outline.
+        self.cn_type = DEFAULT_SUBTITLE_TYPE
+        self.en_type = DEFAULT_SUBTITLE_TYPE
+        self.note_type = DEFAULT_NOTE_TYPE
+        # Subtitle block offset from the bottom edge, percent of height.
+        self.sub_bottom = 3.5
+        # Per-track stroke colours (ASS &HBBGGRR).
+        self.cn_outline_color = "&H00000000"
+        self.en_outline_color = "&H00000000"
 
         self.bg_box = True # Default enabled
         self.bg_opacity = 81 # Preserves the previous fixed alpha value (&H30&)
@@ -446,7 +495,10 @@ class TkinterConfig:
         root.mainloop()
 
     def get_metrics(self, lang):
-        size_key = self.cn_size if lang == 'cn' else self.en_size
+        if lang == 'ja':
+            size_key = str(self.ja_size) if self.ja_size else self.en_size
+        else:
+            size_key = self.cn_size if lang == 'cn' else self.en_size
 
         # --- Resolution Adaptive Scaling ---
         # Base design resolution is 1080p (height 1080, width 1920)
@@ -521,14 +573,48 @@ def generate_ass(parsed, output_path, config):
     base_color = config.cn_color if config.mode != 'en' else config.en_color
 
     # Dynamic Margins based on resolution
-    v_margin = int(config.height * 0.035) # approx 3.5%
+    v_margin = int(config.height * max(0.0, min(25.0, config.sub_bottom)) / 100.0)
     h_margin = int(config.width * 0.04)   # approx 4%
 
     # Glossary note band: near the top of the frame but below the edge, so
     # platform overlays (player nav, badges) never collide with the notes.
     note_font = config.note_font or config.cn_font
-    fs_note = config.note_size or max(16, int(fs_cn * 0.52))
+    try:
+        note_size_cfg = int(str(config.note_size).strip())
+    except (TypeError, ValueError):
+        note_size_cfg = None
+    fs_note = note_size_cfg or max(16, int(fs_cn * 0.52))
     note_top_margin = int(config.height * max(0.0, min(40.0, config.note_top)) / 100.0)
+    cn_flags = subtitle_type_flags(config.cn_type)
+    en_flags = subtitle_type_flags(config.en_type)
+    note_flags = subtitle_type_flags(config.note_type, DEFAULT_NOTE_TYPE)
+    text_style = "TextCN" if config.mode != 'en' else "TextEN"
+    # Japanese runs get their own track styling; unset values follow English.
+    ja_flags = subtitle_type_flags(config.ja_type or config.en_type)
+    fs_ja, _wrap_ja = config.get_metrics('ja')
+    ja_tags = (
+        f"\\fn{config.ja_font}\\fs{fs_ja}\\c{config.ja_color or config.en_color}"
+        f"\\3c{config.ja_outline_color or config.en_outline_color}"
+        f"\\b{ja_flags['bold']}\\i{ja_flags['italic']}\\bord{ja_flags['outline']}"
+    )
+
+    def _style_row(name, font, size, color, flags, outline_color="&H00000000"):
+        bold = -1 if flags["bold"] else 0
+        italic = -1 if flags["italic"] else 0
+        return (
+            f"Style: {name},{font},{size},{color},&H000000FF,{outline_color},"
+            f"&H00000000,{bold},{italic},0,0,100,100,0,0,1,{flags['outline']},0,2,"
+            f"{h_margin},{h_margin},{v_margin},1"
+        )
+
+    text_cn_style = _style_row("TextCN", config.cn_font, fs_cn, config.cn_color, cn_flags, config.cn_outline_color)
+    text_en_style = _style_row("TextEN", config.en_font, fs_en, config.en_color, en_flags, config.en_outline_color)
+    note_text_style = (
+        f"Style: NoteText,{note_font},{fs_note},{config.note_color},&H000000FF,"
+        f"{config.note_outline_color},&H00000000,{-1 if note_flags['bold'] else 0},"
+        f"{-1 if note_flags['italic'] else 0},0,0,100,100,0,0,1,{note_flags['outline']},0,7,"
+        f"{h_margin},{h_margin},{note_top_margin},1"
+    )
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -540,9 +626,10 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: BoxBase,{base_font},{base_size},&HFF000000,&H000000FF,&H80202020,&H80202020,-1,0,0,0,100,100,0,0,1,0,0,2,{h_margin},{h_margin},{v_margin},1
-Style: TextTop,{base_font},{base_size},{base_color},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,0,2,{h_margin},{h_margin},{v_margin},1
+{text_cn_style}
+{text_en_style}
 Style: NoteBox,{note_font},{fs_note},&HFF000000,&H000000FF,&H80202020,&H80202020,-1,0,0,0,100,100,0,0,1,0,0,7,{h_margin},{h_margin},{note_top_margin},1
-Style: NoteText,{note_font},{fs_note},{config.note_color},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,{h_margin},{h_margin},{note_top_margin},1
+{note_text_style}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -603,7 +690,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                      def replace_ja(m):
                          txt = m.group(0)
                          if re.search(r'[\u3040-\u30ff\u31f0-\u31ff]', txt):
-                             return f"{{\\fn{config.ja_font}}}{txt}{{\\r}}"
+                            return f"{{{ja_tags}}}{txt}{{\\rTextCN}}"
                          return txt
                      processed = re.sub(r'[\u3040-\u30ff\u31f0-\u31ff\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\s]+', replace_ja, line)
 
@@ -611,7 +698,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                      def replace_en(m):
                          txt = m.group(0)
                          if re.search(r'[a-zA-Z]', txt):
-                             return f"{{\\fn{config.en_font}}}{txt}{{\\r}}"
+                            return f"{{\\fn{config.en_font}}}{txt}{{\\rTextCN}}"
                          return txt
                      processed = re.sub(r'[a-zA-Z0-9\s\.,;:!?\'"%\-\(\)\[\]\/\*\+\=\&\$\#\@\<\>\_\`\^\|]+', replace_en, processed)
                      final_parts.append(processed)
@@ -626,7 +713,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     def replace_ja_en(m):
                         txt = m.group(0)
                         if re.search(r'[぀-ヿㇰ-ㇿ]', txt):
-                            return f"{{\\fn{config.ja_font}}}{txt}{{\\fn{config.en_font}}}"
+                            return f"{{{ja_tags}}}{txt}{{\\rTextEN}}"
                         return txt
                     part = re.sub(r'[\u3040-\u30ff\u31f0-\u31ff\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\s]+', replace_ja_en, part)
                     en_processed_parts.append(part)
@@ -650,7 +737,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     if en_final_txt:
                         if final_content: final_content += "\\N"
                         # Append EN with overrides
-                        final_content += f"{{\\fn{config.en_font}\\fs{fs_en}\\c{config.en_color}}}{en_final_txt}"
+                        final_content += (
+                            f"{{\\fn{config.en_font}\\fs{fs_en}\\c{config.en_color}"
+                            f"\\3c{config.en_outline_color}"
+                            f"\\b{en_flags['bold']}\\i{en_flags['italic']}\\bord{en_flags['outline']}}}"
+                            f"{en_final_txt}"
+                        )
                         for l in en_final_txt.split('\\N'): lines_to_draw.append((l, fs_en, fs_en * CHAR_W_EN_RATIO))
                 else:
                     # EN First (Base Style)
@@ -661,7 +753,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     if cn_final_txt:
                         if final_content: final_content += "\\N"
                         # Append CN with overrides
-                        final_content += f"{{\\fn{config.cn_font}\\fs{fs_cn}\\c{config.cn_color}}}{cn_final_txt}"
+                        final_content += (
+                            f"{{\\fn{config.cn_font}\\fs{fs_cn}\\c{config.cn_color}"
+                            f"\\3c{config.cn_outline_color}"
+                            f"\\b{cn_flags['bold']}\\i{cn_flags['italic']}\\bord{cn_flags['outline']}}}"
+                            f"{cn_final_txt}"
+                        )
                         for l in cn_final_txt.split('\\N'): lines_to_draw.append((l, fs_cn, fs_cn))
 
             elif config.mode == 'cn':
@@ -737,7 +834,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             if config.bg_box:
                 f.write(f"Dialogue: 0,{p['s']},{p['e']},BoxBase,,0,0,0,,{drawing_code}\n")
-            f.write(f"Dialogue: 1,{p['s']},{p['e']},TextTop,,0,0,0,,{final_content}\n")
+            f.write(f"Dialogue: 1,{p['s']},{p['e']},{text_style},,0,0,0,,{final_content}\n")
 
         if config.annotations:
             _write_note_events(f, config, note_font, fs_note, note_top_margin)
@@ -757,7 +854,7 @@ def _write_note_events(f, config, note_font, fs_note, note_top_margin):
     band_limit = config.height * 0.42
     wrap_units = max(18, int((config.width * 0.86) / fs_note))
     bg_alpha = 255 - round(config.note_box_opacity * 255 / 100)
-    box_hex = config.box_color_map.get(config.bg_color, config.bg_color)
+    box_hex = config.box_color_map.get(config.note_box_color, config.note_box_color)
     box_hex = box_hex.replace("&H", "").replace("&", "") or "101010"
     lanes = []
     drawn = 0
@@ -773,7 +870,14 @@ def _write_note_events(f, config, note_font, fs_note, note_top_margin):
             continue
         units = max(get_visual_length(re.sub(r'{\\.*?}', '', l)) for l in lines)
         box_w = int(units * fs_note) + pad_h * 2
-        box_h = line_h * len(lines) + pad_v * 2
+        text_h = line_h * len(lines)
+        if config.note_box:
+            box_h = text_h + pad_v * 2
+            text_y_offset = pad_v
+        else:
+            # Without a box the lane only needs the text plus a little air.
+            box_h = text_h + int(fs_note * 0.25)
+            text_y_offset = 0
         lane = next((i for i, free in enumerate(lanes) if free <= start), None)
         if lane is None:
             if len(lanes) >= max_lanes:
@@ -790,16 +894,17 @@ def _write_note_events(f, config, note_font, fs_note, note_top_margin):
         y_b = y_top + box_h
         s_ts = _seconds_to_ass(start)
         e_ts = _seconds_to_ass(end)
-        drawing = (
-            f"{{\\an7\\pos(0,0)\\p1\\c&H{box_hex}&\\3c&H{box_hex}&"
-            f"\\alpha&H{bg_alpha:02X}&}}m {x_l} {y_top} l {x_r} {y_top} "
-            f"l {x_r} {y_b} l {x_l} {y_b} {{\\p0}}"
-        )
-        f.write(f"Dialogue: 2,{s_ts},{e_ts},NoteBox,,0,0,0,,{drawing}\n")
+        if config.note_box:
+            drawing = (
+                f"{{\\an7\\pos(0,0)\\p1\\c&H{box_hex}&\\3c&H{box_hex}&"
+                f"\\alpha&H{bg_alpha:02X}&}}m {x_l} {y_top} l {x_r} {y_top} "
+                f"l {x_r} {y_b} l {x_l} {y_b} {{\\p0}}"
+            )
+            f.write(f"Dialogue: 2,{s_ts},{e_ts},NoteBox,,0,0,0,,{drawing}\n")
         text = "\\N".join(lines)
         f.write(
             f"Dialogue: 3,{s_ts},{e_ts},NoteText,,0,0,0,,"
-            f"{{\\an7\\pos({x_l + pad_h},{y_top + pad_v})}}{text}\n"
+            f"{{\\an7\\pos({x_l + pad_h},{y_top + text_y_offset})}}{text}\n"
         )
         drawn += 1
     if drawn < len(config.annotations):
@@ -850,6 +955,19 @@ if __name__ == "__main__":
     parser.add_argument("--note-font", help="Font family for glossary notes")
     parser.add_argument("--note-size", type=int, help="Font size for glossary notes")
     parser.add_argument("--note-color", help="Glossary note colour name or ASS &HBBGGRR literal")
+    parser.add_argument("--note-box", action="store_true", help="Draw a translucent box behind glossary notes")
+    parser.add_argument("--note-type", default=DEFAULT_NOTE_TYPE, help="Glossary note type style, +-joined (normal/italic/bold/outline)")
+    parser.add_argument("--cn-type", default=DEFAULT_SUBTITLE_TYPE, help="Chinese subtitle type style, +-joined (normal/italic/bold/outline)")
+    parser.add_argument("--en-type", default=DEFAULT_SUBTITLE_TYPE, help="English subtitle type style, +-joined (normal/italic/bold/outline)")
+    parser.add_argument("--ja-type", help="Japanese run type style, +-joined (normal/italic/bold/outline)")
+    parser.add_argument("--ja-color", help="Japanese run text colour")
+    parser.add_argument("--ja-outline-color", help="Japanese run stroke colour")
+    parser.add_argument("--sub-bottom", type=float, default=3.5, help="Subtitle block offset from the bottom edge, percent of frame height")
+    parser.add_argument("--cn-outline-color", help="Stroke colour for the Chinese track")
+    parser.add_argument("--en-outline-color", help="Stroke colour for the foreign track")
+    parser.add_argument("--note-outline-color", help="Stroke colour for glossary notes")
+    parser.add_argument("--note-box-color", help="Glossary note background box colour")
+    parser.add_argument("--note-box-opacity", type=int, default=62, help="Glossary note background opacity percentage (0-100)")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing ASS file instead of versioning")
 
     args = parser.parse_args()
@@ -862,6 +980,10 @@ if __name__ == "__main__":
     if args.cn_font: config.cn_font = args.cn_font
     if args.en_font: config.en_font = args.en_font
     if args.ja_font: config.ja_font = args.ja_font
+    if args.ja_size: config.ja_size = args.ja_size
+    if args.ja_type: config.ja_type = args.ja_type
+    if args.ja_color: config.ja_color = config.color_map.get(args.ja_color, args.ja_color)
+    if args.ja_outline_color: config.ja_outline_color = config.color_map.get(args.ja_outline_color, args.ja_outline_color)
     if args.cn_size: config.cn_size = args.cn_size
     if args.en_size: config.en_size = args.en_size
     if args.cn_color: config.cn_color = config.color_map.get(args.cn_color, args.cn_color)
@@ -882,6 +1004,21 @@ if __name__ == "__main__":
         config.note_size = args.note_size
     if args.note_color:
         config.note_color = config.color_map.get(args.note_color, args.note_color)
+    if args.note_box:
+        config.note_box = True
+    config.cn_type = args.cn_type
+    config.en_type = args.en_type
+    config.note_type = args.note_type
+    config.sub_bottom = max(0.0, min(25.0, args.sub_bottom))
+    if args.cn_outline_color:
+        config.cn_outline_color = config.color_map.get(args.cn_outline_color, args.cn_outline_color)
+    if args.en_outline_color:
+        config.en_outline_color = config.color_map.get(args.en_outline_color, args.en_outline_color)
+    if args.note_outline_color:
+        config.note_outline_color = config.color_map.get(args.note_outline_color, args.note_outline_color)
+    if args.note_box_color:
+        config.note_box_color = args.note_box_color
+    config.note_box_opacity = max(0, min(100, args.note_box_opacity))
 
     style_provided = any([args.layout, args.cn_font, args.en_font, args.cn_size, args.cn_color])
 

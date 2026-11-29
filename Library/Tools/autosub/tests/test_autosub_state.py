@@ -450,8 +450,29 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui.en_size_var = SimpleNamespace(get=lambda: "36")
         gui.jp_size_var = SimpleNamespace(get=lambda: "36")
         gui.bg_box_var = SimpleNamespace(get=lambda: True)
+        gui.bg_opacity_var = SimpleNamespace(get=lambda: 81)
+        gui.bg_color_var = SimpleNamespace(get=lambda: "Black")
         gui.quick_var = SimpleNamespace(get=lambda: False)
         gui.multilang_var = SimpleNamespace(get=lambda: False)
+        gui.font_family_maps = {}
+        gui.notes_level_var = SimpleNamespace(get=lambda: "off")
+        gui.note_top_var = SimpleNamespace(get=lambda: 12)
+        gui.note_box_var = SimpleNamespace(get=lambda: False)
+        gui.cn_type_var = SimpleNamespace(get=lambda: "bold")
+        gui.en_type_var = SimpleNamespace(get=lambda: "bold")
+        gui.note_type_var = SimpleNamespace(get=lambda: "italic")
+        gui.sub_bottom_var = SimpleNamespace(get=lambda: 3.5)
+        gui.note_font_var = SimpleNamespace(get=lambda: "STKaiti")
+        gui.note_size_var = SimpleNamespace(get=lambda: "")
+        gui.cn_outline_color_var = SimpleNamespace(get=lambda: "Black")
+        gui.en_outline_color_var = SimpleNamespace(get=lambda: "Black")
+        gui.note_color_var = SimpleNamespace(get=lambda: "White")
+        gui.note_outline_color_var = SimpleNamespace(get=lambda: "Black")
+        gui.note_box_color_var = SimpleNamespace(get=lambda: "Black")
+        gui.note_box_opacity_var = SimpleNamespace(get=lambda: 62)
+        gui.jp_type_var = SimpleNamespace(get=lambda: "")
+        gui.jp_color_var = SimpleNamespace(get=lambda: "")
+        gui.jp_outline_color_var = SimpleNamespace(get=lambda: "")
         gui.cookies_var = SimpleNamespace(get=lambda: "")
         gui.output_dir_var = SimpleNamespace(get=lambda: "")
         gui.sync_gdrive_var = SimpleNamespace(get=lambda: "")
@@ -503,8 +524,29 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui.en_size_var = SimpleNamespace(get=lambda: "36")
         gui.jp_size_var = SimpleNamespace(get=lambda: "36")
         gui.bg_box_var = SimpleNamespace(get=lambda: True)
+        gui.bg_opacity_var = SimpleNamespace(get=lambda: 81)
+        gui.bg_color_var = SimpleNamespace(get=lambda: "Black")
         gui.quick_var = SimpleNamespace(get=lambda: False)
         gui.multilang_var = SimpleNamespace(get=lambda: False)
+        gui.font_family_maps = {}
+        gui.notes_level_var = SimpleNamespace(get=lambda: "off")
+        gui.note_top_var = SimpleNamespace(get=lambda: 12)
+        gui.note_box_var = SimpleNamespace(get=lambda: False)
+        gui.cn_type_var = SimpleNamespace(get=lambda: "bold")
+        gui.en_type_var = SimpleNamespace(get=lambda: "bold")
+        gui.note_type_var = SimpleNamespace(get=lambda: "italic")
+        gui.sub_bottom_var = SimpleNamespace(get=lambda: 3.5)
+        gui.note_font_var = SimpleNamespace(get=lambda: "STKaiti")
+        gui.note_size_var = SimpleNamespace(get=lambda: "")
+        gui.cn_outline_color_var = SimpleNamespace(get=lambda: "Black")
+        gui.en_outline_color_var = SimpleNamespace(get=lambda: "Black")
+        gui.note_color_var = SimpleNamespace(get=lambda: "White")
+        gui.note_outline_color_var = SimpleNamespace(get=lambda: "Black")
+        gui.note_box_color_var = SimpleNamespace(get=lambda: "Black")
+        gui.note_box_opacity_var = SimpleNamespace(get=lambda: 62)
+        gui.jp_type_var = SimpleNamespace(get=lambda: "")
+        gui.jp_color_var = SimpleNamespace(get=lambda: "")
+        gui.jp_outline_color_var = SimpleNamespace(get=lambda: "")
         gui.cookies_var = SimpleNamespace(get=lambda: "")
         gui.output_dir_var = SimpleNamespace(get=lambda: "")
         gui.sync_gdrive_var = SimpleNamespace(get=lambda: "")
@@ -2722,50 +2764,35 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         self.assertTrue(os.path.exists(full_video))
 
     def test_generate_upload_metadata_uses_llm_client_model_name(self):
-        """The shared description and summary-title calls use the model name."""
+        """The single-pass metadata call uses the configured model name."""
         workdir = os.path.join(self.temp_dir, "metadata_llm_interface")
         os.makedirs(workdir)
         hardsub = os.path.join(workdir, "video_hardsub.mp4")
         with open(hardsub, "w") as handle:
             handle.write("video")
         llm_client = MagicMock()
-        llm_client.generate_content.side_effect = [
-            "共享简介：卡普谈Palantir数据整合，不做服务；客户没有销售团队也大规模采用。",
-            '{"title":"卡普谈Palantir数据整合，不做服务并坚持工程为本","evidence":["卡普谈Palantir数据整合"]}',
-            '{"title":"卡普谈Palantir数据整合","evidence":["卡普谈Palantir数据整合"]}',
-            '{"central_claim":"卡普谈Palantir数据整合","candidates":[{"title":"Palantir没有销售团队，客户却大规模采用","evidence":["我们没有销售团队，却看到了大规模的采用。"]}]}',
-        ]
+        llm_client.generate_content.return_value = json.dumps(
+            {
+                "main_thesis": "卡普谈Palantir数据整合，不做服务",
+                "description": (
+                    "共享简介：卡普谈Palantir数据整合，不做服务；"
+                    "Palantir没有销售团队也实现客户大规模采用，坚持工程产品化路线。"
+                ),
+                "bili_titles": ["卡普谈Palantir数据整合，不做服务并坚持工程为本"],
+                "wechat_titles": ["卡普谈Palantir数据整合"],
+                "cover_titles": ["Palantir没有销售团队，客户却大规模采用"],
+            },
+            ensure_ascii=False,
+        )
         subtitle_title = MagicMock()
         subtitle_title.SubtitleTitleError = ValueError
         subtitle_title._title_has_quality_issue.return_value = False
         subtitle_title.build_subtitle_grounded_title.return_value = SimpleNamespace(
             title="Palantir是什么"
         )
-        subtitle_title.read_subtitle_text.return_value = ("字幕内容", "subtitle.srt")
         subtitle_title.read_full_subtitle_text.return_value = (
             "卡普谈Palantir数据整合，不做服务。我们没有销售团队，却看到了大规模的采用。",
             "subtitle.srt",
-        )
-        subtitle_title.parse_llm_title_response.return_value = (
-            "卡普谈Palantir数据整合",
-            ("卡普谈Palantir数据整合",),
-        )
-        subtitle_title.parse_llm_title_candidates.side_effect = [
-            (
-                "卡普谈Palantir数据整合，不做服务并坚持工程为本",
-                (("卡普谈Palantir数据整合，不做服务并坚持工程为本", ("卡普谈Palantir数据整合",)),),
-            ),
-            (
-                "卡普谈Palantir数据整合",
-                (("卡普谈Palantir数据整合", ("卡普谈Palantir数据整合",)),),
-            ),
-            (
-                "卡普谈Palantir数据整合",
-                (("Palantir没有销售团队，客户却大规模采用", ("我们没有销售团队，却看到了大规模的采用。",)),),
-            ),
-        ]
-        subtitle_title.validate_title_from_subtitle.return_value = (
-            "Palantir把数据整合做成产品",
         )
 
         with patch.object(autosub, "find_hardsub_video", return_value=hardsub), \
@@ -2780,45 +2807,24 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
                      "subtitle_title": subtitle_title,
                      "llm_utils": MagicMock(get_client=lambda: llm_client),
                  },
-            ):
+             ):
             metadata = autosub.generate_upload_metadata(workdir)
 
         self.assertEqual(
             metadata["description"],
-            "共享简介：卡普谈Palantir数据整合，不做服务；客户没有销售团队也大规模采用。",
+            "共享简介：卡普谈Palantir数据整合，不做服务；Palantir没有销售团队也实现客户大规模采用，坚持工程产品化路线。",
         )
         self.assertEqual(metadata["title"], "卡普谈Palantir数据整合，不做服务并坚持工程为本")
         self.assertEqual(metadata["wechat_title"], "卡普谈Palantir数据整合")
         self.assertEqual(metadata["cover_title"], "Palantir没有销售团队，客户却大规模采用")
-        self.assertEqual(llm_client.generate_content.call_count, 4)
+        self.assertEqual(llm_client.generate_content.call_count, 1)
         self.assertEqual(
             llm_client.generate_content.call_args.kwargs["model_name"],
             "glm-5.2",
         )
-        self.assertNotIn("视频标题：", llm_client.generate_content.call_args.args[0])
-        self.assertIn(
-            "所有数字、金额、时间和公司关系必须逐字来自字幕",
-            llm_client.generate_content.call_args_list[0].args[0],
-        )
-        self.assertIn(
-            "不得换算数量级",
-            llm_client.generate_content.call_args_list[0].args[0],
-        )
-        self.assertIn(
-            "视频简介：\n共享简介：卡普谈Palantir数据整合，不做服务；客户没有销售团队也大规模采用。",
-            llm_client.generate_content.call_args_list[1].args[0],
-        )
-        self.assertIn("优先 20-40 个字符", llm_client.generate_content.call_args_list[1].args[0])
-        self.assertIn("基于完整中文字幕和视频简介", llm_client.generate_content.call_args_list[1].args[0])
-        self.assertIn("列出全片 5-8 个主要内容", llm_client.generate_content.call_args_list[1].args[0])
-        self.assertIn("生成 10 个候选", llm_client.generate_content.call_args_list[1].args[0])
-        self.assertIn("不要输出名词短语拼接", llm_client.generate_content.call_args_list[1].args[0])
-        self.assertIn("逐字复制字幕原文", llm_client.generate_content.call_args_list[1].args[0])
-        self.assertIn("B站表单标题：", llm_client.generate_content.call_args_list[2].args[0])
-        self.assertIn(
-            "B站标题只确定主题边界和必须保留的主体",
-            llm_client.generate_content.call_args_list[2].args[0],
-        )
+        prompt = llm_client.generate_content.call_args.args[0]
+        self.assertIn("宏观主线优先", prompt)
+        self.assertIn("卡普谈Palantir数据整合", prompt)
         plain_title_calls = [
             call for call in subtitle_title.build_subtitle_grounded_title.call_args_list
             if call.kwargs.get("title_style") == "plain"
@@ -3367,6 +3373,248 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         self.assertIn("例如「大本」", cover_prompt)
         self.assertIn("人一到50，就没性生活了", cover_prompt)
 
+    def test_clipcut_topic_map_anchors_whole_video_title_prompt(self):
+        """ClipCut planning context must guide, not replace, the whole-video title."""
+        llm_client = MagicMock()
+        subtitle_title = MagicMock()
+        subtitle_title.SubtitleTitleError = ValueError
+        subtitle_title.parse_llm_title_candidates.return_value = (
+            "嘉宾为企业整合数据，不做服务，坚持工程为本",
+            (("嘉宾为企业整合数据，不做服务，坚持工程为本", ("嘉宾为企业整合数据，不做服务，坚持工程为本。",)),),
+        )
+        subtitle_title.validate_title_from_subtitle.return_value = (
+            "嘉宾为企业整合数据，不做服务，坚持工程为本。"
+        )
+        plan = {
+            "primary_topics": ["Databricks", "企业AI"],
+            "metadata": {
+                "original_theme_zh": "Databricks CEO 访谈：AGI 与企业AI落地",
+                "chapter_audits": [
+                    {
+                        "title": "Live Demo",
+                        "decision": "keep",
+                        "reason": "包含企业AI演示",
+                    }
+                ],
+            },
+            "topic_map": [
+                {
+                    "topic_id": "T01",
+                    "chapter_title": "Live Demo",
+                    "title": "企业AI落地的四大障碍",
+                    "summary": "嘉宾分析上下文、安全、成本和锁定问题。",
+                    "is_filler": False,
+                }
+            ],
+        }
+
+        with patch.dict(sys.modules, {"subtitle_title": subtitle_title}):
+            title = autosub._generate_title_from_description(
+                "嘉宾谈Databricks和企业AI落地。",
+                "嘉宾为企业整合数据，不做服务，坚持工程为本。",
+                "嘉宾为企业整合数据，不做服务，坚持工程为本。",
+                llm_client,
+                "glm-5.2",
+                48,
+                source_title="Databricks CEO interview",
+                clipcut_plan=plan,
+            )
+
+        self.assertEqual(title, "嘉宾为企业整合数据，不做服务，坚持工程为本")
+        prompt = llm_client.generate_content.call_args.args[0]
+        self.assertIn("ClipCut 全片策划", prompt)
+        self.assertIn("核心主话题：Databricks、企业AI", prompt)
+        self.assertIn("核心中文主题：Databricks CEO 访谈", prompt)
+        self.assertIn("企业AI落地的四大障碍", prompt)
+        self.assertIn("不得直接照抄切片标题", prompt)
+
+    def test_clipcut_plan_reuse_checks_media_hash_and_avoids_subprocess(self):
+        """A completed matching plan is reused without another ClipCut run."""
+        workdir = os.path.join(self.temp_dir, "clipcut_reuse")
+        noads_dir = os.path.join(workdir, "noads")
+        os.makedirs(noads_dir)
+        hardsub = os.path.join(noads_dir, "video_hardsub.mp4")
+        subtitle = os.path.join(noads_dir, "video.bi.srt")
+        with open(hardsub, "w", encoding="utf-8") as handle:
+            handle.write("video")
+        with open(subtitle, "w", encoding="utf-8") as handle:
+            handle.write("字幕\n")
+        plan = {
+            "source": {
+                "render_video": hardsub,
+                "subtitle_path": subtitle,
+                "subtitle_sha256": autosub._sha256_file(subtitle),
+            },
+            "metadata": {"original_title": "Test Video"},
+            "stages": {
+                "analyze": {"status": "completed"},
+                "verify_and_plan": {"status": "completed"},
+            },
+            "topic_map": [{"topic_id": "T01", "title": "核心话题"}],
+            "clips": [{"clip_id": "clip_01", "title": "核心切片"}],
+        }
+        project_dir = os.path.join(noads_dir, ".clipcut", "reuse")
+        os.makedirs(project_dir)
+        project_path = os.path.join(project_dir, "project.json")
+        with open(project_path, "w", encoding="utf-8") as handle:
+            json.dump(plan, handle, ensure_ascii=False)
+
+        with patch.object(autosub.subprocess, "run") as mock_run:
+            found = autosub._ensure_clipcut_plan(
+                workdir,
+                hardsub,
+                subtitle,
+                source_title="Test Video",
+            )
+        mock_run.assert_not_called()
+        self.assertEqual(found[0], plan)
+        self.assertEqual(found[1], project_path)
+
+        with open(subtitle, "w", encoding="utf-8") as handle:
+            handle.write("变更后的字幕\n")
+        self.assertIsNone(
+            autosub._find_clipcut_plan(
+                workdir,
+                hardsub,
+                subtitle,
+                source_title="Test Video",
+            )
+        )
+
+    def test_clipcut_plan_cli_is_called_when_no_reusable_plan_exists(self):
+        workdir = os.path.join(self.temp_dir, "clipcut_new")
+        os.makedirs(workdir)
+        hardsub = os.path.join(workdir, "video_hardsub.mp4")
+        subtitle = os.path.join(workdir, "video.bi.srt")
+        with open(hardsub, "w", encoding="utf-8") as handle:
+            handle.write("video")
+        with open(subtitle, "w", encoding="utf-8") as handle:
+            handle.write("字幕\n")
+        plan = {
+            "source": {
+                "render_video": hardsub,
+                "subtitle_path": subtitle,
+                "subtitle_sha256": autosub._sha256_file(subtitle),
+            },
+            "metadata": {"original_title": "Test Video"},
+            "stages": {
+                "analyze": {"status": "completed"},
+                "verify_and_plan": {"status": "completed"},
+            },
+            "topic_map": [{"topic_id": "T01", "title": "核心话题"}],
+            "clips": [{"clip_id": "clip_01", "title": "核心切片"}],
+        }
+        project_path = os.path.join(workdir, "project.json")
+        completed = subprocess.CompletedProcess(
+            [],
+            0,
+            stdout="planning complete",
+            stderr="",
+        )
+        with patch.object(autosub, "_find_clipcut_plan", side_effect=[None, (plan, project_path)]), \
+             patch.object(autosub, "_clipcut_cli_path", return_value="/fake/clipcut"), \
+             patch.object(autosub, "get_video_duration", return_value=600.0), \
+             patch.object(autosub.os.path, "isfile", return_value=True), \
+             patch.object(autosub.subprocess, "run", return_value=completed) as mock_run:
+            with patch.dict(os.environ, {
+                "PYTHONHOME": "/python/3.14",
+                "PYTHONPATH": "/autosub/site-packages",
+                "VIRTUAL_ENV": "/autosub/.venv",
+            }):
+                found = autosub._ensure_clipcut_plan(
+                    workdir,
+                    hardsub,
+                    subtitle,
+                    source_title="Test Video",
+                    allow_subprocess=True,
+                )
+
+        self.assertEqual(found, (plan, project_path))
+        cmd = mock_run.call_args.args[0]
+        self.assertEqual(cmd[:3], ["/fake/clipcut", "plan", hardsub])
+        self.assertIn("--subtitle", cmd)
+        self.assertIn(subtitle, cmd)
+        self.assertIn("--title", cmd)
+        self.assertIn("Test Video", cmd)
+        child_env = mock_run.call_args.kwargs["env"]
+        self.assertNotIn("PYTHONHOME", child_env)
+        self.assertNotIn("PYTHONPATH", child_env)
+        self.assertNotIn("VIRTUAL_ENV", child_env)
+
+    def test_clipcut_plan_skips_short_video(self):
+        workdir = os.path.join(self.temp_dir, "clipcut_short")
+        os.makedirs(workdir)
+        hardsub = os.path.join(workdir, "video_hardsub.mp4")
+        subtitle = os.path.join(workdir, "video.bi.srt")
+        with open(hardsub, "w", encoding="utf-8") as handle:
+            handle.write("video")
+        with open(subtitle, "w", encoding="utf-8") as handle:
+            handle.write("字幕\n")
+
+        with patch.object(autosub, "_find_clipcut_plan", return_value=None), \
+             patch.object(autosub, "get_video_duration", return_value=91.0), \
+             patch.object(autosub.subprocess, "run") as mock_run:
+            found = autosub._ensure_clipcut_plan(
+                workdir,
+                hardsub,
+                subtitle,
+                source_title="Short Video",
+            )
+
+        self.assertIsNone(found)
+        mock_run.assert_not_called()
+
+    def test_generate_upload_metadata_persists_clipcut_project_reference(self):
+        """Metadata stores a ClipCut project reference and passes its plan onward."""
+        workdir = os.path.join(self.temp_dir, "metadata_clipcut_reference")
+        os.makedirs(workdir)
+        hardsub = os.path.join(workdir, "video_hardsub.mp4")
+        subtitle = os.path.join(workdir, "video.bi.srt")
+        with open(hardsub, "w", encoding="utf-8") as handle:
+            handle.write("video")
+        with open(subtitle, "w", encoding="utf-8") as handle:
+            handle.write("完整字幕\n")
+        plan = {
+            "primary_topics": ["企业AI"],
+            "metadata": {"original_theme_zh": "企业AI落地"},
+            "topic_map": [{"topic_id": "T01", "title": "企业AI落地"}],
+        }
+        project_path = os.path.join(workdir, ".clipcut", "test", "project.json")
+        llm_client = MagicMock()
+        llm_client.generate_content.return_value = "共享简介"
+        subtitle_title = MagicMock()
+        subtitle_title.SubtitleTitleError = ValueError
+        subtitle_title.read_full_subtitle_text.return_value = ("完整字幕", subtitle)
+        llm_utils = MagicMock(get_client=lambda: llm_client)
+
+        import title_engine
+        with patch.dict(
+            sys.modules,
+            {"subtitle_title": subtitle_title, "llm_utils": llm_utils},
+        ), patch.object(autosub, "find_hardsub_video", return_value=hardsub), \
+             patch.object(autosub, "_ensure_clipcut_plan", return_value=(plan, project_path)) as mock_ensure, \
+             patch.object(
+                 title_engine,
+                 "generate_unified_metadata",
+                 return_value={
+                     "description": "共享简介",
+                     "title": "足够长的B站标题用于测试",
+                     "cover_title": "封面标题足够长用于测试",
+                 },
+             ) as mock_unified:
+            metadata = autosub.generate_upload_metadata(
+                workdir,
+                include_wechat=False,
+                use_clipcut_plan=True,
+            )
+
+        mock_ensure.assert_called_once()
+        self.assertEqual(mock_unified.call_args.kwargs["clipcut_plan"], plan)
+        self.assertEqual(metadata["clipcut_project"]["path"], project_path)
+        with open(os.path.join(workdir, "upload_metadata.json"), encoding="utf-8") as handle:
+            saved = json.load(handle)
+        self.assertEqual(saved["clipcut_project"]["path"], project_path)
+
     def test_wechat_hook_fallback_derives_short_title_from_bili_title(self):
         """The Palantir title can yield a 16-character WeChat hook offline."""
         source_title = "Palantir expands tech talent pipeline with Meritocracy Fellowship"
@@ -3654,9 +3902,29 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
             subtitle_text,
             "subtitle.srt",
         )
-        subtitle_title._title_has_quality_issue.return_value = False
         llm_client = MagicMock()
         llm_client.DASHSCOPE_FALLBACK_CHAIN = []
+        bad_payload = json.dumps(
+            {
+                "bili_titles": ["AI"],
+                "wechat_titles": ["AI"],
+                "cover_titles": ["AI"],
+            },
+            ensure_ascii=False,
+        )
+        good_payload = json.dumps(
+            {
+                "bili_titles": ["Palantir整合数据不做服务"],
+                "wechat_titles": ["Palantir整合数据不做服务"],
+                "cover_titles": ["Palantir没有销售团队，客户却大规模采用"],
+            },
+            ensure_ascii=False,
+        )
+        llm_client.generate_content.side_effect = [
+            bad_payload,
+            bad_payload,
+            good_payload,
+        ]
 
         with patch.object(autosub, "find_upload_hardsub_video", return_value=hardsub), \
              patch.object(
@@ -3665,21 +3933,6 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
                  return_value="Palantir AIPCon 11 Panel",
              ), \
              patch.object(autosub, "_load_llm_defaults", return_value=("glm-5.2", "dashscope")), \
-             patch.object(
-                 autosub,
-                 "_generate_title_from_description",
-                 side_effect=["AI", "Palantir整合数据不做服务"],
-             ) as mock_title, \
-             patch.object(
-                 autosub,
-                 "_derive_wechat_title_from_bili_title",
-                 return_value="Palantir整合数据不做服务",
-             ) as mock_wechat_title, \
-             patch.object(
-                 autosub,
-                 "_generate_cover_title_from_full_subtitle",
-                 return_value="Palantir没有销售团队，客户却大规模采用",
-             ) as mock_cover, \
              patch.dict(
                  os.environ,
                 {"DASHSCOPE_METADATA_FALLBACK_MODELS": "glm-5.3"},
@@ -3704,11 +3957,9 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
             "Palantir没有销售团队，客户却大规模采用",
         )
         self.assertEqual(
-            [call.args[4] for call in mock_title.call_args_list],
-            ["glm-5.2", "glm-5.3"],
+            [c.kwargs["model_name"] for c in llm_client.generate_content.call_args_list],
+            ["glm-5.2", "glm-5.2", "glm-5.3"],
         )
-        self.assertEqual(mock_wechat_title.call_args.args[4], "glm-5.3")
-        self.assertEqual(mock_cover.call_args.args[2], "glm-5.3")
 
     def test_generate_upload_metadata_keeps_spoken_title_incomplete(self):
         """A spoken Bilibili title must not yield an offline WeChat title."""
@@ -3924,8 +4175,7 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         )
         with patch.object(autosub, "find_upload_hardsub_video", return_value=hardsub), \
              patch.object(autosub, "_load_llm_defaults", return_value=("glm-5.2", "dashscope")), \
-             patch.object(autosub, "_generate_title_from_description", side_effect=TimeoutError), \
-             patch.object(autosub, "_derive_wechat_title_from_bili_title", side_effect=TimeoutError), \
+             patch.object(autosub, "_fallback_bili_title_from_description", return_value=""), \
              patch.dict(
                  sys.modules,
                  {
@@ -4184,11 +4434,18 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         subtitle_title._title_has_quality_issue.return_value = False
         llm_client = MagicMock()
 
+        import title_engine
         with patch.object(autosub, "find_hardsub_video", return_value=hardsub), \
              patch.object(autosub, "_load_llm_defaults", return_value=("glm-5.2", "dashscope")), \
-             patch.object(autosub, "_generate_title_from_description", return_value="Palantir AIPCon访谈聚焦行业落地"), \
-             patch.object(autosub, "_derive_wechat_title_from_bili_title", return_value="Palantir访谈聚焦落地"), \
-             patch.object(autosub, "_generate_cover_title_from_full_subtitle", return_value="医院被攻击，就有人做不了透析"), \
+             patch.object(
+                 title_engine,
+                 "generate_unified_metadata",
+                 return_value={
+                     "title": "Palantir AIPCon访谈聚焦行业落地",
+                     "wechat_title": "Palantir访谈聚焦落地",
+                     "cover_title": "医院被攻击，就有人做不了透析",
+                 },
+             ), \
              patch.dict(
                  sys.modules,
                  {
@@ -4449,6 +4706,38 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
 
         self.assertFalse(autosub._title_has_naturalness_issue("医院被攻击，就有人做不了透析"))
         self.assertFalse(autosub._title_has_naturalness_issue("AIPCon访谈聚焦行业落地"))
+
+    def test_scene_fragment_titles_are_rejected(self):
+        """A predicate-less scene phrase cannot stand in for a form title."""
+        for title in ("在 SNU 的演讲中", "在 All In 论坛中", "从 2020 到 2026 年中"):
+            self.assertTrue(autosub._title_has_naturalness_issue(title))
+            self.assertTrue(autosub._shared_title_has_quality_issue(title))
+
+    def test_setting_nouns_do_not_pose_as_predicates(self):
+        """演讲 names a setting, so it must not satisfy the action-marker gate."""
+        self.assertTrue(
+            autosub._shared_title_has_quality_issue("在 SNU 的演讲中")
+        )
+        self.assertFalse(
+            autosub._shared_title_has_quality_issue("卡普在论坛谈成本减半")
+        )
+
+    def test_scene_lead_fallback_builds_a_person_claim_title(self):
+        """A summary opening with the scene still yields a readable title."""
+        description = (
+            "在 SNU 的演讲中，Madison Huang 分享了自己从专业厨师、侍酒师到 "
+            "LVMH 集团品牌营销，最终加入 NVIDIA 的非线性职业路径。"
+            "她指出，看似跨界的转变背后始终贯穿着三条指导原则。"
+        )
+        title = autosub._fallback_bili_title_from_description(description, 48)
+
+        self.assertEqual(title, "Madison Huang谈非线性职业路径")
+        self.assertFalse(autosub._metadata_title_has_quality_issue(
+            title,
+            "Madison Huang’s Nonlinear Career | NVIDIA at SNU Robotics",
+            True,
+            description,
+        ))
 
     def test_cover_fallback_removes_conversational_prefix(self):
         """A strong transcript hook must not keep the interviewee's filler."""
@@ -4874,6 +5163,51 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
             max_chars=48,
         )
 
+    def test_jensen_alias_and_control_action_support_grounded_title(self):
+        """A public Jensen nickname can ground a natural scope-control title."""
+        from subtitle_title import validate_title_from_subtitle
+
+        title = "老黄为公司控制项目范围，为继续玩下去"
+        subtitle = (
+            "Jensen，你们怎么不做这个？\n"
+            "作为一家公司，你们得做决定。\n"
+            "一旦你想通了，你就会把项目的范围控制住。\n"
+            "而赢的目的就是为了能继续玩下去。"
+        )
+        evidence = (
+            "一旦你想通了，你就会把项目的范围控制住。",
+            "而赢的目的就是为了能继续玩下去。",
+        )
+
+        self.assertFalse(autosub._shared_title_has_quality_issue(title))
+        validate_title_from_subtitle(
+            title,
+            subtitle,
+            evidence,
+            min_chars=18,
+            max_chars=48,
+            proper_noun_aliases=autosub._PROPER_NOUN_TITLE_ALIASES,
+        )
+
+    def test_structured_title_failure_keeps_validation_error(self):
+        """The log should show the rejected candidate, not only a generic error."""
+        llm_client = MagicMock()
+        llm_client.generate_content.return_value = "not-json"
+        subtitle_title = MagicMock()
+        subtitle_title.SubtitleTitleError = ValueError
+
+        with patch.dict(sys.modules, {"subtitle_title": subtitle_title}):
+            with self.assertRaises(ValueError) as ctx:
+                autosub._generate_structured_title_from_description(
+                    "Jensen Huang谈保持简单。",
+                    "Jensen，你要保持项目简单。",
+                    llm_client,
+                    "glm-5.2",
+                    48,
+                )
+
+        self.assertIn("结构化标题输出不是 JSON 对象", str(ctx.exception))
+
     def test_cover_title_prompt_scans_full_chinese_subtitle(self):
         """Cover titles must scan the full transcript and prefer exact hooks."""
         self.assertTrue(autosub._cover_title_has_quality_issue("帕罗奥图马戏团"))
@@ -5001,23 +5335,19 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         )
         subtitle_title._title_has_quality_issue.return_value = False
 
+        import title_engine
         with patch.object(autosub, "find_hardsub_video", return_value=hardsub), \
              patch.object(autosub, "_load_llm_defaults", return_value=("glm-5.2", "dashscope")), \
              patch.object(
-                 autosub,
-                 "_generate_title_from_description",
-                 return_value="卡普谈Palantir数据整合，不做服务",
-             ) as mock_title, \
-             patch.object(
-                 autosub,
-                 "_derive_wechat_title_from_bili_title",
-                 return_value="Palantir整合数据不做服务",
-             ) as mock_wechat_title, \
-             patch.object(
-                 autosub,
-                 "_generate_cover_title_from_full_subtitle",
-                return_value="Palantir没有销售团队，客户却大规模采用",
-             ) as mock_cover, \
+                 title_engine,
+                 "generate_unified_metadata",
+                 return_value={
+                     "description": "共享简介",
+                     "title": "卡普谈Palantir数据整合，不做服务",
+                     "wechat_title": "Palantir整合数据不做服务",
+                     "cover_title": "Palantir没有销售团队，客户却大规模采用",
+                 },
+             ) as mock_unified, \
              patch.dict(
                  sys.modules,
                  {
@@ -5034,10 +5364,8 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         with open(metadata_path, "r", encoding="utf-8") as handle:
             persisted = json.load(handle)
         self.assertEqual(persisted, metadata)
-        self.assertEqual(mock_title.call_args.args[1], "中文第一行\n中文第二行")
-        self.assertEqual(mock_wechat_title.call_args.args[0], "卡普谈Palantir数据整合，不做服务")
-        self.assertEqual(mock_wechat_title.call_args.args[2], "中文第一行\n中文第二行")
-        self.assertEqual(mock_cover.call_args.args[0], "中文第一行\n中文第二行")
+        self.assertEqual(mock_unified.call_args.kwargs["sub_text"], "中文第一行\n中文第二行")
+        self.assertEqual(mock_unified.call_args.kwargs["full_sub_text"], "中文第一行\nEnglish line\n中文第二行")
 
     def test_build_bili_cmd_separates_cover_title_from_form_title(self):
         """A Bilibili cover-only headline must not replace the form title."""
@@ -5435,6 +5763,7 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
                 "on_log": None,
                 "include_wechat": False,
                 "source_title": None,
+                "use_clipcut_plan": True,
             },
         )
         self.assertEqual(
@@ -5448,6 +5777,7 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
                 "include_wechat": True,
                 "source_title": None,
                 "prefer_local_wechat_fallback": False,
+                "use_clipcut_plan": True,
             },
         )
         bili_kwargs = next(call[1] for call in calls if call[0] == "BI")

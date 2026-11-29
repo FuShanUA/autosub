@@ -252,6 +252,19 @@ class PreviewPlanTests(unittest.TestCase):
         self.assertEqual(self.plan(bg_opacity=-5)["box_opacity"], 0.0)
         self.assertAlmostEqual(self.plan(bg_opacity=81)["box_opacity"], 0.81)
 
+    def test_preview_includes_the_note_band(self):
+        plan = self.plan(note_on=True, note_top=12)
+        self.assertIsNotNone(plan["note"])
+        self.assertIsNone(plan["note_box"])
+        # The note band sits above the subtitle block.
+        self.assertLess(plan["note"]["center_y"], plan["lines"][0]["center_y"])
+        boxed = self.plan(note_on=True, note_box=True)
+        self.assertIsNotNone(boxed["note_box"])
+        self.assertAlmostEqual(boxed["note_box_opacity"], 0.62)
+
+    def test_preview_note_hidden_when_notes_are_off(self):
+        self.assertIsNone(self.plan(note_on=False)["note"])
+
 
 class StyleSectionLayoutTests(unittest.TestCase):
     def setUp(self):
@@ -272,24 +285,130 @@ class StyleSectionLayoutTests(unittest.TestCase):
         return int(self.content.grid_slaves(row=row, column=column)[0].grid_info()["pady"])
 
     def test_style_rows_are_spaced(self):
-        for row in range(6):
+        for row in (0, 2, 3, 4, 5, 7, 8):
             with self.subTest(row=row):
                 self.assertEqual(self.cell_pady(row, 0), autosub_gui.STYLE_ROW_PADY)
 
     def test_size_language_and_color_controls_are_narrow(self):
-        self.assertEqual(self.cell_width(1, 3), autosub_gui.STYLE_SIZE_WIDTH)
-        self.assertEqual(self.cell_width(3, 3), autosub_gui.STYLE_SIZE_WIDTH)
+        self.assertEqual(self.cell_width(2, 1), autosub_gui.STYLE_MATRIX_WIDTHS[0])
+        self.assertEqual(self.cell_width(2, 2), autosub_gui.STYLE_MATRIX_WIDTHS[1])
+        self.assertEqual(
+            int(self.content.grid_columnconfigure(3)["minsize"]),
+            autosub_gui.STYLE_MATRIX_WIDTHS[2],
+        )
+        # The type cell holds the four multi-select checkboxes.
+        type_wrap = self.content.grid_slaves(row=2, column=3)[0]
+        self.assertEqual(len(type_wrap.winfo_children()), 4)
         self.assertEqual(self.cell_width(0, 3), 110)
-        self.assertEqual(self.cell_width(4, 1), autosub_gui.STYLE_COLOR_WIDTH)
-        self.assertEqual(self.cell_width(4, 3), autosub_gui.STYLE_COLOR_WIDTH)
 
     def test_color_dropdowns_offer_the_full_palette(self):
-        combo = self.content.grid_slaves(row=4, column=1)[0]
-        self.assertEqual(list(combo.cget("values")), autosub_gui.STYLE_COLOR_CHOICES)
+        combo = self.content.grid_slaves(row=2, column=4)[0]
+        expected = [autosub_gui.COLOR_LABELS.get(c, c) for c in autosub_gui.STYLE_COLOR_CHOICES]
+        self.assertEqual(list(combo.cget("values")), expected)
         self.assertEqual(
-            list(self.content.grid_slaves(row=4, column=3)[0].cget("values")),
-            autosub_gui.STYLE_COLOR_CHOICES,
+            list(self.content.grid_slaves(row=3, column=4)[0].cget("values")),
+            expected,
         )
+        # The visible label must still resolve to the canonical ASS colour name.
+        self.gui.cn_color_var.set(expected[0])
+        self.assertEqual(
+            self.gui._choice_value("cn_color_var"),
+            autosub_gui.STYLE_COLOR_CHOICES[0],
+        )
+
+    def test_matrix_columns_share_one_header(self):
+        headers = [
+            str(self.content.grid_slaves(row=1, column=col)[0].cget("text"))
+            for col in range(1, 6)
+        ]
+        self.assertEqual(headers, ["字体", "字号", "字型", "字体颜色", "描边颜色"])
+        # Every track row fills the same five columns.
+        for row in (2, 3, 4, 5):
+            with self.subTest(row=row):
+                for col in range(1, 6):
+                    self.assertTrue(self.content.grid_slaves(row=row, column=col))
+
+    def test_box_rows_share_aligned_labels(self):
+        header = self.content.grid_slaves(row=6, column=1)[0]
+        labels = [
+            str(w.cget("text")) for w in header.winfo_children()
+            if isinstance(w, ctk.CTkLabel)
+        ]
+        self.assertEqual(labels, ["启用", "不透明度", "颜色", "垂直位置"])
+        # Header labels must sit exactly above their controls.
+        strip = self.content.grid_slaves(row=7, column=1)[0]
+        controls = strip.winfo_children()
+        header = self.content.grid_slaves(row=6, column=1)[0]
+        labels = [w for w in header.winfo_children() if isinstance(w, ctk.CTkLabel)]
+        self.root.update_idletasks()
+        for label, control in zip(labels, controls):
+            self.assertEqual(label.winfo_x(), control.winfo_x())
+        for row in (7, 8):
+            with self.subTest(row=row):
+                strip = self.content.grid_slaves(row=row, column=1)[0]
+                # checkbox, opacity group, colour combo, offset group
+                self.assertGreaterEqual(len(strip.winfo_children()), 4)
+
+    def test_box_controls_only_editable_when_enabled(self):
+        self.gui.bg_box_var.set(False)
+        self.assertEqual(str(self.gui.bg_opacity_slider.cget("state")), "disabled")
+        self.assertEqual(str(self.gui.sub_bottom_slider.cget("state")), "disabled")
+        # Values stay visible so the default position is still readable.
+        self.assertIn("%", self.gui.sub_bottom_value.cget("text"))
+        self.gui.bg_box_var.set(True)
+        self.assertEqual(str(self.gui.bg_opacity_slider.cget("state")), "normal")
+        self.assertEqual(str(self.gui.sub_bottom_slider.cget("state")), "normal")
+
+    def test_box_checkbox_has_no_side_text(self):
+        strip = self.content.grid_slaves(row=7, column=1)[0]
+        checkbox = strip.winfo_children()[0]
+        self.assertEqual(str(checkbox.cget("text")), "")
+
+    def test_type_multiselect_follows_the_exclusivity_rules(self):
+        checks = self.gui.cn_type_checks
+        recompute = self.gui.cn_recompute_type
+        checks["normal"].set(True)
+        recompute("normal")
+        self.assertEqual(self.gui.cn_type_var.get(), "normal")
+        # 斜体 clears 正常; 加粗 stacks with 斜体; 描边 stacks with both.
+        checks["italic"].set(True)
+        recompute("italic")
+        self.assertFalse(checks["normal"].get())
+        self.assertEqual(self.gui.cn_type_var.get(), "italic")
+        checks["bold"].set(True)
+        recompute("bold")
+        self.assertEqual(self.gui.cn_type_var.get(), "italic+bold")
+        checks["outline"].set(True)
+        recompute("outline")
+        self.assertEqual(self.gui.cn_type_var.get(), "italic+bold+outline")
+        # 正常 may only survive together with 描边.
+        checks["normal"].set(True)
+        recompute("normal")
+        self.assertEqual(self.gui.cn_type_var.get(), "outline")
+        self.assertTrue(checks["normal"].get())
+
+    def test_outline_color_editable_only_with_outline_tick(self):
+        combo = self.content.grid_slaves(row=2, column=5)[0]
+        checks = self.gui.cn_type_checks
+        checks["outline"].set(False)
+        self.gui.cn_recompute_type("outline")
+        self.assertEqual(str(combo.cget("state")), "disabled")
+        checks["outline"].set(True)
+        self.gui.cn_recompute_type("outline")
+        self.assertEqual(str(combo.cget("state")), "readonly")
+
+    def test_preview_italic_shears_cjk_text(self):
+        """Tk cannot slant CJK fonts, so the preview renders italic via PIL."""
+        canvas = self.gui.style_preview_canvas
+        plain = self.gui._preview_text_photo(
+            canvas, "数据要素", "STKaiti", 40, False, False, (255, 215, 0), (0, 0, 0), 1,
+        )
+        ital = self.gui._preview_text_photo(
+            canvas, "数据要素", "STKaiti", 40, False, True, (255, 215, 0), (0, 0, 0), 1,
+        )
+        self.assertIsNotNone(plain)
+        self.assertIsNotNone(ital)
+        self.assertGreater(ital.width(), plain.width())
 
     def test_font_dropdown_labels_translate_back_to_families(self):
         mapping = self.gui.font_family_maps["cn_font_var"]
@@ -321,27 +440,34 @@ class StyleSectionLayoutTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(self.gui.preview_backdrop_var.get(), "light")
         images = [item for item in canvas.find_all() if canvas.type(item) == "image"]
-        self.assertEqual(len(images), 1)
+        # Backdrop plus one rasterized text photo per rendered line/note.
+        self.assertGreaterEqual(len(images), 2)
+        self.assertTrue(self.gui._preview_text_photos)
 
     def test_preview_redraws_when_a_style_changes(self):
         canvas = self.gui.style_preview_canvas
         self.root.update()
 
-        def fills():
-            return sorted(
-                canvas.itemcget(item, "fill")
-                for item in canvas.find_all()
-                if canvas.type(item) == "text"
+        def plan():
+            return autosub_gui.subtitle_preview_plan(
+                autosub_gui.PREVIEW_WIDTH, autosub_gui.PREVIEW_HEIGHT,
+                self.gui._style_preview_options(),
             )
 
-        before = fills()
-        self.assertIn("#FFD700", before)
+        before = plan()
+        self.assertEqual(before["lines"][0]["color"], (255, 215, 0))
+        first_photos = list(self.gui._preview_text_photos)
+        self.assertTrue(first_photos)
 
         self.gui.cn_color_var.set("White")
         self.root.update()
-        after = fills()
-        self.assertNotIn("#FFD700", after)
-        self.assertIn("#FFFFFF", after)
+        after = plan()
+        self.assertEqual(after["lines"][0]["color"], (255, 255, 255))
+        # The canvas re-rendered: fresh photo objects replace the old ones.
+        self.assertNotEqual(
+            [id(p) for p in self.gui._preview_text_photos],
+            [id(p) for p in first_photos],
+        )
 
         self.gui.bg_box_var.set(False)
         self.root.update()

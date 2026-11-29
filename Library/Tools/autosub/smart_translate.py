@@ -135,6 +135,61 @@ HUMANIZER_RULES = _extract_rules(load_skill_rules("humanizer-zh"))
 VERBALIZER_RULES = _extract_rules(load_skill_rules("verbalizer"))
 SUBTRANSLATOR_RULES = load_skill_rules("subtranslator")
 
+def _extract_readme_section(content: str, title_prefix: str) -> str:
+    """
+    Pull a single markdown section (its heading plus body, up to the next
+    heading of the same or higher level, so nested ### sub-sections are kept)
+    out of a skill README. Used to feed specific rule blocks into the prompt
+    without dragging in the whole file.
+    """
+    if not content:
+        return ""
+    wanted = title_prefix.strip().lower()
+    parts = re.split(r"\n(?=#{1,4}\s)", content)
+    kept = []
+    level = None
+    for part in parts:
+        m = re.match(r"(#{1,4})\s+(.+?)(\n|$)", part)
+        if level is None:
+            if m and m.group(2).strip().lower().startswith(wanted):
+                level = len(m.group(1))
+                kept.append(part)
+            continue
+        if m and len(m.group(1)) <= level:
+            break
+        kept.append(part)
+    return "\n".join(kept).strip()
+
+# The subtranslator README holds the spoken-filler rules ("you know" -> 对吧 /
+# 是吧 / 嗯...), but the prompt used to inject only its "Domain Knowledge & ASR
+# Correction" section, so that guidance never reached the model and "you know"
+# came back as a literal 你知道. Extract the section explicitly, and keep a
+# built-in copy so the rule still applies if the README heading is renamed.
+_FILLER_RULES_FALLBACK = """## Filler Words (虚词/口头禅处理)
+- 🚫 **"You know" is a spoken filler in the large majority of subtitle lines. NEVER default to "你知道" / "你知道的".**
+  - **Test**: delete "you know" from the English. If the factual content is unchanged, it is a filler — do NOT write 你知道.
+  - **Seeking agreement**: "It's hard, you know?" -> "很难，对吧？" / "挺难的，是吧？"
+  - **Pause / hedge mid-clause**: "The economy is, you know, bad." -> "经济嘛...挺差的。" Usually best omitted: "to, you know, build pipelines" -> "去搭流水线"
+  - **Leading into an explanation**: "You know, I think..." -> "你想啊，我觉得..." / "这么说吧，我觉得..."
+  - **Softening a blunt claim**: "You know, that's just not true." -> "说实话，这就不对。"
+  - ✅ Keep "你知道的" / "你也知道" ONLY when the speaker really refers to knowledge the listener holds: "You know the numbers better than I do." -> "这些数字你比我清楚。"
+- 🚫 **"I mean"**: "其实", "也就是说", "我是说"; omit when it only buys time.
+- 🚫 **"Like"**: "像是...", "比如...", "大概"; omit as a pure pause.
+- 🚫 **"Actually"**: "其实", "实际上"; **"Literally"**: "真的", "简直"; **"Basically"**: "说白了", "基本上".
+- 🚫 **"Right?" / "Yeah?"**: "对吧？", "是吧？", "对不对？"  **"You see"**: "你看", "你想想".
+- 🚫 **"Kind of / sort of"**: "有点", "算是"; **"I guess"**: "我猜", "估计", "大概吧".
+"""
+
+FILLER_RULES = (
+    _extract_readme_section(SUBTRANSLATOR_RULES, "Filler Words")
+    or _FILLER_RULES_FALLBACK
+)
+
+# Spoken-filler constraints block - shared across all translation prompts
+SPOKEN_FILLER_CONSTRAINTS = f"""### STEP 1.5: SPOKEN FILLER WORDS (口头语处理 — HARD RULE)
+These markers carry rhythm and stance, not content. Translate the FUNCTION, never the words.
+{FILLER_RULES}"""
+
 # Stronger alignment constraints block - shared across all translation prompts
 ALIGNMENT_CONSTRAINTS = """### STEP 3.8: SYNCHRONIZATION & ALIGNMENT CONSTRAINTS
 - **Strict ID Alignment**: Every input ID in `[ID]` format MUST have its corresponding translated line in the output. Never skip block IDs or merge consecutive blocks into one line.
@@ -555,6 +610,32 @@ Respond with ONLY the category name (`casual`, `formal`, or `edgy`) as a single 
         print(f"⚠️ Style detection failed ({e}). Defaulting to CASUAL.")
         return "casual"
 
+def _block_excerpt(blocks: List[Dict], start_pos: int, end_pos: int, max_chars: int = 160) -> str:
+    """Build a short human-readable excerpt across inclusive block list slice [start_pos, end_pos]."""
+    if not blocks or start_pos > end_pos:
+        return ""
+    texts = [
+        " ".join(b.get("lines", [])).strip()
+        for b in blocks[max(0, start_pos): min(len(blocks), end_pos + 1)]
+    ]
+    joined = " ".join(t for t in texts if t)
+    if len(joined) <= max_chars:
+        return joined
+    head = joined[: max_chars // 2 - 2].rstrip()
+    tail = joined[-(max_chars // 2 - 2):].lstrip()
+    return f"{head} ... {tail}"
+
+
+def _extract_json_array(raw: Optional[str]) -> List[Dict]:
+    if not raw:
+        return []
+    m = re.search(r"\[.*\]", raw, re.DOTALL)
+    if not m:
+        return []
+    parsed = json.loads(m.group(0))
+    return parsed if isinstance(parsed, list) else []
+
+
 def detect_ad_segments(blocks: List[Dict], client, model: str, provider=None) -> List[Dict]:
     """
     Scans the FULL transcript to locate advertising / promotional segments
@@ -563,7 +644,7 @@ def detect_ad_segments(blocks: List[Dict], client, model: str, provider=None) ->
     can appear anywhere — sampling the head would miss mid-roll/outro ads.
 
     Returns a list of segments, each with block range + timecodes:
-      {'start_block', 'end_block', 'start_time', 'end_time', 'type', 'reason'}
+      {'start_block', 'end_block', 'start_time', 'end_time', 'type', 'reason', ...}
     Also mutates blocks in-place to set b['is_ad'] = True for ad blocks,
     so downstream steps (translation, slicing) can skip/handle them.
     """
@@ -602,18 +683,15 @@ If no ads are found, return [].
             request_timeout=120,
             max_retries=1,
         )
-        if not raw:
+        segs_raw = _extract_json_array(raw)
+        if not segs_raw:
             return []
-        # LLMs sometimes wrap output in ```json ... ```; extract the first array.
-        m = re.search(r'\[.*\]', raw, re.DOTALL)
-        if not m:
-            return []
-        segs_raw = json.loads(m.group(0))
     except Exception as e:
         print(f"⚠️ Ad detection failed ({e}). Skipping.")
         return []
 
     idx_map = {str(b['index']): b for b in blocks}
+    pos_map = {str(b['index']): pos for pos, b in enumerate(blocks)}
     ad_segments: List[Dict] = []
     ad_block_ids = set()
     for seg in segs_raw:
@@ -622,22 +700,28 @@ If no ads are found, return [].
             e = str(seg.get("end"))
             if s not in idx_map or e not in idx_map:
                 continue
-            sb = idx_map[s]
-            eb = idx_map[e]
+            sp = pos_map[s]
+            ep = pos_map[e]
+            if ep < sp:
+                sp, ep = ep, sp
+                s, e = e, s
+            sb = blocks[sp]
+            eb = blocks[ep]
             ad_segments.append({
+                'kind': 'ad',
+                'enabled': True,
+                'detector': 'llm',
                 'start_block': sb['index'],
                 'end_block': eb['index'],
                 'start_time': sb.get('start', 0),
                 'end_time': eb.get('end', 0),
                 'type': seg.get('type', 'unknown'),
                 'reason': seg.get('reason', ''),
+                'quote': _block_excerpt(blocks, sp, ep),
             })
             # Mark every block in the inclusive range
-            si = int(s) if s.isdigit() else None
-            ei = int(e) if e.isdigit() else None
-            if si is not None and ei is not None:
-                for i in range(si, ei + 1):
-                    ad_block_ids.add(str(i))
+            for p_idx in range(sp, ep + 1):
+                ad_block_ids.add(str(blocks[p_idx]['index']))
         except Exception:
             continue
 
@@ -647,6 +731,211 @@ If no ads are found, return [].
             b['is_ad'] = True
 
     return ad_segments
+
+
+def _build_sensitive_prompt(transcript: str, sensitivity: str = "strict") -> str:
+    level = (sensitivity or "strict").lower()
+    if level == "loose":
+        scope = """仅标注明确触及硬性红线的内容（"hard_redline"）：
+- 对中国国家领导人、执政党、政治体制、政权的直接批评、讽刺、影射或政权更迭言论；
+- 台湾/香港/新疆/西藏/南海主权与分裂议题；
+- 中国敏感政治历史事件、违禁组织或敏感人物；
+- 明确的反华政治宣传、意识形态攻击或颠覆性表述。
+不要标注普通的商业竞争、芯片技术对比、开源模型讨论或一般宏观经济评论。"""
+    elif level == "balanced":
+        scope = """请按中国大陆主流视频平台审核标准识别需删除片段，覆盖两类：
+1. "hard_redline"：中国领导人/执政党/政治体制/政权评论或影射；台湾/香港/新疆/西藏/南海主权问题；敏感历史事件；意识形态攻击与敏感人物/组织；
+2. "geopolitics_confrontation"：涉华军事威慑、台海或地区军事冲突推演、中美政治与制裁脱钩对抗言论；涉华审查/监控/人权指责（"policy_sensitive"）。
+仅对比技术架构、开源生态、产品商业化而不涉及上述政治或军事对抗的段落可保留。"""
+    else:
+        scope = """请按中国大陆视频号 / B站 / 小红书【最严格合规标准（宁严勿漏）】审查并标出所有政治敏感或高风险争议片段，供人工复核勾选删除：
+1. "hard_redline"（硬性红线）：
+   - 中国领导人、执政党、政治体制、意识形态、政权稳定性相关评论、批评或影射；
+   - 台湾、香港、新疆、西藏、南海主权或民族宗教敏感议题（哪怕只是顺带提及台海风险或把台湾视作独立实体）；
+   - 敏感政治历史事件、违禁组织或政治敏感人物；
+2. "geopolitics_confrontation"（地缘政治与军事对抗）：
+   - 涉华军事威慑、国防军工针对中国部署、台海/太平洋军事冲突推演；
+   - 中美政治制度对抗、意识形态阵营站队、涉华芯片制裁/出口管制中的政治定性或恶意攻击表述（纯技术/商业竞争客观分析若不涉政治对抗与站队攻击可不标，但只要夹带政治定性或威慑论述一律标出）；
+3. "policy_sensitive"（涉华治理/舆论/人权指责）：
+   - 涉华审查制度、言论自由、政府监控、人权或敏感国内社会政治事件指责。"""
+
+    return f"""你是专注中国大陆视频平台（微信视频号、B站、小红书）内容合规的资深政审剪辑师。请逐句审查下列带有方括号编号 `[index]` 的字幕文本，精确找出需要剪除的政治敏感或高风险合规片段。
+
+{scope}
+
+【精确剪辑原则（极其重要）】：
+- 政治敏感发言往往出现在正常访谈对话中，前后紧挨正常技术/商业讨论！
+- `start` 必须精确指向进入该敏感话题/论证的第一句字幕编号，`end` 必须精确指向结束该敏感段落、即将切回安全话题的最后一句字幕编号；同一段连续敏感讨论请合并为一个起止区间，不要切碎成大量相邻小段，也不要把前后正常对话包进来。
+- 返回简短中文 `reason` 说明触发合规风险的具体点（便于审片人一眼判断保留或删除）。
+
+请仅返回纯 JSON 数组（不要 Markdown 代码块、不要多余解释），每个元素格式：
+{{"start": <起始整数编号>, "end": <结束整数编号>, "subtype": "hard_redline"|"geopolitics_confrontation"|"policy_sensitive", "severity": "high"|"medium", "reason": "<简短中文风险说明>"}}
+若本段完全安全合规，返回 []。
+
+### TRANSCRIPT:
+{transcript}
+"""
+
+
+def detect_sensitive_segments(
+    blocks: List[Dict],
+    client,
+    model: str,
+    provider=None,
+    sensitivity: str = "strict",
+) -> List[Dict]:
+    """
+    Scan subtitle blocks for politically sensitive / compliance-risk spans
+    under Chinese platform standards (strict / balanced / loose).
+    Handles long transcripts via chunking with block overlap and deduplicates overlaps.
+    Mutates matched blocks in-place to set b['is_sensitive'] = True.
+    """
+    if not blocks:
+        return []
+
+    chunk_size = 350
+    overlap = 20
+    chunks: List[List[Dict]] = []
+    if len(blocks) <= 380:
+        chunks.append(blocks)
+    else:
+        step = max(1, chunk_size - overlap)
+        for start_i in range(0, len(blocks), step):
+            chunk = blocks[start_i: start_i + chunk_size]
+            if chunk:
+                chunks.append(chunk)
+            if start_i + chunk_size >= len(blocks):
+                break
+
+    pos_map = {str(b['index']): pos for pos, b in enumerate(blocks)}
+    raw_hits: List[Dict] = []
+
+    for chunk in chunks:
+        lines = []
+        for b in chunk:
+            text = " ".join(b.get("lines", [])).strip()
+            lines.append(f"[{b['index']}] {text}")
+        transcript = "\n".join(lines)
+        prompt = _build_sensitive_prompt(transcript, sensitivity=sensitivity)
+        try:
+            raw = client.generate_content(
+                prompt,
+                model_name=model,
+                fallback=True,
+                provider=provider,
+                disable_thinking=True,
+                request_timeout=150,
+                max_retries=1,
+            )
+            segs_raw = _extract_json_array(raw)
+        except Exception as e:
+            print(f"⚠️ Sensitive detection chunk failed ({e}). Continuing.")
+            continue
+
+        chunk_ids = {str(b['index']) for b in chunk}
+        for seg in segs_raw:
+            if not isinstance(seg, dict):
+                continue
+            s = str(seg.get("start"))
+            e = str(seg.get("end"))
+            if s not in chunk_ids or e not in chunk_ids:
+                if s not in pos_map or e not in pos_map:
+                    continue
+            sp = pos_map[s]
+            ep = pos_map[e]
+            if ep < sp:
+                sp, ep = ep, sp
+            subtype = str(seg.get("subtype") or seg.get("type") or "hard_redline").strip()
+            if subtype not in ("hard_redline", "geopolitics_confrontation", "policy_sensitive"):
+                subtype = "hard_redline"
+            severity = str(seg.get("severity") or "high").strip().lower()
+            if severity not in ("high", "medium", "low"):
+                severity = "high"
+            raw_hits.append({
+                "sp": sp,
+                "ep": ep,
+                "subtype": subtype,
+                "severity": severity,
+                "reason": str(seg.get("reason") or "涉政或合规风险").strip(),
+            })
+
+    if not raw_hits:
+        return []
+
+    # Merge overlapping hits across chunk overlaps (keep adjacent only if overlapping or gap <= 1 block).
+    raw_hits.sort(key=lambda x: (x["sp"], x["ep"]))
+    merged_hits: List[Dict] = []
+    for hit in raw_hits:
+        if merged_hits and hit["sp"] <= merged_hits[-1]["ep"] + 1:
+            prev = merged_hits[-1]
+            prev["ep"] = max(prev["ep"], hit["ep"])
+            if hit["subtype"] == "hard_redline":
+                prev["subtype"] = "hard_redline"
+            if hit["severity"] == "high":
+                prev["severity"] = "high"
+            if hit["reason"] and hit["reason"] not in prev["reason"]:
+                prev["reason"] = f"{prev['reason']}；{hit['reason']}"[:160]
+        else:
+            merged_hits.append(dict(hit))
+
+    results: List[Dict] = []
+    sens_block_ids = set()
+    for hit in merged_hits:
+        sp, ep = hit["sp"], hit["ep"]
+        sb = blocks[sp]
+        eb = blocks[ep]
+        results.append({
+            "kind": "political_sensitive",
+            "enabled": True,
+            "detector": "llm",
+            "start_block": sb["index"],
+            "end_block": eb["index"],
+            "start_time": sb.get("start", 0),
+            "end_time": eb.get("end", 0),
+            "type": hit["subtype"],
+            "subtype": hit["subtype"],
+            "severity": hit["severity"],
+            "reason": hit["reason"],
+            "quote": _block_excerpt(blocks, sp, ep),
+        })
+        for p_idx in range(sp, ep + 1):
+            sens_block_ids.add(str(blocks[p_idx]["index"]))
+
+    for b in blocks:
+        if str(b["index"]) in sens_block_ids:
+            b["is_sensitive"] = True
+
+    return results
+
+
+def detect_content_cut_segments(
+    blocks: List[Dict],
+    client,
+    model: str,
+    provider=None,
+    *,
+    detect_ads: bool = True,
+    detect_sensitive: bool = False,
+    sensitivity: str = "strict",
+) -> List[Dict]:
+    """Unified detector combining ad segments and optional political-sensitive segments."""
+    combined: List[Dict] = []
+    if detect_ads:
+        for seg in detect_ad_segments(blocks, client, model=model, provider=provider):
+            seg.setdefault("kind", "ad")
+            seg.setdefault("enabled", True)
+            seg.setdefault("detector", "llm")
+            combined.append(seg)
+    if detect_sensitive:
+        for seg in detect_sensitive_segments(
+            blocks, client, model=model, provider=provider, sensitivity=sensitivity
+        ):
+            combined.append(seg)
+
+    combined.sort(key=lambda x: (float(x.get("start_time", 0)), float(x.get("end_time", 0))))
+    for idx, seg in enumerate(combined, 1):
+        seg["id"] = f"cut_{idx:02d}"
+    return combined
 
 
 def smart_translate_chunk(chunk_blocks: List[Dict], style: str = "casual", model_name: str = "glm-5.3") -> List[Dict]:
@@ -1016,6 +1305,8 @@ The source language may be English, Japanese, Korean, or a mix of them.
 {verbalizer_snippet}...
 TARGET STYLE: {style}
 
+{SPOKEN_FILLER_CONSTRAINTS}
+
 ### STEP 2: DOMAIN KNOWLEDGE & ASR CORRECTION
 {knowledge_snippet}
 
@@ -1189,6 +1480,8 @@ def postprocess_retry_loop(final_blocks: List[Dict], client, model: str, style: 
             naked = (f"Translate this ONE subtitle fragment into Simplified Chinese. "
                      f"Keep proper nouns/acronyms in English. "
                      f"The Chinese must form a readable fragment, not only a list of English names. "
+                     f"Render spoken fillers by function, not word-for-word: \"you know\" becomes "
+                     f"对吧/是吧/嗯... or is omitted, almost never 你知道. "
                      f"Use adjacent blocks only to resolve references. "
                      f"Reply with ONLY one line in this exact format: [{idx}] <translation>\n\n"
                      f"{context_str}"
@@ -1284,6 +1577,157 @@ Phrase -> Translation
     except Exception as e:
         print(f"⚠️ Terminology scan failed: {e}")
     return ""
+
+
+# --- On-screen glossary notes ---
+# Levels trade coverage against clutter: how many source blocks one LLM window
+# covers, the hard cap on notes per video, and the minimum on-screen gap (in
+# seconds) between two consecutive notes.
+NOTES_BUDGETS = {
+    "minimal": {"window": 90, "max_notes": 10, "min_gap": 240.0},
+    "standard": {"window": 60, "max_notes": 22, "min_gap": 100.0},
+    "rich": {"window": 40, "max_notes": 40, "min_gap": 45.0},
+}
+NOTES_MIN_DISPLAY = 2.5
+NOTES_MAX_NOTE_CHARS = 34
+
+
+def _build_notes_prompt(transcript: str, level: str) -> str:
+    density = {
+        "minimal": "只注释真正生僻、不解释观众会看不懂的词",
+        "standard": "注释大多数观众不熟悉的词",
+        "rich": "尽量多注释，包括略有门槛的词",
+    }.get(level, "注释大多数观众不熟悉的词")
+    return f"""你是字幕术语注释编辑。下面是一段视频字幕，每行以 [块编号] 开头。
+找出中文观众大概率不认识、需要一句话解释的内容，包括：
+- 国外专有名词：人名、机构、产品、地名、奖项、法案等，译名不常见或首次出现的；
+- 复杂或生僻的专业概念、行业黑话、缩写；
+- 文化梗、政治梗、典故、双关、只有本地观众懂的笑点。
+不要解释常识词汇（如 AI、Google、总统、美元）。{density}。
+每条解释控制在 {NOTES_MAX_NOTE_CHARS} 个汉字以内，直接说明它是什么，口语化，不写"指的是""即"这类套话，也不重复词语本身。
+同一个词全片只注释第一次出现。
+仅返回 JSON 数组（不要 markdown 围栏、不要解释），元素格式：
+{{"index": <块编号>, "term": "<原文词语>", "note": "<中文一句话解释>", "kind": "proper_noun|concept|reference"}}
+没有需要解释的内容时返回 []。
+
+### 字幕：
+{transcript}
+"""
+
+
+def _normalize_note(item: Dict, idx_map: Dict[str, Dict]) -> Optional[Dict]:
+    """Validate one LLM note record against the source blocks."""
+    try:
+        block = idx_map.get(str(item.get("index")))
+        term = str(item.get("term") or "").strip()
+        note = str(item.get("note") or "").strip()
+        if not block or not term or not note:
+            return None
+        note = re.sub(r"\s+", " ", note)
+        if len(note) > NOTES_MAX_NOTE_CHARS:
+            note = note[: NOTES_MAX_NOTE_CHARS - 1].rstrip() + "…"
+        kind = str(item.get("kind") or "concept")
+        if kind not in ("proper_noun", "concept", "reference"):
+            kind = "concept"
+        return {
+            "index": block["index"],
+            "start": float(block.get("start", 0.0)),
+            "end": float(block.get("end", 0.0)),
+            "term": term,
+            "note": note,
+            "kind": kind,
+        }
+    except Exception:
+        return None
+
+
+def detect_annotation_terms(source_lines: Dict[str, str], blocks: List[Dict],
+                            client, model: str, provider=None,
+                            level: str = "standard") -> List[Dict]:
+    """Flag source terms that need a one-line Chinese gloss on screen.
+
+    Scans the SOURCE transcript in windows (timings come from the source
+    blocks, so notes stay aligned with the burned subtitle track) and returns
+    notes sorted by start time, deduplicated and spaced out per level budget.
+    """
+    budget = NOTES_BUDGETS.get(level)
+    if not budget or not blocks:
+        return []
+    idx_map = {str(b["index"]): b for b in blocks}
+    ordered = [b for b in blocks if str(b["index"]) in source_lines]
+    raw: List[Dict] = []
+    window = budget["window"]
+    for i in range(0, len(ordered), window):
+        chunk = ordered[i:i + window]
+        transcript = "\n".join(
+            f"[{b['index']}] {source_lines[str(b['index'])]}" for b in chunk
+        )
+        if not transcript.strip():
+            continue
+        try:
+            res = client.generate_content(
+                _build_notes_prompt(transcript, level),
+                model_name=model,
+                fallback=True,
+                provider=provider,
+                disable_thinking=True,
+                request_timeout=120,
+                max_retries=1,
+            )
+            raw.extend(_extract_json_array(res))
+        except Exception as e:
+            print(f"⚠️ Annotation scan failed for window {i // window + 1}: {e}")
+
+    notes: List[Dict] = []
+    seen_terms = set()
+    for item in raw:
+        note = _normalize_note(item, idx_map)
+        if not note:
+            continue
+        key = note["term"].lower()
+        if key in seen_terms:
+            continue
+        seen_terms.add(key)
+        notes.append(note)
+    notes.sort(key=lambda n: n["start"])
+
+    # Enforce the on-screen rhythm: minimum gap between consecutive notes and
+    # a hard cap so a dense transcript cannot turn into a wall of glosses.
+    spaced: List[Dict] = []
+    last_end = -1e9
+    for note in notes:
+        if note["start"] - last_end < budget["min_gap"]:
+            continue
+        spaced.append(note)
+        last_end = max(note["end"], note["start"] + NOTES_MIN_DISPLAY)
+        if len(spaced) >= budget["max_notes"]:
+            break
+    return spaced
+
+
+def _srt_timestamp(seconds: float) -> str:
+    total_ms = int(round(max(0.0, float(seconds)) * 1000))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    h, rem = divmod(total_s, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def write_annotation_outputs(notes: List[Dict], base_path: str) -> Optional[str]:
+    """Persist notes as JSON plus a timed .notes.srt the burner can overlay."""
+    if not notes:
+        return None
+    json_path = base_path + ".annotations.json"
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(notes, f, ensure_ascii=False, indent=2)
+    srt_path = base_path + ".notes.srt"
+    with open(srt_path, "w", encoding="utf-8") as f:
+        for i, note in enumerate(notes, 1):
+            end = max(note["end"], note["start"] + NOTES_MIN_DISPLAY)
+            f.write(f"{i}\n{_srt_timestamp(note['start'])} --> {_srt_timestamp(end)}\n")
+            f.write(f"{note['term']}：{note['note']}\n\n")
+    return srt_path
 
 
 def detect_misaligned_blocks(final_blocks: List[Dict], source_lines: Dict[str, str],
@@ -1698,6 +2142,12 @@ def main():
     parser.add_argument("--provider", default="dashscope", help="Explicit LLM Provider")
     parser.add_argument("--chunk-size", type=int, default=50, help="Number of blocks per batch")
     parser.add_argument("--trans-mode", default="balanced", choices=["paraphrase", "balanced"], help="Translation Mode")
+    parser.add_argument(
+        "--notes-level",
+        default=os.environ.get("AUTOSUB_NOTES_LEVEL", "off"),
+        choices=["off", "minimal", "standard", "rich"],
+        help="On-screen glossary note density (off/minimal/standard/rich)",
+    )
 
     args = parser.parse_args()
 
@@ -1939,6 +2389,8 @@ def main():
     ### STEP 1: VERBALIZATION (Tone & Persona)
     {verbalizer_snippet}...
     TARGET STYLE: {effective_style}
+
+    {SPOKEN_FILLER_CONSTRAINTS}
 
     ### STEP 2: DOMAIN KNOWLEDGE & ASR CORRECTION
     {knowledge_snippet}
@@ -2217,6 +2669,30 @@ def main():
     srt_utils.write_srt(final_blocks, output_path)
     print(f"Progress: 100.0% (Translation successfully completed)", flush=True)
     print(f"✅ Translation Saved to: {output_path}", flush=True)
+
+    # 6.5 On-screen glossary notes. Timings come from the source blocks, so
+    # this runs independently of the translation cache: a cached re-run with
+    # --notes-level still produces the overlay the burner expects.
+    notes_level = getattr(args, "notes_level", "off")
+    if notes_level in NOTES_BUDGETS:
+        if input_path.lower().endswith(".en.srt"):
+            notes_base = input_path[:-7]
+        else:
+            notes_base = os.path.splitext(input_path)[0]
+        notes_srt = notes_base + ".notes.srt"
+        if os.path.exists(notes_srt) and os.path.getsize(notes_srt) > 0:
+            print(f"⏩ Reusing existing glossary notes: {os.path.basename(notes_srt)}")
+        else:
+            print("📚 Scanning source for terms that need on-screen glosses...")
+            notes = detect_annotation_terms(
+                source_lines, blocks, client, args.model,
+                provider=provider_enum, level=notes_level,
+            )
+            written = write_annotation_outputs(notes, notes_base)
+            if written:
+                print(f"   {len(notes)} note(s) -> {os.path.basename(written)}")
+            else:
+                print("   No glossary notes needed.")
 
     # Cleanup cache on success
     if os.path.exists(cache_path):

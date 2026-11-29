@@ -271,6 +271,18 @@ from autosub import (  # noqa: E402
 
 BROWSER_COOKIE_NAMES = {"chrome", "firefox", "safari", "edge"}
 
+
+def _is_source_subtitle_model(value):
+    return str(value or "").strip().lower() in {
+        "source-subs",
+        "source-subtitles",
+        "source_subtitle",
+    }
+
+
+def _is_raw_source_subtitle(filename):
+    return bool(re.search(r"\.(en|en-orig)\.srt$", filename, re.IGNORECASE))
+
 # --- 核心工具指令 ---
 VENV_DIR = os.path.join(CURRENT_DIR, ".venv")
 if sys.platform == "win32":
@@ -1851,6 +1863,41 @@ class BatchEngine:
         except: pass
         return 1920, 1080
 
+    def fetch_source_subtitles(self, task: SubTask):
+        """Fetch captions without redownloading an existing source video."""
+        if not task.workdir:
+            return False
+        os.makedirs(task.workdir, exist_ok=True)
+        cmd = list(VDOWN_CMD) + [
+            task.url,
+            self.cookie_path,
+            task.workdir,
+            "--subs-only",
+            "--sub-langs",
+            "en.*,en-orig",
+        ]
+        logger.info(f"Task {task.uid} | Fetching source subtitles")
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=180,
+            )
+            if result.stdout:
+                logger.info(result.stdout.strip()[-1000:])
+            if result.returncode != 0 and result.stderr:
+                logger.warning(result.stderr.strip()[-1000:])
+            return result.returncode == 0 and any(
+                _is_raw_source_subtitle(f) for f in os.listdir(task.workdir)
+            )
+        except Exception as exc:
+            logger.warning(f"Task {task.uid} | Source subtitle fetch failed: {exc}")
+            return False
+
     def fetch_web_metadata(self, task: SubTask):
         """Use download.py to fetch title and duration from the web."""
         try:
@@ -2143,7 +2190,15 @@ class BatchEngine:
                 task.pcts.update({"DL": 100, "TR": 100, "TL": 100, "MR": 0.0, "BR": 0.0, "GD": 0.0})
                 task.error = None
                 return
-            if any(f.endswith(".srt") and not re.search(r'(\.zh|\.cn|\.bi)\.srt$', f) for f in files):
+            if any(
+                f.endswith(".srt")
+                and not re.search(r'(\.zh|\.cn|\.bi)\.srt$', f)
+                and not (
+                    _is_source_subtitle_model(getattr(self, "transcription_model", ""))
+                    and _is_raw_source_subtitle(f)
+                )
+                for f in files
+            ):
                 task.status = "排队中 (TL)"
                 task.pcts.update({"DL": 100, "TR": 100, "TL": 0.0, "MR": 0.0, "BR": 0.0, "GD": 0.0})
                 task.error = None
@@ -2509,14 +2564,44 @@ class BatchEngine:
                                 f"({local_sec:.0f}s vs {remote_sec:.0f}s); moved to {os.path.basename(partial_path)}"
                             )
                     if dl_skip:
+                        if _is_source_subtitle_model(
+                            getattr(self, "transcription_model", "")
+                        ) and not any(
+                            _is_raw_source_subtitle(f) for f in os.listdir(workdir)
+                        ):
+                            self.fetch_source_subtitles(task)
                         task.pcts["DL"] = 100.0
                         task.status = "排队中 (TR)"
                         continue
                     cmd = list(VDOWN_CMD) + [task.url, self.cookie_path, workdir, "--title", task.title]
+                    if _is_source_subtitle_model(getattr(self, "transcription_model", "")):
+                        cmd.extend(["--write-subs", "--sub-langs", "en.*,en-orig"])
                 elif "TR" in task.status:
                     stage = "TR"
                     vids = [f for f in os.listdir(workdir) if f.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".ts")) and "_hardsub" not in f and not re.search(r'\.f\d+\.', f)]
-                    cmd = list(TRANSCRIBER_CMD) + [os.path.join(workdir, vids[0]), "--output", workdir, "--no-gui"]
+                    cmd = list(TRANSCRIBER_CMD) + [
+                        os.path.join(workdir, vids[0]),
+                        "--output",
+                        workdir,
+                        "--no-gui",
+                        "--model",
+                        getattr(
+                            self,
+                            "transcription_model",
+                            DEFAULTS.get("whisper_model", DEFAULTS.get("model", "large-v2")),
+                        ),
+                    ]
+                    if _is_source_subtitle_model(getattr(self, "transcription_model", "")):
+                        settings = self._load_global_settings()
+                        llm_model = settings.get(
+                            "llm_model",
+                            DEFAULTS.get("llm_model", "glm-5.3"),
+                        )
+                        cmd.extend(["--llm-model", llm_model])
+                        vendor = settings.get("llm_vendor", settings.get("vendor"))
+                        provider = VENDOR_MAP.get(vendor)
+                        if provider:
+                            cmd.extend(["--llm-provider", provider])
                 elif "TL" in task.status:
                     stage = "TL"
                     srts = [f for f in os.listdir(workdir) if f.endswith(".srt") and not re.search(r'(\.zh|\.cn|\.bi)\.srt$', f)]
@@ -2524,6 +2609,9 @@ class BatchEngine:
                     model = settings.get("llm_model", DEFAULTS.get("llm_model", "glm-5.3"))
                     style = settings.get("style", "auto")
                     cmd = list(SMART_TRANSLATE_CMD) + [os.path.join(workdir, srts[0]), "--model", model, "--style", style]
+                    notes_level = settings.get("notes_level", DEFAULTS.get("notes_level", "off"))
+                    if notes_level not in (None, "", "off"):
+                        cmd += ["--notes-level", str(notes_level)]
                 elif "MR" in task.status:
                     stage = "MR"
                     en = [f for f in os.listdir(workdir) if f.endswith(".srt") and not re.search(r'(\.zh|\.cn|\.bi)\.srt$', f)][0]
@@ -2562,6 +2650,35 @@ class BatchEngine:
                     if settings.get("cn_color"): ass_cmd += ["--cn-color", settings["cn_color"]]
                     if settings.get("en_color"): ass_cmd += ["--en-color", settings["en_color"]]
                     if settings.get("bg_box") is False: ass_cmd += ["--no-bg-box"]
+                    if settings.get("bg_box") and settings.get("bg_opacity") is not None:
+                        ass_cmd += ["--bg-opacity", str(max(0, min(100, int(settings["bg_opacity"]))))]
+                    for key, flag in (("cn_type", "--cn-type"), ("en_type", "--en-type"),
+                                      ("note_type", "--note-type"), ("note_font", "--note-font"),
+                                      ("jp_type", "--ja-type"), ("jp_color", "--ja-color"),
+                                      ("jp_outline_color", "--ja-outline-color")):
+                        if settings.get(key):
+                            ass_cmd += [flag, str(settings[key])]
+                    for key, flag in (("cn_outline_color", "--cn-outline-color"),
+                                      ("en_outline_color", "--en-outline-color"),
+                                      ("note_color", "--note-color"),
+                                      ("note_outline_color", "--note-outline-color"),
+                                      ("note_box_color", "--note-box-color")):
+                        if settings.get(key):
+                            ass_cmd += [flag, str(settings[key])]
+                    if settings.get("note_box_opacity") is not None:
+                        ass_cmd += ["--note-box-opacity", str(max(0, min(100, int(settings["note_box_opacity"]))))]
+                    if settings.get("note_size"):
+                        ass_cmd += ["--note-size", str(settings["note_size"])]
+                    if settings.get("sub_bottom") is not None:
+                        ass_cmd += ["--sub-bottom", str(settings["sub_bottom"])]
+                    notes_level = settings.get("notes_level", DEFAULTS.get("notes_level", "off"))
+                    if notes_level not in (None, "", "off"):
+                        notes_files = [f for f in os.listdir(workdir) if f.endswith(".notes.srt")]
+                        if notes_files:
+                            ass_cmd += [
+                                "--annotations", os.path.join(workdir, sorted(notes_files)[0]),
+                                "--note-top", str(max(0, min(40, int(settings.get("note_top", DEFAULTS.get("note_top", 12)))))),
+                            ]
                     # Pass video dimensions for proper font scaling (esp. vertical videos)
                     vw, vh = self.get_video_dimensions(os.path.join(workdir, vid))
                     # Upscale low-res sources so subtitles render crisp (avoids blurry
@@ -2945,6 +3062,12 @@ class BatchEngine:
                             with open(os.path.join(workdir, ".bili_uploaded"), "w") as f: f.write("1")
                         if stage == "WX":
                             with open(os.path.join(workdir, ".wechat_uploaded"), "w", encoding="utf-8") as f: f.write("1")
+                        if (
+                            stage == "DL"
+                            and _is_source_subtitle_model(getattr(self, "transcription_model", ""))
+                            and not any(_is_raw_source_subtitle(f) for f in os.listdir(workdir))
+                        ):
+                            self.fetch_source_subtitles(task)
                         self.disk_truth(task)
                     else:
                         # 失败重试逻辑
@@ -3495,6 +3618,11 @@ def main():
     parser.add_argument("--separate", action="store_true", help="使用播放列表名称作为子目录")
     parser.add_argument("--state-file", help="Path to state file")
     parser.add_argument("--quality", choices=["standard", "high", "lossless"], default="high", help="压制字幕画质 (standard, high, lossless)")
+    parser.add_argument(
+        "--model",
+        default=DEFAULTS.get("whisper_model", DEFAULTS.get("model", "large-v2")),
+        help="转录模型；source-subs 表示优先源字幕",
+    )
     parser.add_argument("--no-sequence", action="store_true", help="不要在视频文件夹名称前加序列号")
     args = parser.parse_args()
 
@@ -3504,6 +3632,7 @@ def main():
     os.environ.setdefault("BILI_UPLOAD_TIMEOUT_SECONDS", "3600")
 
     engine = BatchEngine(output_dir=args.output, sub_dir_name=args.sub_dir_name, state_file=args.state_file)
+    engine.transcription_model = args.model
     engine.quality = args.quality
     engine.do_gdsync = args.gdsync
     engine.do_bili = args.bili_upload
