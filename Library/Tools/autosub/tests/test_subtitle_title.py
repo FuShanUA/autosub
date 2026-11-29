@@ -82,6 +82,26 @@ class TestSubtitleTitle(unittest.TestCase):
                 ["一个FDE最主要的职能"],
             )
 
+    def test_allows_publisher_title_names_absent_from_a_translated_subtitle(self):
+        """A Chinese transcript may never carry the guest's Latin spelling."""
+        subtitle = "一个FDE最主要的职能，是建立实施文化，在里面守住核心优势。"
+        with self.assertRaises(SubtitleTitleError):
+            validate_title_from_subtitle(
+                "MadisonHuang守住核心优势",
+                subtitle,
+                ["在里面守住核心优势"],
+            )
+
+        evidence = validate_title_from_subtitle(
+            "MadisonHuang守住核心优势",
+            subtitle,
+            ["在里面守住核心优势"],
+            allowed_source_text=(
+                "Madison Huang’s Nonlinear Career | NVIDIA at SNU Robotics"
+            ),
+        )
+        self.assertEqual(evidence, ("在里面守住核心优势",))
+
     def test_rejects_alpha_translated_against_subtitle_glossary(self):
         with self.assertRaises(SubtitleTitleError):
             validate_title_from_subtitle(

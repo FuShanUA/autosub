@@ -31,6 +31,8 @@ import time
 import tempfile
 import io
 
+from datetime import datetime, timezone
+from pathlib import Path
 from PIL import Image, ImageChops, ImageOps
 
 # --- 路径配置 ---
@@ -175,6 +177,8 @@ def _is_noisy_wechat_request_failure(url, failure):
     if lower_url.startswith("blob:"):
         return True
     if "report-perf" in lower_url:
+        return True
+    if "hepler_merlin_mmdata" in lower_url:
         return True
     return (
         "stodownload" in lower_url
@@ -1025,11 +1029,188 @@ async def _ensure_required_publish_settings(page):
     return await _set_required_publish_settings(page)
 
 
+def _sanitize_wechat_collection_name(collection_name: str) -> str:
+    """Sanitize collection title for WeChat Channels (no spaces, only CJK/ASCII alnum/《》\"—【】, max 10 chars)."""
+    raw = (collection_name or "").strip()
+    if not raw:
+        return ""
+    cleaned = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9《》\"—【】]", "", raw)
+    return cleaned[:10]
+
+
+async def _dismiss_collection_dialog(page) -> None:
+    """Ensure the '创建合集' modal dialog is closed so it never blocks subsequent cover/publish steps."""
+    try:
+        dialog = page.locator(".create-dialog-wrap").first
+        if await dialog.count() == 0 or not await dialog.is_visible():
+            return
+        wrapper = dialog.locator("xpath=ancestor::div[contains(@class, 'weui-desktop-dialog')]").first
+        for sel in (
+            ".weui-desktop-btn_default",
+            "button:has-text('取消')",
+            ".weui-desktop-dialog__close-btn",
+        ):
+            btn = wrapper.locator(sel).first if await wrapper.count() > 0 else page.locator(sel).first
+            if await btn.count() > 0:
+                try:
+                    await btn.click(timeout=2000)
+                    await asyncio.sleep(0.3)
+                    if not await dialog.is_visible():
+                        return
+                except Exception:
+                    pass
+        await page.keyboard.press("Escape")
+        await asyncio.sleep(0.3)
+    except Exception:
+        pass
+
+
+_COLLECTION_PLACEHOLDERS = {
+    "不添加到合集",
+    "暂不添加",
+    "请选择",
+    "请选择合集",
+    "创建新合集",
+    "新建合集",
+}
+
+
+def _collections_cache_path() -> Path:
+    return Path(_BROWSER_DATA_REAL_PATH).parent / "wechat_collections_cache.json"
+
+
+def _clean_collection_list(raw_names: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_names:
+        name = str(raw or "").strip()
+        if not name or name in _COLLECTION_PLACEHOLDERS or name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+    return cleaned
+
+
+def _save_collections_cache(names: list[str], source: str = "dom") -> dict:
+    cleaned = _clean_collection_list(names)
+    payload = {
+        "collections": cleaned,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source": source,
+    }
+    cache_path = _collections_cache_path()
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        pass
+    return payload
+
+
+def _extract_collections_from_api_payload(payload) -> list[str]:
+    names: list[str] = []
+    list_keys = {"collectionlist", "collections", "mixlist", "albumlist", "list", "items"}
+    name_keys = ("name", "title", "collectionName", "mixName", "albumName")
+
+    def _walk(node):
+        if isinstance(node, list):
+            for item in node:
+                if isinstance(item, str):
+                    names.append(item)
+                elif isinstance(item, dict):
+                    picked = ""
+                    for nk in name_keys:
+                        val = item.get(nk)
+                        if isinstance(val, str) and val.strip():
+                            picked = val.strip()
+                            break
+                    if picked:
+                        names.append(picked)
+                    else:
+                        _walk(list(item.values()))
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower()
+                if kl in list_keys and isinstance(v, list):
+                    _walk(v)
+                elif isinstance(v, (dict, list)):
+                    _walk(v)
+
+    _walk(payload)
+    return _clean_collection_list(names)
+
+
+async def _read_dropdown_collections(page) -> list[str]:
+    """Open the create-page collection dropdown (if available) and scrape all option names."""
+    album_wrap = page.locator(".post-album-wrap").first
+    try:
+        await album_wrap.wait_for(state="visible", timeout=15000)
+    except Exception:
+        return []
+
+    found: list[str] = []
+    dropdown_opened = False
+    try:
+        opt_wrap = album_wrap.locator(".option-list-wrap").first
+        if await opt_wrap.count() == 0 or not await opt_wrap.is_visible():
+            trigger = album_wrap.locator(".post-album-display-wrap").first
+            if await trigger.count() > 0:
+                await trigger.click()
+                dropdown_opened = True
+                await asyncio.sleep(0.6)
+
+        for _ in range(9):
+            opts = album_wrap.locator(".option-list-wrap .option-item")
+            cnt = await opts.count()
+            for i in range(cnt):
+                name_el = opts.nth(i).locator(".name").first
+                if await name_el.count() > 0:
+                    txt = (await name_el.inner_text()).strip()
+                    if txt:
+                        found.append(txt)
+            scrolled = await page.evaluate(
+                """() => {
+                    const root = document.querySelector('wujie-app')?.shadowRoot?.querySelector('html') || document;
+                    const wrap = root.querySelector('.post-album-wrap .option-list-wrap');
+                    if (!wrap) return false;
+                    const before = wrap.scrollTop;
+                    const maxScroll = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+                    if (before >= maxScroll - 2) return false;
+                    wrap.scrollTop = Math.min(maxScroll, before + Math.max(180, wrap.clientHeight * 0.8));
+                    return wrap.scrollTop > before;
+                }"""
+            )
+            if not scrolled:
+                break
+            await asyncio.sleep(0.3)
+    except Exception:
+        pass
+    finally:
+        if dropdown_opened:
+            try:
+                await page.keyboard.press("Escape")
+                await asyncio.sleep(0.2)
+                opt_wrap = album_wrap.locator(".option-list-wrap").first
+                if await opt_wrap.count() > 0 and await opt_wrap.is_visible():
+                    await album_wrap.locator(".post-album-display-wrap").first.click()
+            except Exception:
+                pass
+    return _clean_collection_list(found)
+
+
 async def _set_wechat_collection(page, collection_name: str) -> bool:
     """Select or create a WeChat Channels collection (添加到合集)."""
     if not collection_name or not collection_name.strip():
         return True
-    target = collection_name.strip()[:10]
+    raw_target = collection_name.strip()
+    target = _sanitize_wechat_collection_name(raw_target)
+    if not target:
+        print(f">>> 微信合集名称包含不支持字符且清理后为空，跳过合集设置: {raw_target}")
+        return False
+    if target != raw_target[:10]:
+        print(f">>> 微信合集名称已自动清理为合规格式: {raw_target!r} -> {target!r}")
     try:
         album_wrap = page.locator(".post-album-wrap").first
         if await album_wrap.count() == 0:
@@ -1048,15 +1229,20 @@ async def _set_wechat_collection(page, collection_name: str) -> bool:
 
         # Check existing options
         options = album_wrap.locator(".option-list-wrap .option-item")
+        seen_names: list[str] = []
         matched = None
         for i in range(await options.count()):
             opt = options.nth(i)
             name_el = opt.locator(".name").first
-            if await name_el.count() > 0 and (await name_el.inner_text()).strip() == target:
-                matched = opt
-                break
+            if await name_el.count() > 0:
+                opt_name = (await name_el.inner_text()).strip()
+                if opt_name:
+                    seen_names.append(opt_name)
+                if opt_name == target and matched is None:
+                    matched = opt
 
         if matched is not None:
+            _save_collections_cache(seen_names, source="upload")
             await matched.click()
             await asyncio.sleep(0.5)
             print(f">>> 已选择已有合集: {target}")
@@ -1076,15 +1262,20 @@ async def _set_wechat_collection(page, collection_name: str) -> bool:
         dialog_input = page.locator(".create-dialog-wrap input.weui-desktop-form__input").first
         await dialog_input.wait_for(state="visible", timeout=5000)
         await dialog_input.fill(target)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.4)
 
-        # Click create button
+        # Click create button (abort cleanly if validation rejected the title)
         create_btn = page.locator(
             ".create-dialog-wrap"
         ).locator("xpath=ancestor::div[contains(@class, 'weui-desktop-dialog')]").locator(".weui-desktop-btn_primary").first
         if await create_btn.count() == 0:
             create_btn = page.locator("button:has-text('创建')").first
-        await create_btn.click()
+        btn_cls = (await create_btn.get_attribute("class")) or ""
+        if await create_btn.is_disabled() or "disabled" in btn_cls:
+            print(f">>> 微信合集标题未通过平台校验，已取消创建弹窗: {target}")
+            await _dismiss_collection_dialog(page)
+            return False
+        await create_btn.click(timeout=5000)
         await asyncio.sleep(1.0)
 
         # Dismiss "我知道了" dialog
@@ -1096,11 +1287,90 @@ async def _set_wechat_collection(page, collection_name: str) -> bool:
             except Exception:
                 pass
 
+        # Safety check: if create dialog is still open, close it so it won't block cover editor
+        await _dismiss_collection_dialog(page)
+        _save_collections_cache(seen_names + [target], source="upload")
         print(f">>> 成功新建并关联微信合集: {target}")
         return True
     except Exception as exc:
         print(f">>> 设置微信合集失败 ({target}): {exc}")
+        await _dismiss_collection_dialog(page)
         return False
+
+
+async def _list_wechat_collections(headless: bool = True, as_json: bool = False) -> bool:
+    """Read-only inventory of existing WeChat Channels collections from create page DOM/API."""
+    from playwright.async_api import async_playwright
+
+    api_names: list[str] = []
+    pending_tasks: list[asyncio.Task] = []
+
+    async with async_playwright() as p:
+        context, page, profile_lock = await _ensure_browser(p, headless=headless)
+
+        async def _capture_resp(resp):
+            try:
+                url = str(resp.url or "").lower()
+                if "channels.weixin.qq.com" not in url:
+                    return
+                if not any(k in url for k in ("collection", "album", "mix")):
+                    return
+                if any(k in url for k in ("create", "add", "delete", "modify", "update")):
+                    return
+                if resp.status != 200:
+                    return
+                data = await resp.json()
+                extracted = _extract_collections_from_api_payload(data)
+                if extracted:
+                    api_names.extend(extracted)
+            except Exception:
+                pass
+
+        def _on_response(resp):
+            pending_tasks.append(asyncio.create_task(_capture_resp(resp)))
+
+        page.on("response", _on_response)
+        try:
+            logged_in = await _ensure_logged_in(page, allow_qr=not headless, timeout=20)
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            if not logged_in:
+                err_payload = {
+                    "ok": False,
+                    "logged_in": False,
+                    "collections": [],
+                    "error": "视频号登录态已失效，请重新扫码登录",
+                }
+                if as_json:
+                    print("WECHAT_COLLECTIONS_JSON:" + json.dumps(err_payload, ensure_ascii=False))
+                else:
+                    print(f">>> {err_payload['error']}")
+                return False
+
+            if "/platform/post/create" not in (page.url or ""):
+                await _goto_wechat_page(page, WECHAT_CREATE_URL)
+                await asyncio.sleep(1.5)
+
+            dom_names = await _read_dropdown_collections(page)
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+            merged = _clean_collection_list(dom_names + api_names)
+            source = "dom+api" if (dom_names and api_names) else ("api" if api_names else "dom")
+            cache_data = _save_collections_cache(merged, source=source)
+            if as_json:
+                ok_payload = {"ok": True, "logged_in": True, **cache_data}
+                print("WECHAT_COLLECTIONS_JSON:" + json.dumps(ok_payload, ensure_ascii=False))
+            else:
+                print(f"\n=== 微信视频号合集共 {len(cache_data['collections'])} 个 ===")
+                for idx, name in enumerate(cache_data["collections"], 1):
+                    print(f"[{idx}] {name}")
+            return True
+        finally:
+            try:
+                await context.close()
+            finally:
+                await profile_lock.release()
 
 
 async def _read_upload_progress(page):
@@ -1985,20 +2255,21 @@ async def _save_draft_after_resource_timeout(page, title, desc, known_drafts):
     return True
 
 
-async def _wait_cover_editor_ready(page, timeout=180):
+async def _wait_cover_editor_ready(page, timeout=180, orientation=None):
     """Wait for WeChat's generated preview before opening a cover editor."""
     start = time.time()
     last_generating = -1
     last_processing = None
     last_nodes_ready = None
     ready_since = None
+    last_heartbeat = start
     while time.time() - start < timeout:
         text = await _wujie_text(page)
         cover_text = await _cover_editor_text(page)
         combined_text = f"{text}\n{cover_text}"
         generating = combined_text.count("生成中")
         processing = "视频处理中" in combined_text
-        nodes_ready = await _cover_editor_nodes_ready(page)
+        nodes_ready = await _cover_editor_nodes_ready(page, orientation=orientation)
         if generating != last_generating:
             print(f">>> 封面编辑器待生成资源: {generating}")
             last_generating = generating
@@ -2027,24 +2298,57 @@ async def _wait_cover_editor_ready(page, timeout=180):
                 return True
         else:
             ready_since = None
+        # Reopening a saved draft can take many minutes before WeChat attaches
+        # the cover cards. Without a heartbeat this wait looks hung.
+        if time.time() - last_heartbeat >= 30:
+            blockers = []
+            if not nodes_ready:
+                blockers.append("封面卡片未挂载")
+            if generating:
+                blockers.append(f"生成中 x{generating}")
+            if processing:
+                blockers.append("视频处理中")
+            print(
+                f">>> 封面编辑器等待中 {int(time.time() - start)}/{int(timeout)} 秒"
+                f"（{', '.join(blockers) or '等待稳定状态'}）"
+            )
+            last_heartbeat = time.time()
         await asyncio.sleep(1)
     print(">>> 封面编辑器资源生成超时")
     return False
 
 
-async def _cover_editor_nodes_ready(page):
-    """Require both real cover cards and their edit buttons to be attached."""
-    selectors = (
-        ".vertical-cover-wrap",
-        ".vertical-cover-wrap .edit-btn",
-        ".horizon-cover-wrap",
-        ".horizon-cover-wrap .edit-btn",
-    )
+async def _cover_editor_nodes_ready(page, orientation=None):
+    """Check that required cover card(s) and their edit buttons are attached.
+
+    Portrait (9:16) videos on WeChat Channels only render `.vertical-cover-wrap`
+    and do NOT render `.horizon-cover-wrap`. Checking by orientation (or accepting
+    either card when orientation is None) avoids hanging 180s on portrait videos.
+    """
+    vertical = (".vertical-cover-wrap", ".vertical-cover-wrap .edit-btn")
+    horizontal = (".horizon-cover-wrap", ".horizon-cover-wrap .edit-btn")
     try:
-        for selector in selectors:
-            if await page.locator(selector).count() == 0:
-                return False
-        return True
+        if orientation == "portrait":
+            for selector in vertical:
+                if await page.locator(selector).count() == 0:
+                    return False
+            return True
+        if orientation == "share":
+            for selector in horizontal:
+                if await page.locator(selector).count() == 0:
+                    return False
+            return True
+
+        async def _all_present(selectors):
+            # A genexp containing await is an async generator, which all()
+            # cannot iterate; the TypeError would be swallowed below and make
+            # this branch report "not ready" forever.
+            for selector in selectors:
+                if await page.locator(selector).count() == 0:
+                    return False
+            return True
+
+        return await _all_present(vertical) or await _all_present(horizontal)
     except Exception:
         return False
 
@@ -2148,12 +2452,14 @@ _COVER_DIALOG_CONFIRM_JS = """
     const title = titleEl ? (titleEl.textContent || '').trim() : '';
     const describe = (btn) => {
         const rect = btn.getBoundingClientRect();
+        const className = btn.className || '';
         return {
             text: (btn.textContent || '').trim(),
-            className: btn.className || '',
+            className,
             disabled: btn.disabled === true
                 || btn.getAttribute('aria-disabled') === 'true'
-                || /disabled/.test(btn.className || ''),
+                || /disabled/.test(className),
+            loading: /weui-desktop-btn_loading/.test(className),
             visible: visible(btn),
             width: Math.round(rect.width),
             height: Math.round(rect.height),
@@ -2172,9 +2478,11 @@ _COVER_DIALOG_CONFIRM_JS = """
         allButtons: buttons.map(describe).filter((info) => info.text).slice(0, 12),
     };
     if (matched.length === 0) return state;
-    const enabled = matched.filter((item) => item.info.visible && !item.info.disabled);
+    const enabled = matched.filter((item) => item.info.visible && !item.info.disabled && !item.info.loading);
     if (enabled.length === 0) {
-        state.reason = matched.some((item) => item.info.disabled) ? 'disabled' : 'hidden';
+        state.reason = matched.some((item) => item.info.loading)
+            ? 'loading'
+            : (matched.some((item) => item.info.disabled) ? 'disabled' : 'hidden');
         return state;
     }
     if (mask) {
@@ -2389,6 +2697,34 @@ async def _cover_dialog_open(page):
         return False
 
 
+async def _cover_dialog_busy(page):
+    """Whether the open cover dialog is still processing an upload or crop."""
+    try:
+        return bool(
+            await page.evaluate(
+                """() => {
+                    const root = document.querySelector('wujie-app')?.shadowRoot?.querySelector('html') || document;
+                    const visible = (el) => {
+                        if (!el) return false;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                    };
+                    const wrappers = Array.from(
+                        root.querySelectorAll('.edit-cover-dialog-container .weui-desktop-dialog__wrp')
+                    ).filter(visible);
+                    if (wrappers.length === 0) return false;
+                    if (Array.from(root.querySelectorAll('.setting-cover-mask')).some(visible)) return true;
+                    const scope = wrappers[wrappers.length - 1];
+                    return Array.from(scope.querySelectorAll('.weui-desktop-btn_loading')).some(visible);
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
 async def _cover_dialog_text(page):
     """Visible text of the open cover-editor dialog, for failure diagnosis."""
     try:
@@ -2428,7 +2764,7 @@ async def _click_cover_dialog_confirm(page, orientation=None, timeout=240000, st
             if stop_if_closed and state.get("reason") == "no-cover-dialog":
                 print(">>> 封面弹层已在等待确认期间关闭")
                 return True
-            if state.get("reason") in ("disabled", "masked", "hidden"):
+            if state.get("reason") in ("disabled", "loading", "masked", "hidden"):
                 break
         if stop_if_closed and (state or {}).get("reason") == "no-cover-dialog":
             print(">>> 封面弹层已在等待确认期间关闭")
@@ -2437,7 +2773,7 @@ async def _click_cover_dialog_confirm(page, orientation=None, timeout=240000, st
             (state or {}).get("title"),
             (state or {}).get("reason"),
             tuple(
-                (item.get("text"), item.get("disabled"), item.get("visible"))
+                (item.get("text"), item.get("disabled"), item.get("loading"), item.get("visible"))
                 for item in (state or {}).get("buttons", [])
             ),
         )
@@ -2447,6 +2783,7 @@ async def _click_cover_dialog_confirm(page, orientation=None, timeout=240000, st
             last_note = now
             detail = ", ".join(
                 f"{item.get('text')}{'(禁用)' if item.get('disabled') else ''}"
+                f"{'(上传中)' if item.get('loading') else ''}"
                 f"{'' if item.get('visible') else '(不可见)'}"
                 for item in (state or {}).get("buttons", [])
             ) or "无匹配按钮"
@@ -2560,33 +2897,53 @@ async def _wait_cover_preview_changed(
 
 
 async def _active_cover_file_input(page, orientation, timeout=10000):
-    """Return the file input belonging to the currently visible cover dialog."""
-    title = "编辑个人主页卡片" if orientation == "portrait" else "编辑分享卡片"
+    """Return the file input belonging to the currently visible cover dialog.
+
+    Landscape videos open separate dialogs titled '编辑个人主页卡片' / '编辑分享卡片',
+    whereas portrait (9:16) videos open a single unified dialog titled '编辑封面'.
+    """
+    titles = (
+        ["编辑个人主页卡片", "编辑封面"]
+        if orientation == "portrait"
+        else ["编辑分享卡片", "编辑封面"]
+    )
+    input_selector = '.edit-cover-dialog input[type="file"], .edit-cover-dialog-container input[type="file"]'
     deadline = time.time() + timeout / 1000
     while time.time() < deadline:
         try:
             index = await page.evaluate(
-                """(title) => {
+                """({titles, inputSelector}) => {
                     const root = document.querySelector('wujie-app')?.shadowRoot?.querySelector('html') || document;
-                    const inputs = Array.from(root.querySelectorAll('.edit-cover-dialog input[type="file"]'));
-                    return inputs.findIndex((input) => {
-                        const dialog = input.closest('.edit-cover-dialog');
-                        const wrapper = dialog?.querySelector('.weui-desktop-dialog__wrp');
-                        const dialogTitle = dialog?.querySelector('.weui-desktop-dialog__title')?.innerText || '';
-                        return Boolean(
-                            dialog
-                            && wrapper
-                            && wrapper.style.display !== 'none'
-                            && dialogTitle.includes(title)
-                        );
-                    });
+                    const inputs = Array.from(root.querySelectorAll(inputSelector));
+                    const isVisibleWrp = (wrp) => {
+                        if (!wrp) return false;
+                        if (wrp.style.display === 'none') return false;
+                        const style = window.getComputedStyle(wrp);
+                        return style.display !== 'none' && style.visibility !== 'hidden';
+                    };
+                    for (const title of titles) {
+                        const idx = inputs.findIndex((input) => {
+                            const dialog = input.closest('.edit-cover-dialog') || input.closest('.weui-desktop-dialog__wrp');
+                            const wrapper = dialog?.classList?.contains('weui-desktop-dialog__wrp')
+                                ? dialog
+                                : dialog?.querySelector('.weui-desktop-dialog__wrp');
+                            const dialogTitle = (dialog?.querySelector('.weui-desktop-dialog__title')?.innerText || '').trim();
+                            return Boolean(
+                                dialog
+                                && isVisibleWrp(wrapper)
+                                && dialogTitle.includes(title)
+                            );
+                        });
+                        if (idx >= 0) return idx;
+                    }
+                    return -1;
                 }""",
-                title,
+                {"titles": titles, "inputSelector": input_selector},
             )
         except Exception:
             index = -1
         if isinstance(index, int) and index >= 0:
-            inputs = page.locator('.edit-cover-dialog input[type="file"]')
+            inputs = page.locator(input_selector)
             if await inputs.count() > index:
                 return inputs.nth(index)
         await asyncio.sleep(0.2)
@@ -2631,7 +2988,7 @@ async def _upload_wechat_cover_card(page, cover_path, orientation, expected_titl
     try:
         if not _validate_cover_file(cover_path, orientation, expected_title):
             return False
-        if not await _wait_cover_editor_ready(page):
+        if not await _wait_cover_editor_ready(page, orientation=orientation):
             print(">>> 封面编辑器未就绪，无法上传封面")
             await _save_cover_editor_debug(page)
             return False
@@ -2732,13 +3089,18 @@ async def _upload_wechat_cover_card(page, cover_path, orientation, expected_titl
 
         # WeChat ignores the confirm while it is still pushing our image to its
         # CDN: the dialog stays open with no error and the card keeps its old
-        # frame. Keep re-clicking until the dialog closes instead of giving up
-        # after a fixed number of attempts.
+        # frame. Wait out active loading/mask states before capturing debug dumps,
+        # then keep re-clicking if the dialog stalls open.
+        busy_deadline = time.time() + 45
+        for _ in range(8):
+            if not await _cover_dialog_open(page):
+                break
+            await asyncio.sleep(1)
+        while await _cover_dialog_open(page) and await _cover_dialog_busy(page) and time.time() < busy_deadline:
+            await asyncio.sleep(2)
         still_open_deadline = time.time() + 300
         captured_debug = False
         clicks = 0
-        # Give WeChat a moment to close the dialog after a successful confirm.
-        await asyncio.sleep(8)
         while await _cover_dialog_open(page):
             if time.time() > still_open_deadline:
                 print(">>> 封面弹层 300 秒后仍未关闭，放弃本次封面设置")
@@ -2859,13 +3221,20 @@ async def _preview_image_bytes(page, src):
         except Exception as e:
             print(f">>> 读取封面预览 blob 失败: {e}")
             return None
-    try:
-        response = await page.request.get(src)
-        if response.ok:
-            return await response.body()
-        print(f">>> 读取封面预览失败: HTTP {response.status}")
-    except Exception as e:
-        print(f">>> 读取封面预览失败: {e}")
+    for attempt in range(2):
+        try:
+            try:
+                response = await page.request.get(src, timeout=30000)
+            except TypeError:
+                response = await page.request.get(src)
+            if response.ok:
+                return await response.body()
+            print(f">>> 读取封面预览失败: HTTP {response.status}")
+            return None
+        except Exception as e:
+            print(f">>> 读取封面预览失败: {e}")
+            if attempt == 0:
+                await asyncio.sleep(1)
     return None
 
 
@@ -3075,12 +3444,13 @@ async def _repair_existing_draft_missing_covers(
     share_cover,
     cover_headline,
     known_drafts=None,
+    draft_time=None,
 ):
     """Inspect a unique existing matching draft and backfill any missing/mismatched covers."""
+    if not await _open_draft_list(page):
+        return False
     entries = await _draft_entries_all_pages(page)
-    if not entries and await _open_draft_list(page):
-        entries = await _draft_entries_all_pages(page)
-    target = _select_repair_draft_entry(entries, desc)
+    target = _select_repair_draft_entry(entries, desc, draft_time)
     if not target:
         candidates = _repair_draft_candidates(entries, desc)
         if len(candidates) > 1:
@@ -3093,7 +3463,7 @@ async def _repair_existing_draft_missing_covers(
                 ">>> 草稿箱已存在同描述草稿；跳过重复上传，"
                 "如需补封面请使用 --repair-covers"
             )
-        return True
+        return False
     if not await _open_draft_entry_ref(page, target):
         return False
     if not await _wait_cover_editor_ready(page, timeout=600):
@@ -3102,7 +3472,17 @@ async def _repair_existing_draft_missing_covers(
 
     previews = {}
     missing = []
-    for orient, path in (("portrait", portrait_cover), ("share", share_cover)):
+    has_horizontal = (
+        await _cover_editor_nodes_ready(page, orientation="share")
+        if hasattr(page, "locator")
+        else True
+    )
+    check_pairs = (
+        (("portrait", portrait_cover), ("share", share_cover))
+        if has_horizontal
+        else (("portrait", portrait_cover),)
+    )
+    for orient, path in check_pairs:
         if not path:
             continue
         expected_info = {"local_path": os.path.abspath(path)}
@@ -3151,22 +3531,37 @@ async def _set_wechat_covers_sequentially(
     known_drafts,
     video_path=None,
 ):
-    """Set one cover, save, reopen, then set the other cover.
+    """Set share cover first, save, reopen, then set portrait cover.
 
     WeChat's current editor reliably accepts only one uploaded cover before it
-    needs a draft save/reopen. Keeping both uploads on one page makes the
-    second confirm button disappear and turns a finished upload into an
-    ambiguous failure.
+    needs a draft save/reopen. Because the draft box displays the portrait
+    thumbnail on the outer list, setting the share card first guarantees any
+    saved draft is only finalized once the portrait cover finishes too.
     """
     previews = {}
-    for orientation, cover_path in (
-        ("portrait", portrait_cover),
+    draft_recorded = False
+    share_skipped = False
+    # Detect portrait (9:16) videos where WeChat only mounts .vertical-cover-wrap
+    # and never renders .horizon-cover-wrap (share card).
+    if hasattr(page, "locator"):
+        await _wait_cover_editor_ready(page, timeout=60, orientation=None)
+        has_vertical = await _cover_editor_nodes_ready(page, orientation="portrait")
+        has_horizontal = await _cover_editor_nodes_ready(page, orientation="share")
+        if has_vertical and not has_horizontal:
+            print(">>> 竖屏视频仅支持个人主页封面（无横向分享封面入口），跳过分享封面步骤")
+            share_skipped = True
+
+    steps = [("portrait", portrait_cover)] if share_skipped else [
         ("share", share_cover),
-    ):
-        label = "个人主页" if orientation == "portrait" else "分享"
-        if orientation == "share" and hasattr(page, "locator") and not await _cover_editor_nodes_ready(page):
-            print(">>> 正在从草稿箱重新打开草稿以设置分享卡片封面...")
+        ("portrait", portrait_cover),
+    ]
+    total_steps = len(steps)
+    for step_idx, (orientation, cover_path) in enumerate(steps):
+        label = "分享" if orientation == "share" else "个人主页"
+        if step_idx > 0 and hasattr(page, "locator") and not await _cover_editor_nodes_ready(page, orientation=orientation):
+            print(f">>> 正在从草稿箱重新打开草稿以设置{label}封面...")
             await _reopen_matching_draft(page, desc, known_drafts=known_drafts, timeout=600)
+        print(f">>> 正在设置{label}封面 ({step_idx + 1}/{total_steps})...")
 
         preview = None
         for attempt in range(1, 4):
@@ -3186,33 +3581,31 @@ async def _set_wechat_covers_sequentially(
                 await _close_cover_dialog(page)
                 await asyncio.sleep(45)
         if not preview:
-            if orientation == "share" and previews.get("portrait"):
-                # The draft already holds the video and the portrait cover. A
-                # share card we cannot pixel-verify is a cosmetic difference,
-                # not a lost upload: save the draft and record success with a
-                # warning instead of reporting the whole upload as failed.
+            if orientation == "share":
+                # Do not fail the whole upload if share-card verification fails;
+                # continue immediately to set the portrait cover and save the draft.
                 print(
-                    f">>> {label}封面未能像素校验通过；草稿已含视频与竖封面，"
-                    "先存草稿保住本次上传"
+                    ">>> 分享封面未能像素校验通过；先继续设置个人主页封面并存草稿保住本次上传"
                 )
-                action = await _click_final_action(page, False)
-                await asyncio.sleep(6)
-                if not await _verify_draft_saved(
-                    page, title, desc, known_drafts=known_drafts
-                ):
-                    raise RuntimeError(f"{action}后草稿箱核验失败")
-                print(
-                    ">>> 警告：分享卡片可能仍是微信自动封面，请在草稿箱目视确认；"
-                    "本次上传按成功记录"
-                )
-                previews[orientation] = {"local_path": cover_path, "unverified": True}
+                await _close_cover_dialog(page)
+                previews["share"] = {"local_path": cover_path, "unverified": True}
                 continue
             raise RuntimeError(f"微信{label}封面未能确认设置")
         previews[orientation] = preview
 
+        is_last = step_idx == total_steps - 1
+        if not is_last:
+            print(">>> 保存中转草稿以继续设置第二张封面...")
         action = await _click_final_action(page, False)
         await asyncio.sleep(6)
-        expected_covers = previews if orientation == "share" else None
+        both_verified = bool(
+            previews.get("portrait")
+            and (
+                share_skipped
+                or (previews.get("share") and not previews.get("share", {}).get("unverified"))
+            )
+        )
+        expected_covers = previews if (is_last and both_verified) else None
         if not await _verify_draft_saved(
             page,
             title,
@@ -3221,10 +3614,16 @@ async def _set_wechat_covers_sequentially(
             known_drafts=known_drafts,
         ):
             raise RuntimeError(f"{action}后草稿箱核验失败")
-        if orientation == "portrait" and video_path:
-            # The draft now exists even if the share cover later fails, so pin
-            # its box entry for an exact --repair-covers run.
+        if is_last and previews.get("share", {}).get("unverified"):
+            print(
+                ">>> 警告：分享卡片可能仍是微信自动封面，请在草稿箱目视确认；"
+                "本次上传按成功记录"
+            )
+        if video_path and not draft_recorded:
+            # The draft now exists even if a later step fails, so pin its box
+            # entry for an exact --repair-covers run.
             await _record_draft_reference(video_path, page, desc)
+            draft_recorded = True
     return previews
 
 
@@ -3385,6 +3784,7 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                     if known_drafts is None:
                         raise RuntimeError("上传前无法读取草稿箱，已停止以避免修改旧草稿")
                     if _known_draft_has_description(known_drafts, desc):
+                        cached_metadata = _load_cached_upload_metadata(video_path)
                         repaired = await _repair_existing_draft_missing_covers(
                             page,
                             title,
@@ -3393,6 +3793,7 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                             share_cover,
                             cover_headline,
                             known_drafts=known_drafts,
+                            draft_time=cached_metadata.get("wechat_draft_time"),
                         )
                         if not repaired:
                             return False
@@ -3535,6 +3936,16 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                                 raise RuntimeError(
                                     f"{action}后发布设置仍未保持"
                                 )
+                            if (
+                                isinstance(cover_previews, dict)
+                                and cover_previews.get("portrait")
+                                and cover_previews.get("share")
+                                and not cover_previews.get("share", {}).get("unverified")
+                                and hasattr(page, "locator")
+                                and await _cover_editor_nodes_ready(page)
+                            ):
+                                if not await _verify_wechat_cover_previews(page, cover_previews):
+                                    raise RuntimeError(f"{action}后封面未能保持")
                         marker = os.path.join(os.path.dirname(video_path), ".wechat_uploaded")
                         with open(marker, "w") as f:
                             f.write("1")
@@ -3778,8 +4189,8 @@ async def repair_existing_draft(
             cover_previews = {}
             action = "存草稿"
             for orientation, cover_path in (
-                ("portrait", portrait_cover),
                 ("share", share_cover),
+                ("portrait", portrait_cover),
             ):
                 preview = await _upload_wechat_cover_card(
                     page, cover_path, orientation, cover_title
@@ -3852,6 +4263,137 @@ async def repair_existing_draft(
             with open(marker, "w", encoding="utf-8") as handle:
                 handle.write("1")
             print(f">>> {action}完成，草稿封面已修复！")
+            return True
+        finally:
+            try:
+                await context.close()
+            finally:
+                await profile_lock.release()
+
+
+async def repair_existing_draft_title(
+    video_path,
+    title=None,
+    desc=None,
+    draft_time=None,
+    headless=False,
+):
+    """Rewrite the form title of a saved draft without uploading the video again."""
+    if not os.path.exists(video_path):
+        print(f">>> 视频文件不存在: {video_path}")
+        return False
+
+    cached_metadata = _load_cached_upload_metadata(video_path)
+    title = _normalize_wechat_title(
+        str(title or cached_metadata.get("wechat_title") or "").strip()
+    )
+    desc = str(desc or cached_metadata.get("description") or "").strip()
+    # A previous upload records which draft box entry it wrote, so a repair can
+    # target it exactly even when older duplicate drafts still exist.
+    draft_time = (
+        str(draft_time or cached_metadata.get("wechat_draft_time") or "").strip()
+        or None
+    )
+    if not title or not desc:
+        print(">>> 修复草稿标题需要标题和描述；请传入或提供 upload_metadata.json")
+        return False
+
+    print(f"\n{'=' * 60}")
+    print("🛠 视频号草稿标题修复")
+    print(f"   文件: {video_path}")
+    print(f"   新标题: {title}")
+    print(f"   草稿时间: {draft_time or '自动匹配唯一描述'}")
+    print(f"{'=' * 60}")
+
+    from playwright.async_api import async_playwright
+    async with async_playwright() as p:
+        context, page, profile_lock = await _ensure_browser(p, headless=headless)
+        try:
+            await _goto_wechat_page(page, WECHAT_HOME_URL)
+            await asyncio.sleep(2)
+            if not await _ensure_logged_in(page, allow_qr=not headless):
+                return False
+            if not await _open_draft_list(page):
+                print(">>> 无法打开草稿箱")
+                return False
+
+            entries = await _draft_entries_all_pages(page)
+            known_drafts = {_draft_signature(entry) for entry in entries}
+            target = _select_repair_draft_entry(entries, desc, draft_time)
+            if not target:
+                candidates = _repair_draft_candidates(entries, desc)
+                print(
+                    f">>> 描述匹配到 {len(candidates)} 条草稿，"
+                    "请用 --draft-time 指定其中一条: "
+                    + "; ".join(
+                        f"{entry.get('time')} (index={entry.get('index')})"
+                        for entry in candidates
+                    )
+                )
+                return False
+
+            print(f">>> 打开待修复草稿: {target.get('time')} (index={target.get('index')})")
+            if not await _open_draft_entry_ref(page, target):
+                return False
+            if not await _wait_draft_edit_open(page):
+                return False
+
+            actual_title = await _read_form_text(page, TITLE_SELECTORS)
+            if _normalize_draft_text(actual_title) == _normalize_draft_text(title):
+                print(">>> 草稿标题已与目标一致，无需修改")
+                return True
+            print(f">>> 草稿原标题: {actual_title!r}")
+            if not await _set_text(page, TITLE_SELECTORS, title, "标题"):
+                print(">>> 草稿标题写入失败")
+                return False
+            actual_desc = await _read_form_text(page, DESC_SELECTORS)
+            if _normalize_draft_text(actual_desc) != _normalize_draft_text(desc):
+                if not await _set_text(page, DESC_SELECTORS, desc, "描述"):
+                    print(">>> 草稿描述写入失败")
+                    return False
+            if not await _set_required_publish_settings(page):
+                print(">>> 待修复草稿的位置、视频标注或原创标志未设置成功")
+                return False
+            if not await _wait_publish_resources_ready(page):
+                print(">>> 封面或分享卡片生成超时，已停止修复标题")
+                return False
+
+            action = await _click_final_action(page, False)
+            await asyncio.sleep(6)
+            if not await _open_draft_list(page):
+                print(">>> 修复后无法打开草稿箱核验")
+                return False
+            entries = await _draft_entries_all_pages(page)
+            # Saving moves the draft to a new timestamp, so prefer the entry
+            # that was not in the list before this repair.
+            refreshed_entries = [
+                entry
+                for entry in _repair_draft_candidates(entries, desc)
+                if _draft_signature(entry) not in known_drafts
+            ]
+            if len(refreshed_entries) == 1:
+                target = refreshed_entries[0]
+            else:
+                target = _select_repair_draft_entry(entries, desc)
+            if not target:
+                print(">>> 修复后无法唯一确定这条草稿，未写入成功标记")
+                return False
+            print(f">>> 核验修复后的草稿: {target.get('time')} (index={target.get('index')})")
+            if not await _open_draft_entry_ref(page, target):
+                return False
+            if not await _wait_draft_edit_open(page):
+                return False
+            if not await _verify_draft_form_fields(page, title, desc):
+                return False
+
+            marker = os.path.join(os.path.dirname(video_path), ".wechat_uploaded")
+            with open(marker, "w", encoding="utf-8") as handle:
+                handle.write("1")
+            _merge_upload_metadata(
+                video_path,
+                {"wechat_draft_time": str(target.get("time") or "").strip()},
+            )
+            print(f">>> {action}完成，草稿标题已修复！")
             return True
         finally:
             try:
@@ -3992,9 +4534,24 @@ def main():
         help="修复已保存草稿的横竖封面；不会重新上传视频",
     )
     parser.add_argument(
+        "--repair-title",
+        action="store_true",
+        help="改写已保存草稿的表单标题；不会重新上传视频或改动封面",
+    )
+    parser.add_argument(
         "--list-drafts",
         action="store_true",
         help="只读列出草稿箱条目，用于核对任务与草稿是否一致",
+    )
+    parser.add_argument(
+        "--list-collections",
+        action="store_true",
+        help="只读获取视频号已有合集列表并写入本地缓存",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="以结构化 JSON 行输出（配合 --list-collections 使用）",
     )
     parser.add_argument(
         "--draft-time",
@@ -4035,6 +4592,10 @@ def main():
         ok = asyncio.run(_list_draft_box(headless=args.headless))
         sys.exit(0 if ok else 1)
 
+    if args.list_collections:
+        ok = asyncio.run(_list_wechat_collections(headless=args.headless, as_json=args.json))
+        sys.exit(0 if ok else 1)
+
     if args.repair_covers:
         if not args.path:
             parser.error("--repair-covers 需要视频文件路径")
@@ -4043,6 +4604,18 @@ def main():
             title=args.title,
             desc=args.desc,
             cover_title=args.cover_title,
+            draft_time=args.draft_time,
+            headless=args.headless,
+        ))
+        sys.exit(0 if ok else 1)
+
+    if args.repair_title:
+        if not args.path:
+            parser.error("--repair-title 需要视频文件路径")
+        ok = asyncio.run(repair_existing_draft_title(
+            args.path,
+            title=args.title,
+            desc=args.desc,
             draft_time=args.draft_time,
             headless=args.headless,
         ))

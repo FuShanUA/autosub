@@ -711,6 +711,41 @@ class TestWechatUploadTitle(unittest.TestCase):
 
         self.assertFalse(ready)
 
+    def test_cover_editor_nodes_ready_accepts_either_card_without_orientation(self):
+        """orientation=None must report a ready page instead of swallowing a TypeError."""
+
+        def page_with(*, vertical, horizontal):
+            class FakeLocator:
+                def __init__(self, present):
+                    self.present = present
+
+                async def count(self):
+                    return 1 if self.present else 0
+
+            class FakePage:
+                def locator(self, selector):
+                    return FakeLocator(vertical if "vertical" in selector else horizontal)
+
+            return FakePage()
+
+        both = page_with(vertical=True, horizontal=True)
+        portrait_only = page_with(vertical=True, horizontal=False)
+        none = page_with(vertical=False, horizontal=False)
+
+        self.assertTrue(asyncio.run(self.module._cover_editor_nodes_ready(both)))
+        self.assertTrue(asyncio.run(self.module._cover_editor_nodes_ready(portrait_only)))
+        self.assertFalse(asyncio.run(self.module._cover_editor_nodes_ready(none)))
+        self.assertTrue(
+            asyncio.run(
+                self.module._cover_editor_nodes_ready(portrait_only, orientation="portrait")
+            )
+        )
+        self.assertFalse(
+            asyncio.run(
+                self.module._cover_editor_nodes_ready(portrait_only, orientation="share")
+            )
+        )
+
     def test_cover_preview_matches_expected_card_ratio(self):
         self.assertTrue(
             self.module._cover_preview_matches_orientation(
@@ -1091,6 +1126,10 @@ class TestWechatUploadTitle(unittest.TestCase):
                 "net::ERR_ABORTED",
             ),
             (
+                "https://channels.weixin.qq.com/cgi-bin/.../hepler_merlin_mmdata",
+                "net::ERR_ABORTED",
+            ),
+            (
                 "https://finder.video.qq.com/251/20302/stodownload?x=1",
                 "net::ERR_ABORTED",
             ),
@@ -1445,10 +1484,10 @@ class TestWechatUploadTitle(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ("upload", "portrait", "抽象产品"),
+                ("upload", "share", "抽象产品"),
                 ("save", False),
                 ("verify", None, {"旧草稿"}),
-                ("upload", "share", "抽象产品"),
+                ("upload", "portrait", "抽象产品"),
                 ("save", False),
                 ("verify", previews, {"旧草稿"}),
             ],
@@ -1511,7 +1550,9 @@ class TestWechatUploadTitle(unittest.TestCase):
                 self.module._active_cover_file_input(page, "share", timeout=1)
             )
 
-        self.assertEqual(page.title, "编辑分享卡片")
+        self.assertEqual(page.title["titles"][0], "编辑分享卡片")
+        self.assertIn("编辑封面", page.title["titles"])
+        self.assertIn('input[type="file"]', page.title["inputSelector"])
         self.assertEqual(share_input, "input-1")
 
     def test_active_cover_file_input_does_not_fallback_to_another_cover(self):
@@ -1764,6 +1805,7 @@ class TestWechatUploadTitle(unittest.TestCase):
         """A saved draft must not be reported as a failed upload."""
         module = self.module
         saves = []
+        records = []
 
         async def fake_cover_card(_page, cover_path, orientation, _title):
             if orientation == "portrait":
@@ -1778,6 +1820,7 @@ class TestWechatUploadTitle(unittest.TestCase):
             return True
 
         async def fake_record(*_args, **_kwargs):
+            records.append(True)
             return None
 
         with patch.object(module, "_upload_wechat_cover_card", fake_cover_card), \
@@ -1793,9 +1836,10 @@ class TestWechatUploadTitle(unittest.TestCase):
 
         self.assertIn("portrait", previews)
         self.assertTrue(previews["share"].get("unverified"))
-        # One save for the portrait step, one to protect the upload after the
-        # share cover could not be pixel-verified.
-        self.assertEqual(len(saves), 2)
+        # Share fails verification before touching draft; portrait still completes
+        # and saves the draft once and records the draft reference.
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(len(records), 1)
 
     def test_draft_exists_for_matches_description(self):
         module = self.module
@@ -2441,6 +2485,11 @@ class TestWechatUploadTitle(unittest.TestCase):
         uploads = []
         saves = []
         verifies = []
+        opened_lists = []
+
+        async def fake_open_list(_page):
+            opened_lists.append(True)
+            return True
 
         async def fake_entries(_page):
             return [{"index": 0, "title": "同描述草稿", "time": "2026年11月21日 09:00"}]
@@ -2467,7 +2516,8 @@ class TestWechatUploadTitle(unittest.TestCase):
         async def verify_both_ok(_page, _expected, _orient):
             return True
 
-        with patch.object(module, "_draft_entries_all_pages", fake_entries), \
+        with patch.object(module, "_open_draft_list", fake_open_list), \
+             patch.object(module, "_draft_entries_all_pages", fake_entries), \
              patch.object(module, "_open_draft_entry_ref", fake_open_ref), \
              patch.object(module, "_wait_cover_editor_ready", fake_wait_ready), \
              patch.object(module, "_verify_cover_preview_matches", verify_both_ok), \
@@ -2489,7 +2539,8 @@ class TestWechatUploadTitle(unittest.TestCase):
         async def verify_share_missing(_page, _expected, orient):
             return True if orient == "portrait" else False
 
-        with patch.object(module, "_draft_entries_all_pages", fake_entries), \
+        with patch.object(module, "_open_draft_list", fake_open_list), \
+             patch.object(module, "_draft_entries_all_pages", fake_entries), \
              patch.object(module, "_open_draft_entry_ref", fake_open_ref), \
              patch.object(module, "_wait_cover_editor_ready", fake_wait_ready), \
              patch.object(module, "_verify_cover_preview_matches", verify_share_missing), \
@@ -2509,6 +2560,94 @@ class TestWechatUploadTitle(unittest.TestCase):
         self.assertEqual(len(verifies), 1)
         self.assertIn("portrait", verifies[0])
         self.assertIn("share", verifies[0])
+
+    def test_repair_existing_draft_missing_covers_requires_target(self):
+        module = self.module
+        opened_lists = []
+
+        async def fake_open_list(_page):
+            opened_lists.append(True)
+            return True
+
+        async def fake_entries(_page):
+            return [{"index": 0, "title": "另一条草稿", "time": "2026年11月28日 21:46"}]
+
+        with patch.object(module, "_open_draft_list", fake_open_list), \
+             patch.object(module, "_draft_entries_all_pages", fake_entries):
+            ok = asyncio.run(
+                module._repair_existing_draft_missing_covers(
+                    object(), "标题", "同描述草稿", "portrait.jpg", "share.jpg", "封面标"
+                )
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(opened_lists, [True])
+
+    def test_cover_dialog_confirm_script_guards_loading_button(self):
+        script = self.module._COVER_DIALOG_CONFIRM_JS
+        self.assertIn("weui-desktop-btn_loading", script)
+        self.assertIn("'loading'", script)
+
+        states = [
+            {
+                "title": "编辑分享卡片",
+                "mask": False,
+                "clicked": False,
+                "reason": "loading",
+                "buttons": [{"text": "确认", "disabled": False, "loading": True, "visible": True}],
+            },
+            {
+                "title": "编辑分享卡片",
+                "mask": False,
+                "clicked": True,
+                "reason": "clicked",
+                "buttons": [{"text": "确认", "disabled": False, "loading": False, "visible": True}],
+            },
+        ]
+
+        class FakePage:
+            def __init__(self):
+                self.calls = []
+
+            async def evaluate(self, _script, label):
+                self.calls.append(label)
+                return states[min(len(self.calls) - 1, len(states) - 1)]
+
+        page = FakePage()
+        with patch.object(self.module.asyncio, "sleep", _noop_sleep):
+            confirmed = asyncio.run(
+                self.module._click_cover_dialog_confirm(page, "share", timeout=5000)
+            )
+
+        self.assertTrue(confirmed)
+        self.assertEqual(page.calls, ["确认", "确认"])
+
+    def test_preview_image_bytes_retries_after_timeout(self):
+        class FakeResponse:
+            ok = True
+            status = 200
+
+            async def body(self):
+                return b"img"
+
+        class FakeRequest:
+            def __init__(self):
+                self.calls = []
+
+            async def get(self, url, timeout=None):
+                self.calls.append((url, timeout))
+                if len(self.calls) == 1:
+                    raise RuntimeError("APIRequestContext.get: read ETIMEDOUT")
+                return FakeResponse()
+
+        page = SimpleNamespace(request=FakeRequest())
+        with patch.object(self.module.asyncio, "sleep", _noop_sleep):
+            data = asyncio.run(
+                self.module._preview_image_bytes(page, "https://finder.video.qq.com/test.jpg")
+            )
+
+        self.assertEqual(data, b"img")
+        self.assertEqual(len(page.request.calls), 2)
 
 
 async def _noop_sleep(_delay):
