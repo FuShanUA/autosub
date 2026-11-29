@@ -2,6 +2,7 @@ import os
 import sys
 import subprocess
 import json
+import hashlib
 import time
 import re
 import glob
@@ -500,7 +501,7 @@ def normalize_bili_upload_title(
 ):
     """Clean a Bilibili title without applying WeChat's punctuation rules."""
     value = re.sub(r"\s+", " ", str(title or "")).strip()
-    value = value.rstrip(" 。.！!？?；;，,")
+    value = value.rstrip(" 。.；;，,")
     if (
         not value
         or len(value) > max_chars
@@ -926,9 +927,251 @@ def _generate_content_with_timeout(
     return llm_client.generate_content(prompt, **kwargs)
 
 
+def _clipcut_plan_enabled():
+    value = os.environ.get("AUTOSUB_DISABLE_CLIPCUT_PLAN", "").strip().lower()
+    return value not in {"1", "true", "yes", "on"}
+
+
+def _clipcut_auto_run_enabled():
+    """Only spawn ClipCut subprocesses when explicitly opted in via env."""
+    value = os.environ.get("AUTOSUB_AUTO_RUN_CLIPCUT_PLAN", "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def _clipcut_cli_path():
+    return os.environ.get(
+        "CLIPCUT_CLI",
+        os.path.expanduser("~/cc/Projects/ClipCut/.venv/bin/clipcut"),
+    )
+
+
+def _clipcut_plan_timeout():
+    try:
+        return max(60, int(os.environ.get("AUTOSUB_CLIPCUT_TIMEOUT", "1800")))
+    except ValueError:
+        return 1800
+
+
+def _clipcut_plan_min_duration():
+    try:
+        return max(0, int(os.environ.get("AUTOSUB_CLIPCUT_MIN_DURATION", "180")))
+    except ValueError:
+        return 180
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _same_existing_path(left, right):
+    if not left or not right:
+        return False
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.realpath(os.path.abspath(left)) == os.path.realpath(
+            os.path.abspath(right)
+        )
+
+
+def _clipcut_plan_is_valid(
+    plan,
+    video_path,
+    subtitle_path=None,
+    source_title=None,
+):
+    if not isinstance(plan, dict):
+        return False
+    source = plan.get("source") or {}
+    if not _same_existing_path(source.get("render_video"), video_path):
+        return False
+    if subtitle_path:
+        if not _same_existing_path(source.get("subtitle_path"), subtitle_path):
+            return False
+        expected_hash = str(source.get("subtitle_sha256") or "")
+        if not expected_hash or _sha256_file(subtitle_path) != expected_hash:
+            return False
+    if source_title:
+        metadata = plan.get("metadata") or {}
+        if str(metadata.get("original_title") or "").strip() != source_title.strip():
+            return False
+
+    stages = plan.get("stages") or {}
+    analyze_status = str(
+        (stages.get("analyze") or {}).get("status") or ""
+    ).lower()
+    verify_status = str(
+        (stages.get("verify_and_plan") or {}).get("status") or ""
+    ).lower()
+    if analyze_status != "completed" or not plan.get("topic_map"):
+        return False
+    if verify_status != "completed":
+        return False
+    remix = plan.get("remix") or {}
+    if not (plan.get("clips") or remix.get("items")):
+        return False
+    return True
+
+
+def _find_clipcut_plan(workdir, video_path, subtitle_path=None, source_title=None):
+    """Find a completed ClipCut planning manifest beside the upload video."""
+    roots = []
+    for root in (
+        os.path.join(os.path.dirname(os.path.abspath(video_path)), ".clipcut"),
+        os.path.join(os.path.abspath(workdir), ".clipcut"),
+    ):
+        if root not in roots and os.path.isdir(root):
+            roots.append(root)
+    candidates = []
+    for root in roots:
+        candidates.extend(glob.glob(os.path.join(root, "*", "project.json")))
+    if not candidates:
+        return None
+    candidates.sort(key=os.path.getmtime, reverse=True)
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                plan = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if _clipcut_plan_is_valid(
+            plan,
+            video_path,
+            subtitle_path=subtitle_path,
+            source_title=source_title,
+        ):
+            return plan, path
+    return None
+
+
+def _clipcut_plan_reference(plan_path, video_path, subtitle_path):
+    source_subtitle_hash = ""
+    if subtitle_path:
+        try:
+            source_subtitle_hash = _sha256_file(subtitle_path)
+        except OSError:
+            source_subtitle_hash = ""
+    return {
+        "path": os.path.abspath(plan_path),
+        "video_path": os.path.abspath(video_path),
+        "subtitle_path": os.path.abspath(subtitle_path) if subtitle_path else "",
+        "subtitle_sha256": source_subtitle_hash,
+    }
+
+
+def _command_output_tail(value, lines=8):
+    return "\n".join(str(value or "").splitlines()[-lines:])
+
+
+def _ensure_clipcut_plan(
+    workdir,
+    video_path,
+    subtitle_path,
+    source_title=None,
+    on_log=None,
+    allow_subprocess=None,
+):
+    """Reuse an existing ClipCut plan; only run ClipCut CLI when explicitly opted in."""
+    _log = on_log or (lambda msg: print(msg, flush=True))
+    if not video_path or not subtitle_path:
+        return None
+    if not os.path.isfile(video_path) or not os.path.isfile(subtitle_path):
+        return None
+
+    existing = _find_clipcut_plan(
+        workdir,
+        video_path,
+        subtitle_path,
+        source_title=source_title,
+    )
+    if existing is not None:
+        plan, path = existing
+        _log(f"♻️ [ClipCut] 复用已有全片策划: {path}")
+        return plan, path
+
+    should_run = (
+        _clipcut_auto_run_enabled()
+        if allow_subprocess is None
+        else bool(allow_subprocess)
+    )
+    if not should_run:
+        return None
+
+    duration = get_video_duration(video_path)
+    min_duration = _clipcut_plan_min_duration()
+    if 0 < duration < min_duration:
+        _log(
+            f"⏭️ [ClipCut] 视频仅 {duration:.0f} 秒，低于 {min_duration} 秒，"
+            "跳过全片切片策划。"
+        )
+        return None
+
+    cli_path = _clipcut_cli_path()
+    if not os.path.isfile(cli_path):
+        _log(f"⚠️ [ClipCut] 未找到 ClipCut CLI，跳过全片策划: {cli_path}")
+        return None
+
+    clean_title = str(source_title or "").strip()
+    cmd = [cli_path, "plan", os.path.abspath(video_path), "--subtitle", os.path.abspath(subtitle_path)]
+    if clean_title:
+        cmd.extend(["--title", clean_title])
+    _log("⏳ [ClipCut] 开始生成全片切片策划...")
+    # The macOS GUI exports PYTHONHOME for its Python 3.14 engine. ClipCut's
+    # CLI uses a separate Python 3.11 venv and cannot inherit that value.
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONHOME", None)
+    child_env.pop("PYTHONPATH", None)
+    child_env.pop("VIRTUAL_ENV", None)
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_clipcut_plan_timeout(),
+            env=child_env,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        _log(f"⚠️ [ClipCut] 全片策划超时: {exc}")
+        return None
+    except OSError as exc:
+        _log(f"⚠️ [ClipCut] 全片策划启动失败: {exc}")
+        return None
+
+    if result.returncode != 0:
+        _log(f"⚠️ [ClipCut] 全片策划失败 ({result.returncode})")
+        if result.stderr:
+            _log(_command_output_tail(result.stderr))
+        elif result.stdout:
+            _log(_command_output_tail(result.stdout))
+        return None
+
+    created = _find_clipcut_plan(
+        workdir,
+        video_path,
+        subtitle_path,
+        source_title=source_title,
+    )
+    if created is None:
+        _log("⚠️ [ClipCut] 命令完成但未找到有效 project.json")
+        if result.stdout:
+            _log(_command_output_tail(result.stdout))
+        return None
+    plan, path = created
+    _log(f"✅ [ClipCut] 全片策划完成: {path}")
+    if result.stdout:
+        _log(_command_output_tail(result.stdout))
+    return plan, path
+
+
 _SHARED_TITLE_BANNED_TERMS = (
     "我们", "它", "他们", "她们", "东西", "能力", "到底", "究竟",
-    "为什么", "为何", "如何", "怎么", "怎样", "什么",
     "死活",
 )
 _SHARED_TITLE_ACTION_MARKERS = (
@@ -940,11 +1183,12 @@ _SHARED_TITLE_ACTION_MARKERS = (
     "整合", "引领", "炮轰", "反对", "支持", "梳理", "展示", "迭代", "改造",
     "收购", "讨论", "推掉", "陪", "失去", "离世", "拒绝", "直面", "守",
     "被裁", "烂掉", "回忆",
+    "控制",
     "到", "成", "感觉", "上班",
 )
 _SHARED_TITLE_CONTEXT_MARKERS = (
     "访谈", "对话", "谈", "讲", "为", "帮", "给", "客户", "企业", "主题",
-    "人才", "名校", "父母", "孩子", "新戏", "小报", "传言",
+    "人才", "名校", "父母", "孩子", "学生", "学校", "新戏", "小报", "传言",
     "问题", "不做", "不是", "不招", "押注", "才是", "隐私", "一半",
     "被裁", "烂掉",
     "人生", "中年", "上班", "素材库",
@@ -959,6 +1203,19 @@ _PUBLIC_TITLE_STYLE_EXAMPLES = (
 _SHARED_TITLE_STANCE_MARKERS = (
     "不做", "不是", "没有", "拒绝", "不招", "不卖", "才是", "推掉",
 )
+# Nouns that name a setting yet contain a single-character action marker.
+# "演讲" and "论坛" must not satisfy the predicate requirement on their own;
+# that substring collision is how "在 SNU 的演讲中" once passed this gate.
+_SHARED_TITLE_ACTION_NOUN_MASKS = ("演讲", "讲座", "讲坛", "论坛")
+
+
+def _title_action_probe(value):
+    """Blank out setting nouns so they cannot pose as a predicate."""
+    probe = str(value or "")
+    for noun in _SHARED_TITLE_ACTION_NOUN_MASKS:
+        probe = probe.replace(noun, "\x00" * len(noun))
+    return probe
+
 
 _INTERVIEW_TITLE_MARKERS = (
     "访谈", "专访", "对话", "受访", "敞开谈", "interview",
@@ -981,7 +1238,7 @@ _INTERVIEW_PERSON_ROLE_MARKERS = (
 _INTERVIEW_KNOWN_PEOPLE = (
     "Ben Affleck", "Matt Damon", "Alex Karp", "Peter Thiel",
     "Marc Andreessen", "René Girard", "Rene Girard",
-    "Andrej Karpathy", "Elon Musk",
+    "Andrej Karpathy", "Elon Musk", "Jensen Huang", "Jensen",
 )
 
 _PROPER_NOUN_TITLE_ALIASES = {
@@ -994,6 +1251,8 @@ _PROPER_NOUN_TITLE_ALIASES = {
     "Rene Girard": ("吉拉尔",),
     "Andrej Karpathy": ("卡帕西",),
     "Elon Musk": ("马斯克",),
+    "Jensen Huang": ("黄仁勋", "老黄"),
+    "Jensen": ("黄仁勋", "老黄"),
     "Los Angeles": ("洛杉矶",),
     "New York": ("纽约",),
     "San Francisco": ("旧金山",),
@@ -1163,6 +1422,7 @@ def _validate_title_with_proper_noun_aliases(
     aliases,
     validator,
     error_class,
+    allowed_source_text=None,
 ):
     """Ground aliases without letting their length bypass the real budget."""
     normalized_title = re.sub(r"\s+", " ", str(title or "")).strip()
@@ -1174,6 +1434,11 @@ def _validate_title_with_proper_noun_aliases(
         subtitle_text,
         aliases,
     )
+    # Only forward the publisher-title allowlist when there is one, so the
+    # validator keeps its plain subtitle-only contract otherwise.
+    extra_kwargs = {}
+    if allowed_source_text:
+        extra_kwargs["allowed_source_text"] = allowed_source_text
     if canonical_title == normalized_title:
         return validator(
             canonical_title,
@@ -1181,6 +1446,7 @@ def _validate_title_with_proper_noun_aliases(
             evidence,
             min_chars=min_chars,
             max_chars=max_chars,
+            **extra_kwargs,
         )
 
     # The displayed title is budgeted above. Validation checks the canonical
@@ -1191,6 +1457,7 @@ def _validate_title_with_proper_noun_aliases(
         evidence,
         min_chars=1,
         max_chars=max(max_chars, len(canonical_title)),
+        **extra_kwargs,
     )
 
 
@@ -1210,6 +1477,13 @@ _TITLE_TRANSLATION_PATTERNS = (
     r"(?:进行|实现)了",
     r"被.{0,12}所",
     r"(?:支持|学习|成长|价值|能力)的$",
+)
+# A scene-setting phrase standing alone carries no predicate, so it cannot tell
+# a viewer what the video claims. "在 SNU 的演讲中" is the shape to reject.
+_TITLE_ADVERBIAL_ONLY_PATTERN = (
+    r"^(?:在|从|自|当|随着|为了|面对|据|按照|根据|围绕|沿着)"
+    r"[^，,。！？：:]{1,24}"
+    r"(?:中|里|时|期间|方面|看来|来说|前后|之际|之上|之中|当下)$"
 )
 _TITLE_AI_SLOP_TERMS = (
     "赋能", "助力", "深度解析", "全面解析", "一文读懂",
@@ -1258,13 +1532,16 @@ def _title_has_naturalness_issue(title):
     value = re.sub(r"\s+", " ", str(title or "")).strip()
     if not value:
         return True
-    if "..." in value or "……" in value or "。" in value:
+    value_no_trail = value.rstrip("。")
+    if "..." in value or "……" in value or "。" in value_no_trail:
         return True
     if re.match(r"^(?:有意思|现在|显然|其实|当然)", value):
         return True
     if re.search(r"一个是.{1,24}?一个是", value):
         return True
     if any(value.startswith(prefix) for prefix in _TITLE_NATURALNESS_BAD_PREFIXES):
+        return True
+    if re.match(_TITLE_ADVERBIAL_ONLY_PATTERN, value):
         return True
     if re.search(r"[：:](?:但|但是|所以|然后|而且|就是)", value):
         return True
@@ -1446,28 +1723,34 @@ def _cover_title_has_thesis_issue(
 
 
 def _shared_title_has_quality_issue(title):
-    """Reject structural fragments; editorial preferences are scored later."""
+    """Reject structural fragments and AI slop without over-constraining verbs."""
     value = re.sub(r"\s+", " ", str(title or "")).strip()
     if not value:
+        return True
+    if not _contains_chinese_text(value, 1):
         return True
     if _title_has_naturalness_issue(value):
         return True
     if any(term in value for term in _SHARED_TITLE_BANNED_TERMS):
         return True
-    if re.search(r"把(?!握)", value) or "押注解决" in value:
+    if (
+        value.startswith("把")
+        or bool(re.search(r"把(?!握).{0,16}(?:做成|整合成)产品", value))
+        or "押注解决" in value
+    ):
         return True
     if "这个视频" in value or "内容非常丰富" in value:
         return True
-    if value.endswith("做成产品") and not any(
-        term in value
-        for term in _SHARED_TITLE_CONCRETE_OBJECTS
+    if value.endswith(("做成产品", "产品化")) and not (
+        value.endswith("做成产品")
+        and any(term in value for term in _SHARED_TITLE_CONCRETE_OBJECTS)
     ):
         return True
-    # A form title needs both a predicate and enough context for a viewer who
-    # has not watched the video. This is a grammar gate, not an editorial gate.
-    if not any(marker in value for marker in _SHARED_TITLE_ACTION_MARKERS):
+    if value[-1] in tuple("的和与及并或把让被向对"):
         return True
-    return not any(marker in value for marker in _SHARED_TITLE_CONTEXT_MARKERS)
+    if value.endswith(("指出", "表示", "认为", "强调", "坦言", "直言", "透露")):
+        return True
+    return False
 
 
 def _shared_title_score(title, max_chars=SHARED_UPLOAD_TITLE_MAX_CHARS):
@@ -1503,6 +1786,11 @@ def _shared_title_score(title, max_chars=SHARED_UPLOAD_TITLE_MAX_CHARS):
 _TITLE_LATIN_STOPWORDS = {
     "a", "an", "and", "as", "at", "for", "in", "of", "on",
     "the", "to", "with",
+    "future", "incredible", "absolutely", "watch", "full", "interview",
+    "episode", "new", "why", "how", "what", "best", "most", "wildest",
+    "takes", "world", "inside", "secret", "real", "true", "make", "makes",
+    "ever", "good", "enough", "hard", "easy", "from", "this", "that",
+    "about", "more", "very",
 }
 _TITLE_CJK_FUNCTION_CHARS = set("的了着是在和与把被给对向就都很也又再")
 
@@ -1744,6 +2032,12 @@ def _metadata_cover_title_has_quality_issue(
         return True
     if _metadata_title_is_source_copy(value, source_title):
         return True
+    generic_prefix_match = re.match(r"^([A-Za-z]+)访谈[：:]", value)
+    if (
+        generic_prefix_match
+        and generic_prefix_match.group(1).casefold() in _TITLE_LATIN_STOPWORDS
+    ):
+        return True
     normalized_cover = _comparison_title(value)
     if normalized_cover in {
         _comparison_title(form_title),
@@ -1751,8 +2045,6 @@ def _metadata_cover_title_has_quality_issue(
     }:
         return True
     if _cover_title_repeats_form_title(value, form_title):
-        return True
-    if _cover_title_has_source_title_issue(value, source_title):
         return True
     if (
         _is_interview_title_context(value, description, source_title)
@@ -1815,22 +2107,33 @@ def _cover_title_has_quality_issue(title):
     value = re.sub(r"\s+", " ", str(title or "")).strip()
     if not value:
         return True
+    if not _contains_chinese_text(value, 1):
+        return True
     if _title_has_naturalness_issue(value):
         return True
     if "这个视频" in value or "内容非常丰富" in value:
         return True
     if any(term in value for term in _COVER_TITLE_TRANSLATION_TERMS):
         return True
-    predicate_markers = (
-        "是", "像", "就像", "不是", "没有", "开", "做", "看", "说", "谈",
-        "解决", "变成", "成为", "却", "并", "让", "给", "在",
-        "对付", "阻止", "提供", "押注", "坚持", "拒绝", "被", "受影响",
-        "没了", "断了", "烂掉",
-    ) + _COVER_TITLE_THESIS_ACTION_MARKERS
-    return not (
-        any(marker in value for marker in predicate_markers)
-        or _cover_title_has_thesis_action(value)
-    )
+    if value.startswith(("就像", "像")):
+        return True
+    if value[-1] in tuple("的和与及并或把让被向对"):
+        return True
+    if value.endswith(("指出", "表示", "认为", "强调", "坦言", "直言", "透露")):
+        return True
+    if len(value) < 12:
+        predicate_markers = (
+            "是", "像", "就像", "不是", "没有", "开", "做", "看", "说", "谈",
+            "解决", "变成", "成为", "却", "并", "让", "给", "在",
+            "对付", "阻止", "提供", "押注", "坚持", "拒绝", "被", "受影响",
+            "没了", "断了", "烂掉",
+        ) + _COVER_TITLE_THESIS_ACTION_MARKERS
+        if not (
+            any(marker in value for marker in predicate_markers)
+            or _cover_title_has_thesis_action(value)
+        ):
+            return True
+    return False
 
 
 def _normalize_cover_simile_title(title, full_subtitle_text):
@@ -1862,6 +2165,61 @@ def _normalize_cover_simile_title(title, full_subtitle_text):
     return "我们就像" + body
 
 
+def _format_clipcut_topic_context(plan):
+    """Format a ClipCut plan as bounded whole-video context for title prompts."""
+    if not isinstance(plan, dict) or not plan.get("topic_map"):
+        return ""
+    metadata = plan.get("metadata") or {}
+    primary_topics = [
+        str(value).strip()
+        for value in (plan.get("primary_topics") or [])
+        if str(value).strip()
+    ]
+    lines = [
+        "【ClipCut 全片策划（结构参考，不得直接照抄切片标题）】",
+        "话题地图已覆盖全片。标题应提炼贯穿全片的主线，",
+        "切片标题只用于判断主线和取舍，不得把单个切片直接当成整片标题。",
+    ]
+    if primary_topics:
+        lines.append("核心主话题：" + "、".join(primary_topics[:6]))
+    original_theme = str(metadata.get("original_theme_zh") or "").strip()
+    if original_theme:
+        lines.append("核心中文主题：" + original_theme[:120])
+
+    chapter_lines = []
+    for audit in (metadata.get("chapter_audits") or [])[:12]:
+        if not isinstance(audit, dict):
+            continue
+        decision = str(audit.get("decision") or "").strip()
+        title = str(audit.get("title") or "").strip()
+        reason = str(audit.get("reason") or "").strip()
+        if title and decision in {"keep", "skip"}:
+            chapter_lines.append(f"{title[:80]}：{decision}；{reason[:80]}")
+    if chapter_lines:
+        lines.append("章节审查：")
+        lines.extend("- " + value for value in chapter_lines)
+
+    topic_lines = []
+    for topic in (plan.get("topic_map") or [])[:40]:
+        if not isinstance(topic, dict):
+            continue
+        topic_id = str(topic.get("topic_id") or "").strip()
+        title = str(topic.get("title") or "").strip()
+        summary = str(topic.get("summary") or "").strip()
+        chapter = str(topic.get("chapter_title") or "").strip()
+        filler = "是" if topic.get("is_filler") else "否"
+        if not title:
+            continue
+        topic_lines.append(
+            f"- {topic_id} | 章节:{chapter[:50] or '无'} | 填充内容:{filler} | "
+            f"{title[:50]}：{summary[:140]}"
+        )
+    if topic_lines:
+        lines.append("话题地图：")
+        lines.extend(topic_lines)
+    return "\n".join(lines) + "\n\n"
+
+
 def _generate_title_from_description(
     description,
     subtitle_text,
@@ -1871,6 +2229,7 @@ def _generate_title_from_description(
     max_chars,
     provider=None,
     source_title=None,
+    clipcut_plan=None,
 ):
     """Summarize the whole interview into a fuller Bilibili form title."""
     from subtitle_title import (
@@ -1893,6 +2252,7 @@ def _generate_title_from_description(
             "不要逐字翻译原标题，也不要只抽原标题里的一个词。"
             f"\n视频原标题：\n{source_title}\n\n"
         )
+    clipcut_context = _format_clipcut_topic_context(clipcut_plan)
     interview_guidance = ""
     if _is_interview_title_context(
         source_title,
@@ -1988,6 +2348,7 @@ def _generate_title_from_description(
         '{"Ben Affleck":["本·阿弗莱克","大本"]},"candidates":['
         '{"title":"...","evidence":["..."]}]}\n\n'
         f"{source_title_reference}"
+        f"{clipcut_context}"
         f"视频简介：\n{description}\n\n"
         f"完整中文字幕：\n{subtitle_text}"
     )
@@ -2038,6 +2399,7 @@ def _generate_title_from_description(
                         aliases=subject_aliases,
                         validator=validate_title_from_subtitle,
                         error_class=SubtitleTitleError,
+                        allowed_source_text=source_title,
                     )
                     valid_candidates.append((title, evidence))
                 except SubtitleTitleError as exc:
@@ -2066,6 +2428,7 @@ def _generate_title_from_description(
         model_name,
         max_chars,
         source_title=source_title,
+        clipcut_plan=clipcut_plan,
     )
     if structured_title:
         return structured_title
@@ -2082,6 +2445,7 @@ def _generate_structured_title_from_description(
     max_chars,
     source_title=None,
     provider=None,
+    clipcut_plan=None,
 ):
     """Build a budgeted Bilibili title from semantic fields."""
     from subtitle_title import (
@@ -2100,6 +2464,7 @@ def _generate_structured_title_from_description(
             "若字幕主线与原标题侧重点不同，以字幕主线为主。"
             f"\n视频原标题：\n{source_title}\n\n"
         )
+    clipcut_context = _format_clipcut_topic_context(clipcut_plan)
     interview_guidance = ""
     if _is_interview_title_context(
         source_title,
@@ -2148,12 +2513,14 @@ def _generate_structured_title_from_description(
         '"action":"...","object":"...","second_claim":"...",'
         '"evidence":["..."]}]}\n\n'
         f"{source_title_reference}"
+        f"{clipcut_context}"
         f"视频简介：\n{description}\n\n"
         f"完整中文字幕：\n{subtitle_text}"
     )
     base_prompt = interview_guidance + base_prompt
 
     validation_feedback = ""
+    last_error = None
     subject_aliases = dict(_PROPER_NOUN_TITLE_ALIASES)
     for _ in range(2):
         prompt = base_prompt
@@ -2252,6 +2619,7 @@ def _generate_structured_title_from_description(
                         aliases=subject_aliases,
                         validator=validate_title_from_subtitle,
                         error_class=SubtitleTitleError,
+                        allowed_source_text=source_title,
                     )
                     valid_candidates.append(title)
                 except SubtitleTitleError as exc:
@@ -2271,8 +2639,12 @@ def _generate_structured_title_from_description(
             raise SubtitleTitleError("未返回可校验结构化标题候选")
         except SubtitleTitleError as exc:
             validation_feedback = str(exc)
+            last_error = exc
         except Exception as exc:
             validation_feedback = str(exc)
+            last_error = SubtitleTitleError(str(exc))
+    if last_error is not None:
+        raise last_error
     raise SubtitleTitleError("结构化共享标题生成失败")
 
 
@@ -2685,6 +3057,7 @@ def _derive_wechat_title_from_bili_title(
                         aliases=subject_aliases,
                         validator=validate_title_from_subtitle,
                         error_class=SubtitleTitleError,
+                        allowed_source_text=source_title,
                     )
                     valid_candidates.append((title, evidence))
                 except SubtitleTitleError as exc:
@@ -2897,6 +3270,7 @@ def _generate_cover_title_from_full_subtitle(
                         aliases=subject_aliases,
                         validator=validate_title_from_subtitle,
                         error_class=SubtitleTitleError,
+                        allowed_source_text=source_title,
                     )
                     valid_candidates.append((title, evidence))
                 except SubtitleTitleError as exc:
@@ -3461,10 +3835,14 @@ def _anchor_cover_hook_with_context(
                     break
     if not subject:
         for context in contexts:
-            tokens = re.findall(
-                r"\b[A-Za-z][A-Za-z0-9_-]{2,}\b",
-                str(context or ""),
-            )
+            tokens = [
+                token
+                for token in re.findall(
+                    r"\b[A-Za-z][A-Za-z0-9_-]{2,}\b",
+                    str(context or ""),
+                )
+                if token.lower() not in _TITLE_LATIN_STOPWORDS
+            ]
             if tokens:
                 subject = tokens[0]
                 break
@@ -4205,6 +4583,18 @@ def _fallback_bili_title_from_subtitle(
     return max(candidates, key=lambda item: (item[0], len(item[1])))[1]
 
 
+def _leading_claim_within_budget(sentence, max_chars):
+    """Keep the leading clause, extended to a separator while the budget allows."""
+    clause = re.split(r"[，,；;]", sentence, maxsplit=1)[0]
+    if len(sentence) <= max_chars:
+        return sentence.rstrip(" ：:，,。.！!？?；;、")
+    window = sentence[:max_chars]
+    cut = max(window.rfind(separator) for separator in "，,、；;")
+    if cut > len(clause):
+        clause = window[:cut]
+    return clause.rstrip(" ：:，,。.！!？?；;、")
+
+
 def _fallback_bili_title_from_description(description, max_chars):
     """Build a conservative shared title when title-model calls time out."""
     raw_value = re.sub(r"\s+", " ", str(description or "")).strip()
@@ -4270,6 +4660,28 @@ def _fallback_bili_title_from_description(description, max_chars):
 
     compact_value = re.sub(r"\s+", "", value)
     subject = _description_fallback_subject(value)
+    # "在 SNU 的演讲中，Madison Huang 分享了…非线性职业路径": a scene lead is
+    # not a title, so build "person 谈 object" from the claim that follows it.
+    scene_lead_match = re.match(r"^([^，,；;]{1,28})[，,；;]\s*", first_sentence)
+    if scene_lead_match and re.match(
+        _TITLE_ADVERBIAL_ONLY_PATTERN,
+        scene_lead_match.group(1).strip(),
+    ):
+        claim = first_sentence[scene_lead_match.end():]
+        person_match = re.match(
+            r"([A-Za-z][A-Za-z0-9'&.-]*(?:\s+[A-Za-z][A-Za-z0-9'&.-]*)*)",
+            claim,
+        )
+        object_match = re.search(
+            r"([\u3400-\u9fffA-Za-z0-9]{4,18}?"
+            r"(?:路径|模式|方法|原则|经验|选择|故事|教训|判断|策略|心得|转变))",
+            claim,
+        )
+        if person_match and object_match:
+            scene_subject = person_match.group(1).strip()
+            scene_object = object_match.group(1).lstrip("的了和与及在是从到")
+            if scene_object:
+                candidates.append(f"{scene_subject}谈{scene_object}")
     if subject and "FDE" in compact_value and "全程负责" in compact_value:
         candidates.append(f"{subject}谈FDE从发掘客户到部署全程负责")
     if subject and "前线传感器" in compact_value:
@@ -4335,7 +4747,20 @@ def _fallback_bili_title_from_description(description, max_chars):
             first_clause = re.split(r"[，,；;]", remainder, maxsplit=1)[0]
             value = f"{prefix}{first_clause}"
         else:
-            value = re.split(r"[，,；;]", first_sentence, maxsplit=1)[0]
+            lead_match = re.match(r"^([^，,；;]{1,28})[，,；;]\s*", first_sentence)
+            if lead_match and re.match(
+                _TITLE_ADVERBIAL_ONLY_PATTERN,
+                lead_match.group(1).strip(),
+            ):
+                # A summary usually opens with the scene, and the scene on its
+                # own is a predicate-less fragment. Drop that lead and keep as
+                # much of the remaining claim as fits, cutting on a separator.
+                value = _leading_claim_within_budget(
+                    first_sentence[lead_match.end():],
+                    max_chars,
+                )
+            else:
+                value = re.split(r"[，,；;]", first_sentence, maxsplit=1)[0]
 
     value = value.replace("“", "").replace("”", "")
     value = value.replace("现身说法", "谈")
@@ -4857,6 +5282,7 @@ def generate_upload_metadata(
     include_wechat=True,
     source_title=None,
     prefer_local_wechat_fallback=False,
+    use_clipcut_plan=False,
 ):
     """Generate Bilibili/WeChat form titles and shared upload metadata.
 
@@ -4906,6 +5332,24 @@ def generate_upload_metadata(
         meta["source_title"] = source_title
 
     try:
+        import title_engine as _title_engine
+    except ImportError:
+        from . import title_engine as _title_engine
+
+    source_context = _title_engine.load_source_video_context(
+        hardsub_path,
+        explicit_source_title=explicit_source_title,
+    )
+    source_title = (
+        explicit_source_title
+        or _extract_source_title(hardsub_path)
+        or str(source_context.get("source_title") or "").strip()
+    )
+    if source_title:
+        source_context["source_title"] = source_title
+        meta["source_title"] = source_title
+
+    try:
         full_sub_text, _full_sub_path = read_full_subtitle_text(hardsub_path)
         full_sub_text = _correct_known_asr_proper_nouns(full_sub_text)
         sub_text = _extract_chinese_subtitle_lines(full_sub_text)
@@ -4929,106 +5373,68 @@ def generate_upload_metadata(
     if all(str(meta.get(field) or "").strip() for field in required_fields):
         return meta
 
-    # Generate the description first. The form title is a compressed version of
-    # this summary, so sharing its first sentence keeps the title tied to the
-    # whole video instead of one striking transcript fragment.
-    if not meta.get("description") and sub_text and llm_client:
-        _log("⏳ [MetaGen] 开始生成简介...")
-        try:
-            prompt = (
-                "根据以下视频字幕，写一段100-200字的视频简介。简洁有力，概括核心内容，不要AI味。\n\n"
-                "视频原标题只作题材和场景参考，不是唯一事实来源。"
-                "简介应先判断字幕实际主线，再吸收原标题中的场景或受益者。"
-                f"\n视频原标题：\n{source_title}\n\n"
-                "所有数字、金额、时间和公司关系必须逐字来自字幕；"
-                "不得换算数量级，也不得新增字幕没有的事实。\n"
-                "英文人名、公司名、产品名必须逐字使用字幕或视频文件名中的拼写，"
-                "不得改拼、音译回英文或使用相近姓氏。\n\n"
-                f"{sub_text}\n\n只输出简介内容。"
+    clipcut_plan = None
+    if use_clipcut_plan and _full_sub_path and not meta.get("title"):
+        planned = _ensure_clipcut_plan(
+            workdir,
+            hardsub_path,
+            _full_sub_path,
+            source_title=source_title,
+            on_log=_log,
+        )
+        if planned is not None:
+            clipcut_plan, clipcut_project_path = planned
+            meta["clipcut_project"] = _clipcut_plan_reference(
+                clipcut_project_path,
+                hardsub_path,
+                _full_sub_path,
             )
-            for _attempt in range(2):
-                desc = _generate_content_with_timeout(
-                    llm_client,
-                    prompt,
-                    model,
-                    provider=provider,
-                    disable_thinking=True,
-                )
-                desc = re.sub(r"\s+", " ", str(desc or "")).strip()
-                issues = _metadata_text_issues(desc, full_sub_text, hardsub_path)
-                if not issues:
-                    meta["description"] = desc
-                    _log(f">>> [MetaGen] 简介: {desc[:60]}...")
-                    break
-                _log(f"⚠️ [MetaGen] Description rejected: {'；'.join(issues)}")
-                prompt = (
-                    "上一轮简介未通过专有名词溯源校验："
-                    f"{'；'.join(issues)}。\n"
-                    "请保留原概括，只修正这些英文专名；"
-                    "无法确认的英文专名改用中文字幕中的既有译名。\n\n"
-                    f"{prompt}"
-                )
-        except Exception as e:
-            _log(f"⚠️ [MetaGen] Description generation failed: {e}")
+        elif "clipcut_project" in meta:
+            meta.pop("clipcut_project", None)
 
-    # The whole-video description is the title source. If every model candidate
-    # fails, use a conservative local summary only when it passes the same gate.
-    if not meta.get("title") and meta.get("description") and sub_text and llm_client:
-        _log("⏳ [MetaGen] 简介完成，开始生成B站标题...")
-        for candidate_model in metadata_models:
-            try:
-                summary_title = _generate_title_from_description(
-                    meta["description"],
-                    sub_text,
-                    full_sub_text,
-                    llm_client,
-                    candidate_model,
-                    bili_title_max_chars,
-                    provider,
-                    source_title=source_title,
-                )
-                if summary_title and _metadata_title_has_quality_issue(
-                    summary_title,
-                    source_title,
-                    bool(sub_text),
-                    meta["description"],
-                ):
-                    _log(
-                        "⚠️ [MetaGen] Bilibili title rejected "
-                        f"({candidate_model}): {summary_title}"
-                    )
-                    continue
-                if summary_title:
-                    meta["title"] = summary_title
-                    preferred_model = candidate_model
-                    _log(f">>> [MetaGen] B站标题: {summary_title}")
-                    break
-            except Exception as e:
-                _log(
-                    "⚠️ [MetaGen] Bilibili title generation failed "
-                    f"({candidate_model}): {e}"
-                )
+    if sub_text and llm_client:
+        unified = _title_engine.generate_unified_metadata(
+            sub_text=sub_text,
+            full_sub_text=full_sub_text,
+            video_path=hardsub_path,
+            llm_client=llm_client,
+            model_candidates=metadata_models,
+            provider=provider,
+            source_context=source_context,
+            clipcut_plan=clipcut_plan,
+            bili_max_chars=bili_title_max_chars,
+            wechat_max_chars=wechat_title_max_chars,
+            cover_max_chars=48,
+            existing_meta=meta,
+            include_wechat=include_wechat,
+            generate_fn=lambda prompt_text, cand_model: _generate_content_with_timeout(
+                llm_client,
+                prompt_text,
+                cand_model,
+                provider=provider,
+                disable_thinking=True,
+            ),
+            on_log=_log,
+        )
+        for field in ("description", "title", "wechat_title", "cover_title"):
+            if not meta.get(field) and unified.get(field):
+                meta[field] = unified[field]
 
-    if not meta.get("title"):
+    # Local offline fallbacks ONLY when LLM failed to populate a field.
+    if not meta.get("title") and meta.get("description"):
         local_title = _fallback_bili_title_from_description(
             meta.get("description"),
             bili_title_max_chars,
         )
-        if local_title and _metadata_title_has_quality_issue(
+        if local_title and not _metadata_title_has_quality_issue(
             local_title,
             source_title,
             bool(sub_text),
             meta.get("description"),
         ):
-            _log(f"⚠️ [MetaGen] Bilibili local fallback rejected: {local_title}")
-        elif local_title:
             meta["title"] = local_title
             _log(f">>> [MetaGen] B站标题（本地兜底）: {local_title}")
-        else:
-            _log("⚠️ [MetaGen] Bilibili title generation failed; no local fallback")
 
-    # 2. WeChat form title, derived from the Bilibili title rather than
-    # regenerating a separate theme under a tighter character budget.
     if (
         include_wechat
         and prefer_local_wechat_fallback
@@ -5046,53 +5452,6 @@ def generate_upload_metadata(
         ):
             meta["wechat_title"] = local_retry_title
             _log(f">>> [MetaGen] 视频号标题（重试兜底）: {local_retry_title}")
-
-    if include_wechat and (
-        not meta.get("wechat_title")
-        and meta.get("title")
-        and meta.get("description")
-        and sub_text
-        and llm_client
-    ):
-        _log("⏳ [MetaGen] B站标题完成，开始生成视频号标题...")
-        wechat_models = _metadata_model_candidates(
-            preferred_model,
-            provider,
-            llm_client,
-        )
-        for candidate_model in wechat_models:
-            try:
-                wechat_title = _derive_wechat_title_from_bili_title(
-                    meta["title"],
-                    meta["description"],
-                    sub_text,
-                    llm_client,
-                    candidate_model,
-                    max_chars=wechat_title_max_chars,
-                    provider=provider,
-                    source_title=source_title,
-                )
-                if wechat_title and _metadata_title_has_quality_issue(
-                    wechat_title,
-                    source_title,
-                    bool(sub_text),
-                    meta["description"],
-                ):
-                    _log(
-                        "⚠️ [MetaGen] WeChat title rejected "
-                        f"({candidate_model}): {wechat_title}"
-                    )
-                    continue
-                if wechat_title:
-                    meta["wechat_title"] = wechat_title
-                    preferred_model = candidate_model
-                    _log(f">>> [MetaGen] 视频号标题: {wechat_title}")
-                    break
-            except Exception as e:
-                _log(
-                    "⚠️ [MetaGen] WeChat title generation failed "
-                    f"({candidate_model}): {e}"
-                )
 
     if include_wechat and not meta.get("wechat_title"):
         local_wechat_title = _fallback_wechat_title_from_bili_title(
@@ -5115,86 +5474,22 @@ def generate_upload_metadata(
                 max_chars=wechat_title_max_chars,
                 form_title=meta.get("title"),
             )
-        if local_wechat_title and _metadata_title_has_quality_issue(
+        if not local_wechat_title:
+            local_wechat_title = _compress_bili_title_for_wechat(
+                meta.get("title"),
+                wechat_title_max_chars,
+                description=meta.get("description"),
+            )
+        if local_wechat_title and not _metadata_title_has_quality_issue(
             local_wechat_title,
             source_title,
             bool(sub_text),
             meta.get("description"),
         ):
-            _log(
-                "⚠️ [MetaGen] WeChat local fallback rejected: "
-                f"{local_wechat_title}"
-            )
-        elif local_wechat_title:
             meta["wechat_title"] = local_wechat_title
             _log(f">>> [MetaGen] 视频号标题（本地兜底）: {local_wechat_title}")
-        else:
-            _log("⚠️ [MetaGen] WeChat title generation failed; no local fallback")
 
-    if include_wechat and not meta.get("wechat_title"):
-        compressed_wechat_title = _compress_bili_title_for_wechat(
-            meta.get("title"),
-            wechat_title_max_chars,
-            description=meta.get("description"),
-        )
-        if compressed_wechat_title and not _metadata_title_has_quality_issue(
-            compressed_wechat_title,
-            source_title,
-            bool(sub_text),
-            meta.get("description"),
-        ):
-            meta["wechat_title"] = compressed_wechat_title
-            _log(
-                f">>> [MetaGen] 视频号标题（通用压缩兜底）: "
-                f"{compressed_wechat_title}"
-            )
-
-    # 3. Cover title (editorial headline style)
-    if not meta.get("cover_title") and sub_text and llm_client:
-        _log("⏳ [MetaGen] 表单元数据完成，开始生成封面标题...")
-        cover_models = _metadata_model_candidates(
-            preferred_model,
-            provider,
-            llm_client,
-        )
-        for candidate_model in cover_models:
-            try:
-                cover_title = _generate_cover_title_from_full_subtitle(
-                    sub_text,
-                    llm_client,
-                    candidate_model,
-                    min_chars=12,
-                    max_chars=48,
-                    provider=provider,
-                    form_title=meta.get("title"),
-                    source_title=source_title,
-                    description=meta.get("description"),
-                )
-                if cover_title:
-                    if _metadata_cover_title_has_quality_issue(
-                        cover_title,
-                        meta.get("title"),
-                        meta.get("wechat_title"),
-                        source_title,
-                        meta.get("description"),
-                        bool(sub_text),
-                    ):
-                        _log(
-                            "⚠️ [MetaGen] Cover title rejected "
-                            f"({candidate_model}): {cover_title}"
-                        )
-                        continue
-                    meta["cover_title"] = cover_title
-                    preferred_model = candidate_model
-                    _log(f">>> [MetaGen] 封面标题: {cover_title}")
-                    break
-            except Exception as e:
-                _log(
-                    "⚠️ [MetaGen] Cover title generation failed "
-                    f"({candidate_model}): {e}"
-                )
-
-    if not meta.get("cover_title"):
+    if not meta.get("cover_title") and sub_text:
         local_cover_title = _fallback_cover_title_from_subtitle(
             sub_text,
             form_title=meta.get("title"),
@@ -5207,7 +5502,7 @@ def generate_upload_metadata(
                 form_title=meta.get("title"),
                 source_title=source_title,
             )
-        if local_cover_title and _metadata_cover_title_has_quality_issue(
+        if local_cover_title and not _metadata_cover_title_has_quality_issue(
             local_cover_title,
             meta.get("title"),
             meta.get("wechat_title"),
@@ -5215,14 +5510,10 @@ def generate_upload_metadata(
             meta.get("description"),
             bool(sub_text),
         ):
-            _log(f"⚠️ [MetaGen] Cover local fallback rejected: {local_cover_title}")
-        elif local_cover_title:
             meta["cover_title"] = local_cover_title
             _log(f">>> [MetaGen] 封面标题（本地兜底）: {local_cover_title}")
-        else:
-            _log("⚠️ [MetaGen] Cover title generation failed; no local fallback")
 
-    if not meta.get("cover_title") and source_title and llm_client:
+    if not meta.get("cover_title") and source_title and llm_client and not _contains_chinese_text(sub_text, 4):
         translated_cover_title = _fallback_cover_title_from_source_title(
             source_title,
             llm_client,
@@ -5233,9 +5524,8 @@ def generate_upload_metadata(
             meta["cover_title"] = translated_cover_title
             _log(f">>> [MetaGen] 封面标题（原标题翻译兜底）: {translated_cover_title}")
 
-    # The publisher title is deliberately the last resort. It is weaker than a
-    # transcript-grounded title, but a known-topic upload is more recoverable
-    # than an upload permanently blocked by metadata generation.
+    # The publisher title is deliberately the last resort when no Chinese
+    # subtitle is available, or only when local fallbacks produced valid Chinese.
     if not meta.get("description") and source_title:
         fallback_description = _fallback_description_from_source_title(
             source_title,
@@ -5250,7 +5540,8 @@ def generate_upload_metadata(
             bili_title_max_chars,
             description=meta.get("description"),
         )
-        _log(f">>> [MetaGen] B站标题（原标题兜底）: {meta['title']}")
+        if meta["title"]:
+            _log(f">>> [MetaGen] B站标题（原标题兜底）: {meta['title']}")
     if include_wechat and not meta.get("wechat_title") and source_title:
         meta["wechat_title"] = _fallback_wechat_title_from_source_title(
             source_title,
@@ -5291,6 +5582,7 @@ def prepare_shared_upload_metadata(
         llm_provider=llm_provider,
         on_log=on_log,
         source_title=source_title,
+        use_clipcut_plan=_clipcut_plan_enabled(),
     )
     if not meta:
         _log("❌ [MetaGen] shared metadata generation failed; BI/WX uploads stopped")
@@ -5341,6 +5633,7 @@ def prepare_bili_upload_metadata(
         on_log=on_log,
         include_wechat=False,
         source_title=source_title,
+        use_clipcut_plan=_clipcut_plan_enabled(),
     )
     if not meta:
         _log("❌ [MetaGen] Bilibili metadata generation failed; BI upload stopped")
@@ -5389,6 +5682,7 @@ def prepare_wechat_upload_metadata(
         include_wechat=True,
         source_title=source_title,
         prefer_local_wechat_fallback=prefer_local_wechat_fallback,
+        use_clipcut_plan=_clipcut_plan_enabled(),
     )
     if not meta:
         _log("❌ [MetaGen] WeChat metadata generation failed; WX upload stopped")
@@ -5761,6 +6055,7 @@ if FFMPEG_EXE != "ffmpeg":
 
 VDOWN_CMD = [sys.executable, os.path.join(TOOLS_DIR, "vdown", "download.py")]
 TRANSCRIBER_CMD = [sys.executable, os.path.join(TOOLS_DIR, "transcriber", "transcribe_engine.py")]
+SOURCE_SUBTITLE_MODELS = {"source-subs", "source-subtitles", "source_subtitle"}
 SMART_TRANSLATE_CMD = [sys.executable, os.path.join(TOOLS_DIR, "autosub", "smart_translate.py")]
 SUBTRANSLATOR_CMD = [sys.executable, os.path.join(TOOLS_DIR, "subtranslator", "subtranslator.py")]
 SRT2ASS_CMD = [sys.executable, os.path.join(TOOLS_DIR, "hardsubber", "srt_to_ass.py")]
@@ -5906,7 +6201,83 @@ def get_remote_duration(url, cookies=None):
         pass
     return 0
 
-def download_video(url, workdir, cookies=None, quick=False, start_time=None, end_time=None, title=None):
+def is_source_subtitle_model(model):
+    return str(model or "").strip().lower() in SOURCE_SUBTITLE_MODELS
+
+def parse_time_to_seconds(value):
+    """Parse CLI clip times such as 90, 00:01:30, or 01:30."""
+    if not value:
+        return 0.0
+    text = str(value).strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    parts = text.replace(",", ".").split(":")
+    if len(parts) == 2:
+        parts = ["0"] + parts
+    if len(parts) != 3:
+        return 0.0
+    try:
+        return max(
+            0.0,
+            int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]),
+        )
+    except ValueError:
+        return 0.0
+
+def has_source_subtitle(workdir):
+    if not workdir or not os.path.isdir(workdir):
+        return False
+    patterns = ("*.en.srt", "*.en.vtt", "*.en-orig.srt", "*.en-orig.vtt")
+    return any(glob.glob(os.path.join(workdir, pattern)) for pattern in patterns)
+
+def fetch_source_subtitles(url, workdir, cookies=None):
+    """Fetch captions without redownloading an existing source video."""
+    print("📡 Fetching source subtitles...", flush=True)
+    cmd = list(VDOWN_CMD) + [
+        url,
+        cookies or "",
+        workdir,
+        "--subs-only",
+        "--sub-langs",
+        "en.*,en-orig",
+    ]
+    try:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        for line in process.stdout or []:
+            msg = line.strip()
+            if msg:
+                print(msg, flush=True)
+        process.wait()
+        if process.returncode == 0 and has_source_subtitle(workdir):
+            return True
+        print("⚠️  No usable source subtitles returned; Whisper will transcribe audio.")
+        return False
+    except Exception as e:
+        print(f"⚠️  Source subtitle fetch failed: {e}")
+        return False
+
+def download_video(
+    url,
+    workdir,
+    cookies=None,
+    quick=False,
+    source_subs=False,
+    start_time=None,
+    end_time=None,
+    title=None,
+    error_out=None,
+):
     print(f"🎬 Downloading {url}...", flush=True)
     if not os.path.exists(workdir): os.makedirs(workdir)
     # Skip download if a valid source video already exists in workdir (re-run
@@ -5927,26 +6298,33 @@ def download_video(url, workdir, cookies=None, quick=False, start_time=None, end
             remote_dur = get_remote_duration(url, cookies)
             if remote_dur > 0 and abs(local_dur - remote_dur) / remote_dur < 0.05:
                 print(f"✅ Found existing video matching remote duration ({local_dur:.0f}s vs {remote_dur:.0f}s): {os.path.basename(candidate)} (Skipping download)")
+                if (quick or source_subs) and not has_source_subtitle(workdir):
+                    fetch_source_subtitles(url, workdir, cookies)
                 return candidate
             elif remote_dur <= 0:
                 # yt-dlp could not fetch duration — fall back to size check
                 # (>10 MB to exclude stubs / partial downloads).
                 if os.path.getsize(candidate) > 10 * 1024 * 1024:
                     print(f"✅ Found existing video (remote duration unknown, local {local_dur:.0f}s, {os.path.getsize(candidate)/(1024*1024):.0f}MB): {os.path.basename(candidate)} (Skipping download)")
+                    if (quick or source_subs) and not has_source_subtitle(workdir):
+                        fetch_source_subtitles(url, workdir, cookies)
                     return candidate
     cmd = list(VDOWN_CMD) + [url, cookies or "", workdir]
     if title:
         cmd.extend(["--title", title])
-    if quick:
-        cmd.append("--write-subs")
+    if quick or source_subs:
+        cmd.extend(["--write-subs", "--sub-langs", "en.*,en-orig"])
     if start_time:
         cmd.extend(["--start", start_time])
     if end_time:
         cmd.extend(["--end", end_time])
+    download_error = None
     try: 
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', bufsize=1, creationflags=CREATE_NO_WINDOW)
         for line in process.stdout or []:
             msg = line.strip()
+            if msg.startswith("ERROR:") or "Bot detection triggered" in msg:
+                download_error = msg
             if "Progress:" in msg or ("[download]" in msg and "%" in msg):
                 sys.stdout.write(f"\r   {msg}    ")
                 sys.stdout.flush()
@@ -5961,6 +6339,8 @@ def download_video(url, workdir, cookies=None, quick=False, start_time=None, end
             video_files.sort(key=lambda x: os.path.getsize(os.path.join(workdir, x)), reverse=True)
             candidate = os.path.join(workdir, video_files[0])
             if os.path.getsize(candidate) > 1024 * 1024:
+                if (quick or source_subs) and not has_source_subtitle(workdir):
+                    fetch_source_subtitles(url, workdir, cookies)
                 if process.returncode != 0:
                     print(f"⚠️  Download reported error ({process.returncode}), but a valid video file was found.")
                     print(f"   Proceeding with: {os.path.basename(candidate)}")
@@ -5968,14 +6348,32 @@ def download_video(url, workdir, cookies=None, quick=False, start_time=None, end
 
         if process.returncode != 0:
             print(f"❌ Download command failed with code {process.returncode}")
+            if download_error and error_out is not None:
+                error_out.append(download_error)
             return None
     except Exception as e:
         print(f"❌ Error during download: {e}")
+        if error_out is not None:
+            error_out.append(str(e))
         return None
     return None
-def transcribe_video(video_path, workdir, model="large-v2", quick=False, multilang=False):
+def transcribe_video(
+    video_path,
+    workdir,
+    model="large-v2",
+    quick=False,
+    multilang=False,
+    llm_model="glm-5.3",
+    llm_provider=None,
+    clip_start=0.0,
+):
     print(f"🎙️ Transcribing {os.path.basename(video_path)}...", flush=True)
     cmd = list(TRANSCRIBER_CMD) + [video_path, "--model", model, "--output", workdir, "--no-gui"]
+    cmd.extend(["--llm-model", llm_model])
+    if llm_provider:
+        cmd.extend(["--llm-provider", llm_provider])
+    if clip_start > 0:
+        cmd.extend(["--clip-start", str(clip_start)])
     if quick:
         cmd.append("--quick")
     if multilang:
@@ -6048,6 +6446,18 @@ def create_language_copy(srt_path):
             pass
     return copy_path
 
+def find_notes_srt(srt_path):
+    """Locate the glossary overlay belonging to a subtitle file, if present."""
+    base = os.path.splitext(srt_path)[0]
+    for suffix in (".bi", ".cn", ".zh", ".en"):
+        if base.lower().endswith(suffix):
+            base = base[: -len(suffix)]
+    candidate = base + ".notes.srt"
+    if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+        return candidate
+    return None
+
+
 def merge_bilingual(src_srt, zh_srt, main_lang="cn", llm_model=DEFAULTS.get("llm_model", "glm-5.3")):
     print(f"🔀 Smart-Merging into bilingual SRT...")
     bi_path = src_srt[:-7] + ".bi.srt" if src_srt.lower().endswith(".en.srt") else src_srt.replace(".srt", ".bi.srt")
@@ -6083,7 +6493,7 @@ def merge_bilingual(src_srt, zh_srt, main_lang="cn", llm_model=DEFAULTS.get("llm
         print(f"❌ Merge launch error: {e}")
         return None
 
-def burn_subtitle(video_path, srt_path, layout, main_lang, cn_font, en_font, ja_font, cn_size, en_size, cn_color, en_color, bg_box=True, quality="high", ja_size=None):
+def burn_subtitle(video_path, srt_path, layout, main_lang, cn_font, en_font, ja_font, cn_size, en_size, cn_color, en_color, bg_box=True, quality="high", ja_size=None, bg_opacity=81, bg_color="Black"):
     print("🔥 Burning subtitles...", flush=True)
     base_srt, _ = os.path.splitext(srt_path)
     ass_path = base_srt + ".ass"
@@ -6097,6 +6507,8 @@ def burn_subtitle(video_path, srt_path, layout, main_lang, cn_font, en_font, ja_
          if ja_size: cmd += ["--ja-size", str(ja_size)]
          cmd += ["--width", str(width), "--height", str(height)]
          if not bg_box: cmd.append("--no-bg-box")
+         cmd += ["--bg-opacity", str(max(0, min(100, int(bg_opacity))))]
+         cmd += ["--bg-color", str(bg_color)]
          subprocess.run(cmd, check=True, creationflags=CREATE_NO_WINDOW)
         
     video_base = os.path.splitext(os.path.basename(video_path))[0]
@@ -6201,7 +6613,7 @@ def extract_cover_art(audio_path, out_path):
     return None
 
 
-def burn_audio_subtitles(audio_path, srt_path, layout, main_lang, cn_font, en_font, ja_font, cn_size, en_size, cn_color, en_color, bg_box=True, quality="high", ja_size=None):
+def burn_audio_subtitles(audio_path, srt_path, layout, main_lang, cn_font, en_font, ja_font, cn_size, en_size, cn_color, en_color, bg_box=True, quality="high", ja_size=None, bg_opacity=81, bg_color="Black"):
     """Burn subtitles into an audio-only file by looping the embedded cover art
     into a video stream and rendering the ASS subtitles onto it. Output is an MP4
     (so the result is uploadable to Bilibili etc.). Returns output path or None."""
@@ -6223,6 +6635,8 @@ def burn_audio_subtitles(audio_path, srt_path, layout, main_lang, cn_font, en_fo
                                     "--width", str(width), "--height", str(height)]
          if ja_size: cmd += ["--ja-size", str(ja_size)]
          if not bg_box: cmd.append("--no-bg-box")
+         cmd += ["--bg-opacity", str(max(0, min(100, int(bg_opacity))))]
+         cmd += ["--bg-color", str(bg_color)]
          subprocess.run(cmd, check=True, creationflags=CREATE_NO_WINDOW)
 
     cover_path = os.path.join(workdir, f"tmp_cover_{uid}.jpg")
@@ -6411,7 +6825,11 @@ def main():
     parser.add_argument("--workers", type=int, default=5, help="Number of concurrent workers max 10")
     parser.add_argument("--max-api-calls", type=int, default=20, help="Global concurrency limit for Translation APIs")
 
-    parser.add_argument("--model", default=DEFAULTS.get("whisper_model", DEFAULTS.get("model", "large-v2")))
+    parser.add_argument(
+        "--model",
+        default=DEFAULTS.get("whisper_model", DEFAULTS.get("model", "large-v2")),
+        help="Whisper model, or source-subs to prefer YouTube/X captions",
+    )
     default_llm_model, default_llm_provider = _load_llm_defaults()
     parser.add_argument("--llm-model", default=default_llm_model, help="LLM Model")
     parser.add_argument("--llm-provider", default=default_llm_provider, help="Explicit LLM Provider (e.g., dashscope, vertex)")
@@ -6430,6 +6848,8 @@ def main():
     parser.add_argument("--cn-color", default=DEFAULTS.get("cn_color", "Gold"))
     parser.add_argument("--en-color", default=DEFAULTS.get("en_color", "White"))
     parser.add_argument("--no-bg-box", action="store_true")
+    parser.add_argument("--bg-opacity", type=int, default=DEFAULTS.get("bg_opacity", 81), help="Subtitle background opacity percentage (0-100)")
+    parser.add_argument("--bg-color", default=DEFAULTS.get("bg_color", "Black"), help="Subtitle background box colour")
     parser.add_argument("--headless", action="store_true", help="Run in headless mode")
     parser.add_argument("--output-dir", help="Project root directory for output files")
     parser.add_argument("--project-name", help="Dummy argument to prevent crashes")
@@ -6439,7 +6859,11 @@ def main():
     parser.add_argument("--wechat-upload", action="store_true", help="Upload the hardsub video to WeChat Channels as a draft (use --wechat-public to publish)")
     parser.add_argument("--wechat-public", action="store_true", help="Publish the WeChat Channels upload publicly instead of saving a draft")
     parser.add_argument("--wechat-cover-title", help="Text rendered on WeChat cover images (default: subtitle-grounded form title)")
-    parser.add_argument("--quick", action="store_true", help="Experimental: Quick Transcribe (YouTube Subs + LLM)")
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Legacy alias for --model source-subs",
+    )
     parser.add_argument("--start", help="Start time (e.g. 00:01:30 or 90)")
     parser.add_argument("--end", help="End time (e.g. 00:03:00 or 180)")
     parser.add_argument("--quality", default="high", choices=["standard", "high", "lossless"], help="Burn quality (standard, high, lossless)")
@@ -6608,7 +7032,16 @@ def main():
 
     if args.input.startswith("http"):
         # Always download full video first (more robust/fast than --download-sections for live streams)
-        video_path = download_video(args.input, workdir, args.cookies, quick=args.quick, title=title)
+        download_error = []
+        video_path = download_video(
+            args.input,
+            workdir,
+            args.cookies,
+            quick=args.quick,
+            source_subs=is_source_subtitle_model(args.model),
+            title=title,
+            error_out=download_error,
+        )
         
         # Dynamic project folder renaming if title was not pre-fetched (temp fallback case)
         if video_path and os.path.exists(video_path) and not title:
@@ -6669,7 +7102,15 @@ def main():
                 print(f"⚠️  Clipping failed: {e}. Using full file instead.")
             
     if not video_path or not os.path.exists(video_path):
-        print("❌ Invalid input")
+        if args.input.startswith("http") and download_error:
+            final_error = download_error[-1]
+            print(f"❌ Download failed: {final_error}")
+            if "could not find chrome cookies database" in final_error.lower():
+                print("   This process cannot read Chrome's cookie database. Export cookies.txt manually, or grant the AutoSub executable Full Disk Access.")
+            elif "Sign in to confirm" in final_error or "cookies" in final_error.lower():
+                print("   YouTube rejected the current login cookies. Export a fresh cookies.txt from an incognito Chrome window, then close that window immediately before retrying.")
+        else:
+            print("❌ Invalid input")
         return 1
 
     vid_dur = get_video_duration(video_path)
@@ -6681,8 +7122,13 @@ def main():
     # 1. Transcription (Sequential)
     src_srt = None
     
-    # Priority: 1. .srt (Transcribed) 2. .en.srt (Downloaded)
-    possible_sources = [expected_srt, expected_en]
+    # Source-caption mode must process raw .en.srt/.vtt through correction;
+    # only a previously generated plain .srt is a completed transcript.
+    possible_sources = (
+        [expected_srt]
+        if is_source_subtitle_model(args.model)
+        else [expected_srt, expected_en]
+    )
     
     for candidate in possible_sources:
         if os.path.exists(candidate) and os.path.getsize(candidate) > 500:
@@ -6712,7 +7158,16 @@ def main():
         if args.skip_transcription:
             print("⏭️  Transcription skipped (--skip-transcription); no existing SRT was found")
         else:
-            src_srt = transcribe_video(video_path, workdir, args.model, quick=args.quick, multilang=args.multilang)
+            src_srt = transcribe_video(
+                video_path,
+                workdir,
+                args.model,
+                quick=args.quick,
+                multilang=args.multilang,
+                llm_model=args.llm_model,
+                llm_provider=args.llm_provider,
+                clip_start=parse_time_to_seconds(args.start),
+            )
     
     if not src_srt:
         print("❌ Transcription failed")
@@ -6846,7 +7301,7 @@ def main():
         if os.path.exists(out_video) and os.path.getsize(out_video) > 1024 * 1024 and os.path.exists(marker_file):
             print(f"✅ Found existing hardsub: {os.path.basename(out_video)} (Skipping burn stage)")
         else:
-            burn_audio_subtitles(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size)
+            burn_audio_subtitles(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color)
     else:
        # Check if hardsub already exists (video path)
        video_ext = os.path.splitext(video_path)[1]
@@ -6854,7 +7309,7 @@ def main():
        if os.path.exists(out_video) and os.path.getsize(out_video) > 1024 * 1024 and os.path.exists(marker_file):
             print(f"✅ Found existing hardsub: {os.path.basename(out_video)} (Skipping burn stage)")
        else:
-            burn_subtitle(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size)
+            burn_subtitle(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color)
     
     print("✅ All done!", flush=True)
 

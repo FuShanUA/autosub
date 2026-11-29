@@ -3,6 +3,7 @@
 import sys
 import re
 import os
+import json
 import argparse
 
 def srt_timestamp_to_ass(timestamp):
@@ -219,6 +220,57 @@ def auto_wrap(text, max_units=32, is_chinese=True):
 
 
 
+def _ass_to_seconds(ts):
+    parts = str(ts).split(':')
+    try:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    except (IndexError, ValueError):
+        return 0.0
+
+
+def _seconds_to_ass(seconds):
+    total = max(0.0, float(seconds))
+    h = int(total // 3600)
+    m = int((total % 3600) // 60)
+    s = total % 60
+    return f"{h}:{m:02d}:{int(s):02d}.{int(round((s - int(s)) * 100)):02d}"
+
+
+def parse_annotations(path):
+    """Load glossary notes from a .notes.srt or .annotations.json file."""
+    notes = []
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext == ".json":
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for item in data if isinstance(data, list) else []:
+                try:
+                    start = float(item.get("start", 0.0))
+                    end = float(item.get("end", start))
+                    term = str(item.get("term", "")).strip()
+                    note = str(item.get("note", "")).strip()
+                    text = f"{term}：{note}" if term and note else (note or term)
+                    if text:
+                        notes.append({"start": start, "end": end, "text": text})
+                except Exception:
+                    continue
+        else:
+            for block in parse_srt(path):
+                text = (block.get("cn") or block.get("en") or "").replace("\\N", " ").strip()
+                if text:
+                    notes.append({
+                        "start": _ass_to_seconds(block["s"]),
+                        "end": _ass_to_seconds(block["e"]),
+                        "text": text,
+                    })
+    except Exception as e:
+        print(f"⚠️ Could not read annotations from {path}: {e}")
+        return []
+    notes.sort(key=lambda n: n["start"])
+    return notes
+
+
 try:
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -243,7 +295,28 @@ class TkinterConfig:
         # Hiragino Sans on macOS, Yu Gothic on Windows, fallback to en_font.
         self.ja_font = "Hiragino Sans"
 
+        # On-screen glossary notes, drawn as a band near the top of the frame.
+        self.annotations = []      # [{'start','end','text'}] in seconds
+        self.note_font = None      # None -> reuse cn_font
+        self.note_size = None      # None -> derived from the CN subtitle size
+        self.note_color = "&H00FFFFFF"
+        # Percent of frame height. Kept off the very top edge so platform
+        # chrome (player nav, badges, live counters) never sits on the notes.
+        self.note_top = 12
+        self.note_box_opacity = 62
+
         self.bg_box = True # Default enabled
+        self.bg_opacity = 81 # Preserves the previous fixed alpha value (&H30&)
+        # Background box fill. Values are ASS &HBBGGRR bodies; the alpha is
+        # applied separately through \alpha so opacity stays independent.
+        self.bg_color = "Black"
+        self.box_color_map = {
+            "Black": "101010",
+            "Gray": "404040",
+            "Navy": "382818",
+            "Dark Green": "283818",
+            "Dark Red": "181838",
+        }
 
         self.width = 1920
         self.height = 1080
@@ -263,7 +336,16 @@ class TkinterConfig:
             "Gold": "&H0000D7FF",
             "Golden": "&H0000D7FF",
             "Blue": "&H00FF0000",
-            "Green": "&H0000FF00"
+            "Green": "&H0000FF00",
+            # The GUI offers Gray for the secondary track; without a mapping the
+            # literal name would be written into PrimaryColour and break the burn.
+            "Gray": "&H00C8C8C8",
+            "Grey": "&H00C8C8C8",
+            "Orange": "&H00008CFF",
+            "Red": "&H005050FF",
+            "Pink": "&H00B478FF",
+            "Purple": "&H00FF78BE",
+            "Cyan": "&H00FFDC50"
         }
         # Invert map for display
         self.hex_to_name = {v: k for k, v in self.color_map.items()}
@@ -442,6 +524,12 @@ def generate_ass(parsed, output_path, config):
     v_margin = int(config.height * 0.035) # approx 3.5%
     h_margin = int(config.width * 0.04)   # approx 4%
 
+    # Glossary note band: near the top of the frame but below the edge, so
+    # platform overlays (player nav, badges) never collide with the notes.
+    note_font = config.note_font or config.cn_font
+    fs_note = config.note_size or max(16, int(fs_cn * 0.52))
+    note_top_margin = int(config.height * max(0.0, min(40.0, config.note_top)) / 100.0)
+
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {config.width}
@@ -453,6 +541,8 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: BoxBase,{base_font},{base_size},&HFF000000,&H000000FF,&H80202020,&H80202020,-1,0,0,0,100,100,0,0,1,0,0,2,{h_margin},{h_margin},{v_margin},1
 Style: TextTop,{base_font},{base_size},{base_color},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,0,2,{h_margin},{h_margin},{v_margin},1
+Style: NoteBox,{note_font},{fs_note},&HFF000000,&H000000FF,&H80202020,&H80202020,-1,0,0,0,100,100,0,0,1,0,0,7,{h_margin},{h_margin},{note_top_margin},1
+Style: NoteText,{note_font},{fs_note},{config.note_color},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,{h_margin},{h_margin},{note_top_margin},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -640,11 +730,80 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 # but since wrapping is fixed, we just clamp it to stay visible.
 
             # Use \an7\pos(0,0) to set origin to Top-Left of screen.
-            drawing_code = f"{{\\an7\\pos(0,0)\\p1\\c&H101010&\\3c&H101010&\\alpha&H30&}}m {abs_x_l} {abs_y_t} l {abs_x_r} {abs_y_t} l {abs_x_r} {abs_y_b} l {abs_x_l} {abs_y_b} {{\\p0}}"
+            bg_alpha = 255 - round(config.bg_opacity * 255 / 100)
+            box_hex = config.box_color_map.get(config.bg_color, config.bg_color)
+            box_hex = box_hex.replace("&H", "").replace("&", "") or "101010"
+            drawing_code = f"{{\\an7\\pos(0,0)\\p1\\c&H{box_hex}&\\3c&H{box_hex}&\\alpha&H{bg_alpha:02X}&}}m {abs_x_l} {abs_y_t} l {abs_x_r} {abs_y_t} l {abs_x_r} {abs_y_b} l {abs_x_l} {abs_y_b} {{\\p0}}"
 
             if config.bg_box:
                 f.write(f"Dialogue: 0,{p['s']},{p['e']},BoxBase,,0,0,0,,{drawing_code}\n")
             f.write(f"Dialogue: 1,{p['s']},{p['e']},TextTop,,0,0,0,,{final_content}\n")
+
+        if config.annotations:
+            _write_note_events(f, config, note_font, fs_note, note_top_margin)
+
+
+def _write_note_events(f, config, note_font, fs_note, note_top_margin):
+    """Draw glossary notes as boxed lines in a band below the top edge.
+
+    Notes that would overlap in time are pushed into a second lane; if both
+    lanes are busy the note is dropped rather than stacked on the subtitles.
+    """
+    line_h = int(fs_note * 1.35)
+    pad_h = int(fs_note * 0.7)
+    pad_v = int(fs_note * 0.35)
+    lane_gap = int(fs_note * 0.5)
+    max_lanes = 2
+    band_limit = config.height * 0.42
+    wrap_units = max(18, int((config.width * 0.86) / fs_note))
+    bg_alpha = 255 - round(config.note_box_opacity * 255 / 100)
+    box_hex = config.box_color_map.get(config.bg_color, config.bg_color)
+    box_hex = box_hex.replace("&H", "").replace("&", "") or "101010"
+    lanes = []
+    drawn = 0
+    for note in config.annotations:
+        try:
+            start = max(0.0, float(note.get("start", 0.0)))
+            end = max(float(note.get("end", start)), start + 2.5)
+        except (TypeError, ValueError):
+            continue
+        wrapped = auto_wrap(str(note.get("text", "")).strip(), wrap_units, True)
+        lines = [l for l in wrapped.split("\\N") if l.strip()]
+        if not lines:
+            continue
+        units = max(get_visual_length(re.sub(r'{\\.*?}', '', l)) for l in lines)
+        box_w = int(units * fs_note) + pad_h * 2
+        box_h = line_h * len(lines) + pad_v * 2
+        lane = next((i for i, free in enumerate(lanes) if free <= start), None)
+        if lane is None:
+            if len(lanes) >= max_lanes:
+                continue
+            lane = len(lanes)
+            lanes.append(end)
+        else:
+            lanes[lane] = end
+        y_top = note_top_margin + lane * (box_h + lane_gap)
+        if y_top + box_h > band_limit:
+            continue
+        x_l = int((config.width - box_w) / 2)
+        x_r = x_l + box_w
+        y_b = y_top + box_h
+        s_ts = _seconds_to_ass(start)
+        e_ts = _seconds_to_ass(end)
+        drawing = (
+            f"{{\\an7\\pos(0,0)\\p1\\c&H{box_hex}&\\3c&H{box_hex}&"
+            f"\\alpha&H{bg_alpha:02X}&}}m {x_l} {y_top} l {x_r} {y_top} "
+            f"l {x_r} {y_b} l {x_l} {y_b} {{\\p0}}"
+        )
+        f.write(f"Dialogue: 2,{s_ts},{e_ts},NoteBox,,0,0,0,,{drawing}\n")
+        text = "\\N".join(lines)
+        f.write(
+            f"Dialogue: 3,{s_ts},{e_ts},NoteText,,0,0,0,,"
+            f"{{\\an7\\pos({x_l + pad_h},{y_top + pad_v})}}{text}\n"
+        )
+        drawn += 1
+    if drawn < len(config.annotations):
+        print(f"⚠️ Dropped {len(config.annotations) - drawn} overlapping glossary note(s).")
 
 def get_versioned_filename(filepath):
     """Appends _v1, _v2 etc if file exists."""
@@ -682,8 +841,15 @@ if __name__ == "__main__":
     parser.add_argument("--cn-color")
     parser.add_argument("--en-color")
     parser.add_argument("--no-bg-box", action="store_true", help="Disable background box")
+    parser.add_argument("--bg-opacity", type=int, default=81, help="Background opacity percentage (0-100)")
+    parser.add_argument("--bg-color", default="Black", help="Background box colour name or ASS &HBBGGRR literal")
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
+    parser.add_argument("--annotations", help="Glossary overlay: .notes.srt or .annotations.json")
+    parser.add_argument("--note-top", type=int, default=12, help="Glossary band offset from the top edge, percent of height")
+    parser.add_argument("--note-font", help="Font family for glossary notes")
+    parser.add_argument("--note-size", type=int, help="Font size for glossary notes")
+    parser.add_argument("--note-color", help="Glossary note colour name or ASS &HBBGGRR literal")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing ASS file instead of versioning")
 
     args = parser.parse_args()
@@ -701,9 +867,21 @@ if __name__ == "__main__":
     if args.cn_color: config.cn_color = config.color_map.get(args.cn_color, args.cn_color)
     if args.en_color: config.en_color = config.color_map.get(args.en_color, args.en_color)
     if args.no_bg_box: config.bg_box = False
+    config.bg_opacity = max(0, min(100, args.bg_opacity))
+    if args.bg_color: config.bg_color = args.bg_color
 
     config.width = args.width
     config.height = args.height
+
+    if args.annotations and os.path.exists(args.annotations):
+        config.annotations = parse_annotations(args.annotations)
+    config.note_top = max(0, min(40, args.note_top))
+    if args.note_font:
+        config.note_font = args.note_font
+    if args.note_size:
+        config.note_size = args.note_size
+    if args.note_color:
+        config.note_color = config.color_map.get(args.note_color, args.note_color)
 
     style_provided = any([args.layout, args.cn_font, args.en_font, args.cn_size, args.cn_color])
 

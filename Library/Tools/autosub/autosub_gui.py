@@ -7,9 +7,11 @@ import sys
 import os
 import json
 import re
+import shutil
+import locale
 import psutil
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageDraw, ImageTk
 import customtkinter as ctk
 from ttkbootstrap.style import Style
 
@@ -55,6 +57,8 @@ if COMMON_DIR not in sys.path:
 AUTOSUB_SCRIPT = os.path.join(CURRENT_DIR, "autosub.py")
 SETTINGS_FILE = os.path.join(CURRENT_DIR, "settings.json")
 DEFAULTS_FILE = os.path.join(CURRENT_DIR, "defaults.json")
+# Shown in the B站 合集 dropdown when the uploader should pick the season itself.
+BILI_SEASON_AUTO = "智能识别 (Auto)"
 HISTORY_FILE = os.path.join(
     os.path.expanduser("~"), ".autosub", "history.json"
 )
@@ -90,6 +94,22 @@ while True:
 BASE_OUTPUT_DIR = os.path.join(PROJECT_ROOT, "Projects")
 # Video extensions that hardsub files can have (matches download_video in autosub.py)
 VIDEO_EXTS = ('.mp4', '.mkv', '.webm', '.mov', '.ts')
+SOURCE_SUBTITLE_MODEL_LABEL = "源字幕（如有）"
+TRANSCRIPTION_MODEL_LABELS = {
+    SOURCE_SUBTITLE_MODEL_LABEL: "source-subs",
+}
+
+
+def transcription_model_value(label):
+    return TRANSCRIPTION_MODEL_LABELS.get(str(label), str(label))
+
+
+def transcription_model_label(value):
+    value = str(value or "")
+    for label, model in TRANSCRIPTION_MODEL_LABELS.items():
+        if value == model:
+            return label
+    return value
 
 
 def _read_history_source(workdir):
@@ -333,6 +353,444 @@ def select_startup_input(records, saved_input, requirements):
         return unfinished["source"] or unfinished["workdir"]
     return ""
 
+
+_SYSTEM_FONT_CACHE = {}
+_SYSTEM_FONT_LABELS = {}
+# .app and launchd launches inherit a minimal PATH without Homebrew, where
+# shutil.which would miss fc-list and silently degrade to every Tk family.
+_FC_LIST_CANDIDATES = (
+    "/opt/homebrew/bin/fc-list",
+    "/usr/local/bin/fc-list",
+    "/opt/local/bin/fc-list",
+    "/usr/bin/fc-list",
+)
+
+
+def _fontconfig_executable():
+    found = shutil.which("fc-list")
+    if found:
+        return found
+    return next((path for path in _FC_LIST_CANDIDATES if os.path.exists(path)), None)
+
+
+# Faces whose fontconfig entry carries no localized name of their own.
+_FONT_LABEL_ALIASES = {
+    # Apple traditional-Chinese faces, simplified Chinese names per the
+    # macOS font list (zh.wikipedia.org/wiki/MacOS字体列表).
+    "Apple LiGothic": "苹果俪中黑",
+    "Apple LiSung": "苹果俪细宋",
+    "LiHei Pro": "俪黑 Pro",
+    "LiSong Pro": "俪宋 Pro",
+    # Apple downloadable CJK faces shipped under bare English names.
+    "Hei": "黑体",
+    "Kai": "楷体",
+    # Sarasa variants whose files omit zh names; derived from the project's
+    # own zh-CN family naming (github.com/be5invis/Sarasa-Gothic README.zh_CN).
+    "Sarasa Gothic K": "更纱黑体 K",
+    "Sarasa UI K": "更纱黑体 UI K",
+    "Sarasa Mono K": "等距更纱黑体 K",
+    "Sarasa Mono Slab K": "等距更纱黑体 Slab K",
+    "Sarasa Term K": "等距更纱黑体 Term K",
+    "Sarasa Term SC": "等距更纱黑体 Term SC",
+    "Sarasa Term Slab K": "等距更纱黑体 Term Slab K",
+    "Sarasa Term Slab SC": "等距更纱黑体 Term Slab SC",
+    "Sarasa Fixed K": "等距更纱黑体 Fixed K",
+    "Sarasa Fixed SC": "等距更纱黑体 Fixed SC",
+    "Sarasa Fixed Slab K": "等距更纱黑体 Fixed Slab K",
+    "Sarasa Fixed Slab SC": "等距更纱黑体 Fixed Slab SC",
+    # Japanese faces, vendor/Japanese menu names (morisawa.co.jp, Apple).
+    "BIZ UDGothic": "BIZ UDゴシック",
+    "BIZ UDMincho": "BIZ UD明朝",
+    "Osaka": "大阪",
+    "STKaiti": "华文楷体",
+    "STSong": "华文宋体",
+    "STHeiti": "华文黑体",
+    "STFangsong": "华文仿宋",
+}
+
+
+def _fontconfig_families(language):
+    executable = _fontconfig_executable()
+    if not executable:
+        return []
+    try:
+        result = subprocess.run(
+            [executable, f":lang={language}", "family"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+
+    families = []
+    for line in result.stdout.splitlines():
+        family = line.split(",", 1)[0].strip().replace("\\-", "-")
+        if family:
+            families.append(family)
+    return sorted(set(families), key=str.casefold)
+
+
+def _exclusive_families(language):
+    """Families covering this language but not the other CJK scripts.
+
+    fontconfig's :lang=en matches every font that can render Latin, including
+    CJK faces, so each dropdown would list fonts meant for another track.
+    Subtracting the other CJK coverage leaves the families specific to the
+    language being styled.
+    """
+    own = set(_fontconfig_families(language))
+    if not own:
+        return []
+    excluded = set()
+    for other in ("zh", "ja"):
+        if other != language:
+            excluded |= set(_fontconfig_families(other))
+    return sorted(own - excluded, key=str.casefold)
+
+
+def system_font_families(language, preferred=None):
+    """Return installed families specific to a language."""
+    normalized = {"cn": "zh", "jp": "ja", "ja": "ja", "zh": "zh"}.get(language, language)
+    if normalized not in _SYSTEM_FONT_CACHE:
+        families = _exclusive_families(normalized) or _fontconfig_families(normalized)
+        if not families:
+            try:
+                from tkinter import font as tkfont
+                families = sorted(set(tkfont.families()), key=str.casefold)
+            except Exception:
+                families = []
+        _SYSTEM_FONT_CACHE[normalized] = families
+
+    families = list(_SYSTEM_FONT_CACHE[normalized])
+    preferred = str(preferred or "").strip()
+    if preferred and preferred not in families:
+        families.insert(0, preferred)
+    return families
+
+
+def _fontconfig_family_labels(language):
+    """Canonical family -> localized name for this language, where one exists."""
+    locales = {"zh": ("zh-cn", "zh-tw", "zh"), "ja": ("ja-jp", "ja")}.get(language)
+    if not locales:
+        return {}
+    executable = _fontconfig_executable()
+    if not executable:
+        return {}
+    try:
+        result = subprocess.run(
+            [executable, f":lang={language}", "--format", "%{family}\t%{familylang}\n"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode != 0:
+        return {}
+
+    labels = {}
+    for line in result.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        names, langs = (part.strip() for part in line.split("\t", 1))
+        name_list = [n.strip().replace("\\-", "-") for n in names.split(",")]
+        lang_list = [lang.strip() for lang in langs.split(",")]
+        if not name_list or not name_list[0]:
+            continue
+        family = name_list[0]
+        if family in labels:
+            continue
+        for want in locales:
+            localized = next(
+                (n for n, lang in zip(name_list, lang_list) if lang == want and n),
+                None,
+            )
+            if localized:
+                labels[family] = localized
+                break
+    return labels
+
+
+def system_font_choices(language, preferred=None):
+    """Dropdown labels plus a label->family map for one language's font list."""
+    normalized = {"cn": "zh", "jp": "ja", "ja": "ja", "zh": "zh"}.get(language, language)
+    if normalized not in _SYSTEM_FONT_LABELS:
+        _SYSTEM_FONT_LABELS[normalized] = _fontconfig_family_labels(normalized)
+    labels = _SYSTEM_FONT_LABELS[normalized]
+
+    choices, mapping = [], {}
+    for family in system_font_families(language, preferred):
+        label = labels.get(family) or _FONT_LABEL_ALIASES.get(family) or family
+        if label in mapping:
+            label = f"{label} ({family})"
+        mapping[label] = family
+        choices.append(label)
+    if normalized == "zh":
+        choices = _sorted_by_pinyin(choices)
+    return choices, mapping
+
+
+def _sorted_by_pinyin(labels):
+    """Order Chinese labels by pinyin using the zh_CN collation, when present."""
+    try:
+        previous = locale.setlocale(locale.LC_COLLATE)
+        locale.setlocale(locale.LC_COLLATE, "zh_CN.UTF-8")
+    except locale.Error:
+        return sorted(labels, key=str.casefold)
+    try:
+        return sorted(labels, key=locale.strxfrm)
+    finally:
+        try:
+            locale.setlocale(locale.LC_COLLATE, previous)
+        except locale.Error:
+            pass
+
+
+# --- Subtitle style preview ---
+# The preview is drawn from the metrics srt_to_ass.py itself uses, so the box
+# padding, line leading and font scaling on screen match the burned result
+# instead of being a second, drifting implementation.
+STYLE_ROW_PADY = 7
+STYLE_SIZE_WIDTH = 90
+STYLE_COLOR_WIDTH = 140
+STYLE_COLOR_CHOICES = [
+    "White", "Gold", "Yellow", "Orange", "Red", "Pink",
+    "Purple", "Blue", "Cyan", "Green", "Gray", "Black",
+]
+PREVIEW_WIDTH = 520
+PREVIEW_HEIGHT = 293
+PREVIEW_SAMPLE_CN = "数据要素正在成为新的生产资料"
+PREVIEW_SAMPLE_EN = "Data is becoming a factor of production"
+PREVIEW_BACKDROP_TOP = (0x3B, 0x42, 0x52)
+PREVIEW_BACKDROP_BOTTOM = (0x14, 0x16, 0x1C)
+PREVIEW_BACKDROPS = {
+    "dark": "preview_backdrop_dark.jpg",
+    "light": "preview_backdrop_light.jpg",
+}
+PREVIEW_BACKDROP_LABELS = {"dark": "暗", "light": "亮"}
+
+# --- Task tab field grid ---
+# Every section on the task tab places its fields on the same six column grid
+# (label, control, label, control, action, action) so the pairs line up across
+# sections instead of drifting with each widget's own requested width.
+FIELD_ROW_PADY = 4
+FIELD_LABEL_MIN = 96
+FIELD_CONTROL_MIN = 250
+FIELD_PAIR_GAP = 34
+
+# On-screen glossary notes rendered above the subtitle box. "off" disables the
+# pass entirely; the other levels trade coverage against on-screen clutter.
+NOTES_LEVELS = ["off", "minimal", "standard", "rich"]
+NOTES_LEVEL_DEFAULT = "off"
+
+# Dropdown display labels. settings.json and the command line keep the
+# canonical English values; only the visible option text is Chinese. Model
+# names, font families and file paths are proper nouns and stay untouched.
+CHOICE_LABELS = {
+    "trans_mode": {"balanced": "平衡", "paraphrase": "意译"},
+    "style": {"auto": "智能检测", "casual": "口语", "formal": "正式", "edgy": "犀利"},
+    "notes_level": {"off": "关闭", "minimal": "精简", "standard": "标准", "rich": "详细"},
+    "quality": {"standard": "标准", "high": "高画质", "lossless": "无损"},
+    "ad_detector": {"auto": "自动", "visual": "画面检测", "llm": "大模型检测"},
+    "ad_cut_mode": {"auto": "自动", "precise": "精确剪切", "reencode": "重编码", "legacy": "旧版"},
+    "sensitive_level": {"strict": "严格", "balanced": "平衡", "loose": "宽松"},
+    "layout": {"bilingual": "双语", "cn": "仅中文", "en": "仅英文"},
+    "main_lang": {"cn": "中文", "en": "英文"},
+    "cookies": {"None": "不使用"},
+}
+COLOR_LABELS = {
+    "White": "白", "Gold": "金", "Yellow": "黄", "Orange": "橙", "Red": "红",
+    "Pink": "粉", "Purple": "紫", "Blue": "蓝", "Cyan": "青", "Green": "绿",
+    "Gray": "灰", "Black": "黑",
+}
+BOX_COLOR_LABELS = {
+    "Black": "黑", "Gray": "灰", "Navy": "藏青", "Dark Green": "墨绿", "Dark Red": "暗红",
+}
+# Distance from the top edge, in percent of video height. Kept clear of the
+# player chrome that platforms overlay on the very top of the frame.
+NOTE_TOP_MIN = 4
+NOTE_TOP_MAX = 30
+NOTE_TOP_DEFAULT = 12
+
+
+def _clamp_note_top(value):
+    """Coerce a stored top-margin setting into the slider's usable range."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return float(NOTE_TOP_DEFAULT)
+    return float(min(NOTE_TOP_MAX, max(NOTE_TOP_MIN, parsed)))
+
+
+_SRT_TO_ASS = None
+_ASS_COLOR_MAP = None
+_ASS_BOX_COLOR_MAP = None
+
+
+def ass_module():
+    """Import the burner module that owns the ASS metrics and colour names."""
+    global _SRT_TO_ASS
+    if _SRT_TO_ASS is None:
+        path = os.path.join(os.path.dirname(CURRENT_DIR), "hardsubber", "srt_to_ass.py")
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("autosub_srt_to_ass", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception:
+            module = False
+        _SRT_TO_ASS = module
+    return _SRT_TO_ASS or None
+
+
+def ass_color_map():
+    """Colour names accepted by the burner, mapped to ASS &HBBGGRR literals."""
+    global _ASS_COLOR_MAP
+    if _ASS_COLOR_MAP is None:
+        module = ass_module()
+        _ASS_COLOR_MAP = dict(module.TkinterConfig().color_map) if module else {}
+    return _ASS_COLOR_MAP
+
+
+def ass_color_to_rgb(value):
+    """Resolve a colour name or ASS literal to an (r, g, b) tuple for Tk."""
+    raw = str(ass_color_map().get(str(value).strip(), value)).strip()
+    digits = raw.replace("&H", "").replace("&", "")
+    if len(digits) == 8:
+        digits = digits[2:]
+    try:
+        if len(digits) != 6:
+            raise ValueError(digits)
+        blue, green, red = (int(digits[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return (255, 255, 255)
+    return (red, green, blue)
+
+
+def ass_box_color_map():
+    """Names accepted for the subtitle background box, as ASS &HBBGGRR bodies."""
+    global _ASS_BOX_COLOR_MAP
+    if _ASS_BOX_COLOR_MAP is None:
+        module = ass_module()
+        _ASS_BOX_COLOR_MAP = dict(module.TkinterConfig().box_color_map) if module else {}
+    return _ASS_BOX_COLOR_MAP
+
+
+def ass_box_color_to_rgb(value):
+    """Resolve a box colour name or ASS literal to an (r, g, b) tuple."""
+    raw = str(ass_box_color_map().get(str(value).strip(), value)).strip()
+    digits = raw.replace("&H", "").replace("&", "")
+    try:
+        if len(digits) != 6:
+            raise ValueError(digits)
+        blue, green, red = (int(digits[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return (0x10, 0x10, 0x10)
+    return (red, green, blue)
+
+
+def mix_colors(base, overlay, weight):
+    """Blend overlay over base; weight 1.0 returns the overlay unchanged."""
+    weight = min(max(float(weight), 0.0), 1.0)
+    return tuple(
+        int(round(bottom + (top - bottom) * weight))
+        for bottom, top in zip(base, overlay)
+    )
+
+
+def rgb_to_hex(color):
+    return "#%02X%02X%02X" % tuple(int(min(max(c, 0), 255)) for c in color)
+
+
+def subtitle_preview_plan(width, height, options):
+    """Return the subtitle lines and background box for a width x height frame.
+
+    Mirrors generate_ass(): sizes are scaled from the 1080p design height, the
+    block is bottom-anchored above a 3.5% margin, and the box is sized from the
+    burner's own visual-length estimate rather than from Tk font metrics.
+    Returns None when the burner module cannot be imported.
+    """
+    module = ass_module()
+    if module is None:
+        return None
+
+    config = module.TkinterConfig()
+    config.mode = str(options.get("mode") or config.mode)
+    config.main_lang = str(options.get("main_lang") or config.main_lang)
+    for key in ("cn_font", "en_font", "cn_size", "en_size"):
+        value = str(options.get(key) or "").strip()
+        if value:
+            setattr(config, key, value)
+
+    # Resolve sizes at the 1080p design resolution, then scale down. Resolving
+    # at preview size directly would trip get_metrics' 14px readability floor
+    # and hide every font-size change below it.
+    config.width, config.height = 1920, 1080
+    scale = float(height) / 1080.0
+    sizes = {
+        lang: max(int(round(config.get_metrics(lang)[0] * scale)), 6)
+        for lang in ("cn", "en")
+    }
+    fonts = {"cn": config.cn_font, "en": config.en_font}
+    colors = {"cn": options.get("cn_color"), "en": options.get("en_color")}
+    samples = {"cn": PREVIEW_SAMPLE_CN, "en": PREVIEW_SAMPLE_EN}
+
+    if config.mode == "cn":
+        order = ["cn"]
+    elif config.mode == "en":
+        order = ["en"]
+    elif config.main_lang == "en":
+        order = ["en", "cn"]
+    else:
+        order = ["cn", "en"]
+
+    tracks = [(samples[key], max(sizes[key], 1), fonts[key], colors[key]) for key in order]
+    bands = [int(size * 1.35) for _, size, _, _ in tracks]
+    baseline_y = height - int(height * 0.035)
+
+    lines = []
+    top = baseline_y - sum(bands)
+    for (text, size, font, color), band in zip(tracks, bands):
+        lines.append({
+            "text": text,
+            "font": font,
+            "size": size,
+            "color": ass_color_to_rgb(color),
+            "center_y": top + band / 2.0,
+        })
+        top += band
+
+    widest = max(
+        (module.get_visual_length(text) * size for text, size, _, _ in tracks),
+        default=0,
+    )
+    box = None
+    if options.get("bg_box", True):
+        box_width = min(widest + sizes["cn"] * 1.0, width * 0.98)
+        box_height = sum(bands) + sizes["cn"] * 0.4
+        box = (
+            int(width / 2 - box_width / 2),
+            int(baseline_y - box_height),
+            int(width / 2 + box_width / 2),
+            int(baseline_y + sizes["cn"] * 0.30),
+        )
+
+    try:
+        opacity = float(options.get("bg_opacity", 81))
+    except (TypeError, ValueError):
+        opacity = 81.0
+
+    return {
+        "center_x": width / 2.0,
+        "box": box,
+        "box_opacity": min(max(opacity, 0.0), 100.0) / 100.0,
+        "box_color": ass_box_color_to_rgb(options.get("bg_color") or "Black"),
+        "lines": lines,
+    }
+
+
 class AutoSubGUI:
     input_var: tk.StringVar
     output_dir_var: tk.StringVar
@@ -346,6 +804,7 @@ class AutoSubGUI:
     en_size_var: tk.StringVar
     cn_color_var: tk.StringVar
     en_color_var: tk.StringVar
+    bg_opacity_var: tk.DoubleVar
     bili_enabled_var: tk.BooleanVar
     bili_tid_var: tk.StringVar
     bili_tags_var: tk.StringVar
@@ -455,13 +914,16 @@ class AutoSubGUI:
             "llm_model": DEFAULTS.get("llm_model", "glm-5.2"),
             "api_key": "", "model": "large-v2", "style": "auto",
             "trans_mode": "balanced", "quick": False, "remove_ads": False,
+            "remove_sensitive": False, "sensitive_level": "strict",
             "ad_detector": "auto", "ad_cut_mode": "auto", "quality": "high",
+            "notes_level": NOTES_LEVEL_DEFAULT, "note_top": NOTE_TOP_DEFAULT,
             "layout": "bilingual", "main_lang": "cn",
             "cn_font": "STKaiti", "en_font": "Calibri",
             "jp_font": "Hiragino Maru Gothic ProN", "jp_size": "36",
             "cn_size": "60", "en_size": "36",
             "cn_color": "Gold", "en_color": "White",
             "bg_box": True,
+            "bg_opacity": 81,
             "sync_gdrive": "18iAFFSuHQmZlxVN0dri1Gbje9SmpS96f", "gdrive_enabled": True,
             "transcription_enabled": True,
             "translation_enabled": True,
@@ -486,6 +948,9 @@ class AutoSubGUI:
         return defaults
 
     def setup_ui(self):
+        # Font dropdowns show localized labels; these maps translate the picked
+        # label back to the canonical family the burner and Tk expect.
+        self.font_family_maps = {}
         self.shell = ctk.CTkFrame(self.root, corner_radius=0, fg_color="#F5F5F7")
         self.shell.pack(fill="both", expand=True)
 
@@ -528,50 +993,75 @@ class AutoSubGUI:
         self.tab4 = self.notebook.tab("历史")
         self.notebook.set("任务")
 
+        # Four sections plus the style preview are taller than the minimum
+        # window, so this tab scrolls instead of clipping the last section.
+        self.tab2_body = ctk.CTkScrollableFrame(
+            self.tab2,
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color="#C7C7CC",
+            scrollbar_button_hover_color="#AEAEB2",
+        )
+        self.tab2_body.pack(fill="both", expand=True)
+
+        # The task tab now carries four sections; at the minimum window height
+        # the last one would otherwise be clipped, so it scrolls like the
+        # output tab does.
+        self.tab1_body = ctk.CTkScrollableFrame(
+            self.tab1,
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color="#C7C7CC",
+            scrollbar_button_hover_color="#AEAEB2",
+        )
+        self.tab1_body.pack(fill="both", expand=True)
+
         # 1. Input Section (Parent: tab1)
-        f1 = self._section(self.tab1, "输入源")
+        f1 = self._section(self.tab1_body, "输入源")
         f1.pack(fill="x", pady=(0, 12))
+        self._field_grid(f1)
         self.create_entry_row(f1, "视频/URL:", "input_var", 0, self.browse_video)
         
         # Cookies Row (Dropdown + Entry)
-        ctk.CTkLabel(f1, text="Cookies:").grid(row=1, column=0, sticky="w", pady=2)
-        self.cookies_var = tk.StringVar(value=str(self.settings.get("cookies", "")))
-        self.cookies_combo = self._combo(
+        ctk.CTkLabel(f1, text="Cookies:").grid(row=1, column=0, sticky="w", pady=FIELD_ROW_PADY)
+        self.cookies_combo = self._choice_combo(
             f1,
-            variable=self.cookies_var,
-            values=["None", "chrome", "safari", "firefox", "edge"],
+            "cookies",
+            ["None", "chrome", "safari", "firefox", "edge"],
+            readonly=False,
             width=420,
         )
-        self.cookies_combo.grid(row=1, column=1, padx=5)
-        self._button(f1, "选择...", self.browse_cookies).grid(row=1, column=2)
+        self.cookies_combo.grid(row=1, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self._button(f1, "选择...", self.browse_cookies).grid(row=1, column=2, pady=FIELD_ROW_PADY)
 
         self.create_entry_row(f1, "项目根目录:", "output_dir_var", 2, self.browse_folder)
 
         # 1.5 Execution Stages (Parent: tab1)
-        stage_frame = self._section(self.tab1, "执行环节")
+        stage_frame = self._section(self.tab1_body, "执行环节")
         stage_frame.pack(fill="x", pady=(0, 12))
         self.transcription_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("transcription_enabled", True))
         )
-        self._checkbox(stage_frame, "转录", self.transcription_enabled_var).grid(row=0, column=0, sticky="w", padx=5)
+        self._checkbox(stage_frame, "转录", self.transcription_enabled_var).grid(row=0, column=0, sticky="w", padx=5, pady=FIELD_ROW_PADY)
         self.translation_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("translation_enabled", True))
         )
-        self._checkbox(stage_frame, "翻译", self.translation_enabled_var).grid(row=0, column=1, sticky="w", padx=5)
+        self._checkbox(stage_frame, "翻译", self.translation_enabled_var).grid(row=0, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
         self.burn_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("burn_enabled", True))
         )
-        self._checkbox(stage_frame, "烧制", self.burn_enabled_var).grid(row=0, column=2, sticky="w", padx=5)
+        self._checkbox(stage_frame, "烧制", self.burn_enabled_var).grid(row=0, column=2, sticky="w", padx=5, pady=FIELD_ROW_PADY)
         self.upload_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("upload_enabled", True))
         )
-        self._checkbox(stage_frame, "上传", self.upload_enabled_var).grid(row=0, column=3, sticky="w", padx=5)
+        self._checkbox(stage_frame, "上传", self.upload_enabled_var).grid(row=0, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
 
-        # 2. Basic Settings (Parent: tab1)
-        f2 = self._section(self.tab1, "模型与处理")
-        f2.pack(fill="x", pady=(0, 12))
+        # 2. Model configuration (Parent: tab1)
+        fm = self._section(self.tab1_body, "模型配置")
+        fm.pack(fill="x", pady=(0, 12))
+        self._field_grid(fm)
 
-        ctk.CTkLabel(f2, text="模型厂商:").grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(fm, text="模型厂商:").grid(row=0, column=0, sticky="w", pady=FIELD_ROW_PADY)
         current_vendor = str(
             self.settings.get("llm_vendor", self.settings.get("vendor", ""))
         )
@@ -580,77 +1070,213 @@ class AutoSubGUI:
             current_vendor = "Alibaba (Bailian)"
             
         self.vendor_var = tk.StringVar(value=current_vendor)
-        self.vendor_combo = self._combo(f2, variable=self.vendor_var, values=vendors, state="readonly", width=260)
-        self.vendor_combo.grid(row=0, column=1, sticky="w", padx=5)
+        self.vendor_combo = self._combo(fm, variable=self.vendor_var, values=vendors, state="readonly", width=FIELD_CONTROL_MIN)
+        self.vendor_combo.grid(row=0, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
         self.vendor_combo.bind("<<ComboboxSelected>>", self.on_vendor_change)
 
-        ctk.CTkLabel(f2, text="选择模型:").grid(row=0, column=2, sticky="w", padx=10)
+        ctk.CTkLabel(fm, text="选择模型:").grid(row=0, column=2, sticky="w", pady=FIELD_ROW_PADY)
         self.llm_model_var = tk.StringVar(value=str(self.settings.get("llm_model", "")))
-        self.llm_combo = self._combo(f2, variable=self.llm_model_var, width=360)
-        self.llm_combo.grid(row=0, column=3, sticky="w")
+        self.llm_combo = self._combo(fm, variable=self.llm_model_var, width=340)
+        self.llm_combo.grid(row=0, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
         self.llm_combo.bind("<<ComboboxSelected>>", self.on_model_select)
-        self._button(f2, "设为默认", self.set_llm_model_default, width=100).grid(row=0, column=4, padx=5)
+        self._button(fm, "设为默认", self.set_llm_model_default, width=100).grid(row=0, column=4, padx=5, pady=FIELD_ROW_PADY)
 
-        self.api_key_label = ctk.CTkLabel(f2, text="API Key:")
-        self.api_key_label.grid(row=1, column=0, sticky="w", pady=5)
+        self.api_key_label = ctk.CTkLabel(fm, text="API Key:")
+        self.api_key_label.grid(row=1, column=0, sticky="w", pady=FIELD_ROW_PADY)
         self.api_key_var = tk.StringVar()
-        self.api_key_entry = self._entry(f2, textvariable=self.api_key_var, show="*", width=360)
-        self.api_key_entry.grid(row=1, column=1, columnspan=2, sticky="w", padx=5)
+        self.api_key_entry = self._entry(fm, textvariable=self.api_key_var, show="*", width=340)
+        self.api_key_entry.grid(row=1, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
         self.api_key_entry.bind("<FocusOut>", lambda e: self.on_vendor_change(None))
-        self._button(f2, "保存该密钥", self.save_api_key, width=110).grid(row=1, column=3, sticky="w")
-        self._button(f2, "测试连接", self.test_connection, width=110).grid(row=1, column=4, padx=5)
+        self._button(fm, "保存该密钥", self.save_api_key, width=110).grid(row=1, column=2, sticky="e", pady=FIELD_ROW_PADY)
+        self._button(fm, "测试连接", self.test_connection, width=110).grid(row=1, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
 
-        ctk.CTkLabel(f2, text="转录模型:").grid(row=2, column=0, sticky="w")
-        self.whisper_var = tk.StringVar(value=str(self.settings.get("model", "")))
-        self._combo(f2, variable=self.whisper_var, values=["large-v3", "large-v2", "medium", "small"], width=240).grid(row=2, column=1, sticky="w", padx=5)
-
-        ctk.CTkLabel(f2, text="内容语气:").grid(row=2, column=2, sticky="w", padx=10)
-        self.style_var = tk.StringVar(value=str(self.settings.get("style", "auto")))
-        self._combo(f2, variable=self.style_var, values=["auto", "casual", "formal", "edgy"], width=240).grid(row=2, column=3, sticky="w")
-
-        ctk.CTkLabel(f2, text="翻译策略:").grid(row=3, column=0, sticky="w", pady=5)
-        self.trans_mode_var = tk.StringVar(value=str(self.settings.get("trans_mode", "balanced")))
-        self._combo(f2, variable=self.trans_mode_var, values=["balanced", "paraphrase"], width=240).grid(row=3, column=1, sticky="w", padx=5)
-
-        ctk.CTkLabel(f2, text="压制画质:").grid(row=3, column=2, sticky="w", padx=10)
-        self.quality_var = tk.StringVar(value=str(self.settings.get("quality", "high")))
-        self._combo(f2, variable=self.quality_var, values=["standard", "high", "lossless"], width=240).grid(row=3, column=3, sticky="w")
-
-        self.quick_var = tk.BooleanVar(value=bool(self.settings.get("quick", False)))
-        self._checkbox(f2, "快捷转录（大模型/网页视频实验性）", self.quick_var).grid(row=4, column=0, columnspan=2, sticky="w", pady=5)
-        self.remove_ads_var = tk.BooleanVar(value=bool(self.settings.get("remove_ads", False)))
-        self._checkbox(f2, "剪除广告片段", self.remove_ads_var).grid(row=4, column=2, columnspan=2, sticky="w", pady=5)
-
-        ctk.CTkLabel(f2, text="广告检测:").grid(row=5, column=0, sticky="w", pady=5)
-        self.ad_detector_var = tk.StringVar(value=str(self.settings.get("ad_detector", "auto")))
+        ctk.CTkLabel(fm, text="转录模型:").grid(row=2, column=0, sticky="w", pady=FIELD_ROW_PADY)
+        configured_model = str(self.settings.get("model", "large-v2"))
+        if self.settings.get("quick") and configured_model != "source-subs":
+            configured_model = "source-subs"
+        self.whisper_var = tk.StringVar(
+            value=transcription_model_label(configured_model)
+        )
         self._combo(
-            f2, variable=self.ad_detector_var,
-            values=["auto", "visual", "llm"], state="readonly", width=240,
-        ).grid(row=5, column=1, sticky="w", padx=5)
-        ctk.CTkLabel(f2, text="剪切方式:").grid(row=5, column=2, sticky="w", padx=10)
-        self.ad_cut_mode_var = tk.StringVar(value=str(self.settings.get("ad_cut_mode", "auto")))
-        self._combo(
-            f2, variable=self.ad_cut_mode_var,
-            values=["auto", "precise", "legacy"], state="readonly", width=240,
-        ).grid(row=5, column=3, sticky="w")
+            fm,
+            variable=self.whisper_var,
+            values=[
+                SOURCE_SUBTITLE_MODEL_LABEL,
+                "large-v3",
+                "large-v2",
+                "medium",
+                "small",
+            ],
+            width=FIELD_CONTROL_MIN,
+        ).grid(row=2, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
 
         self.multilang_var = tk.BooleanVar(value=bool(self.settings.get("multilang", False)))
-        self._checkbox(f2, "多语言检测（混合语言视频自动分段检测）", self.multilang_var).grid(row=6, column=0, columnspan=4, sticky="w", pady=5)
+        self._checkbox(fm, "多语言检测（混合语言视频自动分段检测）", self.multilang_var).grid(
+            row=2, column=2, columnspan=4, sticky="w", pady=FIELD_ROW_PADY
+        )
+
+        ctk.CTkLabel(fm, text="翻译策略:").grid(row=3, column=0, sticky="w", pady=FIELD_ROW_PADY)
+        self._choice_combo(fm, "trans_mode", ["balanced", "paraphrase"], width=FIELD_CONTROL_MIN).grid(row=3, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+
+        ctk.CTkLabel(fm, text="内容语气:").grid(row=3, column=2, sticky="w", pady=FIELD_ROW_PADY)
+        self._choice_combo(fm, "style", ["auto", "casual", "formal", "edgy"], width=FIELD_CONTROL_MIN).grid(row=3, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+
+        ctk.CTkLabel(fm, text="术语注释:").grid(row=3, column=4, sticky="w", pady=FIELD_ROW_PADY)
+        self._choice_combo(fm, "notes_level", NOTES_LEVELS, width=FIELD_CONTROL_MIN).grid(row=3, column=5, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+
+        ctk.CTkLabel(fm, text="注释顶部留白:").grid(row=4, column=0, sticky="w", pady=FIELD_ROW_PADY)
+        note_top_wrap = ctk.CTkFrame(fm, fg_color="transparent")
+        note_top_wrap.grid(row=4, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self.note_top_var = tk.DoubleVar(value=_clamp_note_top(self.settings.get("note_top", NOTE_TOP_DEFAULT)))
+        self.note_top_slider = ctk.CTkSlider(
+            note_top_wrap,
+            from_=NOTE_TOP_MIN,
+            to=NOTE_TOP_MAX,
+            width=170,
+            variable=self.note_top_var,
+            command=self._update_note_top_label,
+        )
+        self.note_top_slider.pack(side="left")
+        self.note_top_value = ctk.CTkLabel(note_top_wrap, text="", width=44, text_color="#86868B")
+        self.note_top_value.pack(side="left", padx=(8, 0))
+        self._update_note_top_label(self.note_top_var.get())
+
+        # 2.5 Video processing (Parent: tab1)
+        fp = self._section(self.tab1_body, "影片处理")
+        fp.pack(fill="x", pady=(0, 12))
+        self._field_grid(fp)
+
+        ctk.CTkLabel(fp, text="压制画质:").grid(row=0, column=0, sticky="w", pady=FIELD_ROW_PADY)
+        self._choice_combo(fp, "quality", ["standard", "high", "lossless"], width=FIELD_CONTROL_MIN).grid(row=0, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+
+        self.remove_sensitive_var = tk.BooleanVar(value=bool(self.settings.get("remove_sensitive", False)))
+        self._checkbox(fp, "剪除政治敏感内容（严格）", self.remove_sensitive_var).grid(row=0, column=2, columnspan=2, sticky="w", pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fp, text="政审标准:").grid(row=0, column=4, sticky="w", pady=FIELD_ROW_PADY)
+        self._choice_combo(fp, "sensitive_level", ["strict", "balanced", "loose"], width=FIELD_CONTROL_MIN).grid(row=0, column=5, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+
+        self.remove_ads_var = tk.BooleanVar(value=bool(self.settings.get("remove_ads", False)))
+        self._checkbox(fp, "剪除广告片段", self.remove_ads_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fp, text="广告检测:").grid(row=1, column=2, sticky="w", pady=FIELD_ROW_PADY)
+        self._choice_combo(fp, "ad_detector", ["auto", "visual", "llm"], width=FIELD_CONTROL_MIN).grid(row=1, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fp, text="剪切方式:").grid(row=1, column=4, sticky="w", pady=FIELD_ROW_PADY)
+        self._choice_combo(fp, "ad_cut_mode", ["auto", "precise", "reencode", "legacy"], width=FIELD_CONTROL_MIN).grid(row=1, column=5, sticky="w", padx=5, pady=FIELD_ROW_PADY)
 
         # 3. Subtitle Style (Parent: tab2)
-        f3 = self._section(self.tab2, "字幕样式")
+        f3 = self._section(self.tab2_body, "字幕样式")
         f3.pack(fill="x", pady=(0, 12))
-        self.create_style_row(f3, "布局模式:", "layout_var", ["bilingual", "cn", "en"], "首选语言:", "main_lang_var", ["cn", "en"], 0)
-        self.create_style_row(f3, "中文样式:", "cn_font_var", ["STKaiti", "PingFang SC"], "字号:", "cn_size_var", None, 1)
-        self.create_style_row(f3, "英文样式:", "en_font_var", ["Arial", "Calibri"], "字号:", "en_size_var", None, 2)
-        self.create_style_row(f3, "日文样式:", "jp_font_var", ["Hiragino Maru Gothic ProN", "YuMincho", "STKaiti"], "字号:", "jp_size_var", None, 3)
-        self.create_style_row(f3, "中文颜色:", "cn_color_var", ["Gold", "White", "Yellow"], "原语言颜色:", "en_color_var", ["White", "Gold", "Gray"], 4)
+        layout_map = self._choice_map("layout", ["bilingual", "cn", "en"])
+        main_lang_map = self._choice_map("main_lang", ["cn", "en"])
+        self.create_style_row(
+            f3, "布局模式:", "layout_var", list(layout_map),
+            "首选语言:", "main_lang_var", list(main_lang_map), 0, w1=170, w2=110,
+            m1=layout_map, m2=main_lang_map,
+        )
+        cn_choices, cn_map = system_font_choices("cn", self.settings.get("cn_font", "STKaiti"))
+        en_choices, en_map = system_font_choices("en", self.settings.get("en_font", "Calibri"))
+        jp_choices, jp_map = system_font_choices("jp", self.settings.get("jp_font", "Hiragino Maru Gothic ProN"))
+        color_values = [c for c in STYLE_COLOR_CHOICES if c in ass_color_map()] or list(ass_color_map())
+        color_map = {COLOR_LABELS.get(c, c): c for c in color_values}
+        color_choices = list(color_map)
+        self.create_style_row(
+            f3, "中文样式:", "cn_font_var", cn_choices,
+            "字号:", "cn_size_var", None, 1, w2=STYLE_SIZE_WIDTH, m1=cn_map,
+        )
+        self.create_style_row(
+            f3, "英文样式:", "en_font_var", en_choices,
+            "字号:", "en_size_var", None, 2, w2=STYLE_SIZE_WIDTH, m1=en_map,
+        )
+        self.create_style_row(
+            f3, "日文样式:", "jp_font_var", jp_choices,
+            "字号:", "jp_size_var", None, 3, w2=STYLE_SIZE_WIDTH, m1=jp_map,
+        )
+        self.create_style_row(
+            f3, "中文颜色:", "cn_color_var", color_choices,
+            "原语言颜色:", "en_color_var", color_choices, 4,
+            w1=STYLE_COLOR_WIDTH, w2=STYLE_COLOR_WIDTH,
+            m1=color_map, m2=color_map,
+        )
+
+        # Settings saved before localized labels existed hold canonical family
+        # names; show their label so the entry matches the dropdown list.
+        for var_name in ("cn_font_var", "en_font_var", "jp_font_var"):
+            var = getattr(self, var_name)
+            mapping = self.font_family_maps.get(var_name, {})
+            label = next((key for key, value in mapping.items() if value == var.get()), None)
+            if label:
+                var.set(label)
 
         self.bg_box_var = tk.BooleanVar(value=bool(self.settings.get("bg_box", True)))
-        self._checkbox(f3, "启用背景框", self.bg_box_var).grid(row=5, column=0, columnspan=2, sticky="w", pady=5)
+        self._checkbox(f3, "启用背景框", self.bg_box_var).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=STYLE_ROW_PADY
+        )
+        ctk.CTkLabel(f3, text="背景不透明度:").grid(row=5, column=2, sticky="w", padx=10, pady=STYLE_ROW_PADY)
+        self.bg_opacity_var = tk.DoubleVar(value=float(self.settings.get("bg_opacity", 81)))
+        self.bg_opacity_slider = ctk.CTkSlider(
+            f3,
+            from_=0,
+            to=100,
+            width=200,
+            variable=self.bg_opacity_var,
+            command=self._update_bg_opacity_label,
+        )
+        self.bg_opacity_slider.grid(row=5, column=3, sticky="ew", padx=5, pady=STYLE_ROW_PADY)
+        self.bg_opacity_value = ctk.CTkLabel(f3, text="81%", width=48)
+        self.bg_opacity_value.grid(row=5, column=4, sticky="w", pady=STYLE_ROW_PADY)
+        self._update_bg_opacity_label(self.bg_opacity_var.get())
+
+        ctk.CTkLabel(f3, text="背景框颜色:").grid(row=6, column=0, sticky="w", pady=STYLE_ROW_PADY)
+        box_values = list(ass_box_color_map()) or ["Black"]
+        box_map = {BOX_COLOR_LABELS.get(c, c): c for c in box_values}
+        self.bg_color_var = self._stored_choice_var("bg_color_var", list(box_map), box_map)
+        if self._choice_value("bg_color_var") not in ass_box_color_map():
+            self.bg_color_var.set(box_map.get("Black", "Black"))
+        self._combo(
+            f3,
+            variable=self.bg_color_var,
+            values=list(box_map),
+            state="readonly",
+            width=STYLE_COLOR_WIDTH,
+        ).grid(row=6, column=1, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+
+        # Live preview of the burned subtitle, redrawn whenever a style changes.
+        preview_frame = ctk.CTkFrame(f3, fg_color="transparent")
+        preview_frame.grid(row=0, column=5, rowspan=7, sticky="n", padx=(32, 12), pady=STYLE_ROW_PADY)
+        self.preview_backdrop_var = tk.StringVar(
+            value=str(self.settings.get("preview_backdrop", "dark"))
+        )
+        if self.preview_backdrop_var.get() not in PREVIEW_BACKDROPS:
+            self.preview_backdrop_var.set("dark")
+        self.preview_backdrop_switch = ctk.CTkSegmentedButton(
+            preview_frame,
+            values=list(PREVIEW_BACKDROP_LABELS.values()),
+            command=self._on_preview_backdrop_change,
+            height=28,
+            corner_radius=8,
+            selected_color="#D6E4FF",
+            selected_hover_color="#C7D9FF",
+            unselected_color="#FFFFFF",
+            unselected_hover_color="#E8E8ED",
+            text_color="#1D1D1F",
+            font=self.ui_font,
+        )
+        self.preview_backdrop_switch.pack(anchor="e", pady=(0, 6))
+        self.preview_backdrop_switch.set(
+            PREVIEW_BACKDROP_LABELS[self.preview_backdrop_var.get()]
+        )
+        self.style_preview_canvas = tk.Canvas(
+            preview_frame,
+            width=PREVIEW_WIDTH,
+            height=PREVIEW_HEIGHT,
+            highlightthickness=1,
+            highlightbackground="#D2D2D7",
+            bd=0,
+        )
+        self.style_preview_canvas.pack()
+        self._watch_style_preview()
+        self._refresh_style_preview()
 
         # 4. Cloud Sync (Parent: tab2)
-        f4 = self._section(self.tab2, "Google Drive")
+        f4 = self._section(self.tab2_body, "Google Drive")
         f4.pack(fill="x", pady=(0, 12))
         self.gdrive_enabled_var = tk.BooleanVar(value=bool(self.settings.get("gdrive_enabled", True)))
         self._checkbox(f4, "自动同步到 Google Drive", self.gdrive_enabled_var).grid(row=0, column=0, sticky="w")
@@ -659,7 +1285,7 @@ class AutoSubGUI:
         self._entry(f4, textvariable=self.sync_gdrive_var, width=360).grid(row=0, column=2, padx=5)
 
         # 4.5 Bilibili Sync (Parent: tab2)
-        f4_5 = self._section(self.tab2, "Bilibili")
+        f4_5 = self._section(self.tab2_body, "Bilibili")
         f4_5.pack(fill="x", pady=(0, 12))
         self.bili_enabled_var = tk.BooleanVar(value=bool(self.settings.get("bili_enabled", True)))
         self._checkbox(f4_5, "默认上传到 Bilibili", self.bili_enabled_var).grid(row=0, column=0, sticky="w", pady=2)
@@ -687,11 +1313,18 @@ class AutoSubGUI:
         self._entry(f4_5, textvariable=self.bili_tags_var, width=360).grid(row=1, column=1, columnspan=2, padx=5, pady=2, sticky="w")
         
         ctk.CTkLabel(f4_5, text="合集名称 (新建/选择):").grid(row=2, column=0, padx=10, pady=2, sticky="e")
-        self.bili_season_var = tk.StringVar(value=str(self.settings.get("bili_season", "")))
-        self._entry(f4_5, textvariable=self.bili_season_var, width=360).grid(row=2, column=1, columnspan=2, padx=5, pady=2, sticky="w")
+        self.bili_season_var = tk.StringVar(
+            value=str(self.settings.get("bili_season", "")).strip() or BILI_SEASON_AUTO
+        )
+        # CTkComboBox keeps its entry editable, so a name that is not on the
+        # account yet can still be typed in and will be created after upload.
+        self.bili_season_combo = self._combo(
+            f4_5, variable=self.bili_season_var, values=[BILI_SEASON_AUTO], width=360
+        )
+        self.bili_season_combo.grid(row=2, column=1, columnspan=2, padx=5, pady=2, sticky="w")
 
         # 4.6 WeChat Channels Sync (Parent: tab2)
-        f4_6 = self._section(self.tab2, "微信视频号")
+        f4_6 = self._section(self.tab2_body, "微信视频号")
         f4_6.pack(fill="x", pady=(0, 12))
         self.wechat_enabled_var = tk.BooleanVar(value=bool(self.settings.get("wechat_enabled", False)))
         self._checkbox(f4_6, "上传到微信视频号", self.wechat_enabled_var).grid(row=0, column=0, sticky="w", pady=2)
@@ -805,6 +1438,7 @@ class AutoSubGUI:
         self.footer.pack(side="bottom", fill="x")
         self.footer.pack_propagate(False)
         self._build_footer()
+        self.fetch_bili_seasons_async()
 
     def _configure_theme(self):
         ctk.set_widget_scaling(1.0)
@@ -875,7 +1509,7 @@ class AutoSubGUI:
         left = ctk.CTkFrame(self.footer, fg_color="transparent")
         left.pack(side="left", fill="y", padx=18, pady=14)
         self._button(left, "保存设置", self.save_settings).pack(side="left", padx=(0, 8))
-        self._button(left, "剪切广告", self.cut_ads_now).pack(side="left", padx=(0, 8))
+        self._button(left, "剪广告/敏感", self.cut_ads_now).pack(side="left", padx=(0, 8))
         self._button(left, "退出", self.root.destroy).pack(side="left")
 
         right = ctk.CTkFrame(self.footer, fg_color="transparent")
@@ -898,11 +1532,25 @@ class AutoSubGUI:
             border_color="#E5E5EA",
         )
         frame.pack(fill="both", expand=expand, pady=(0, 12))
-        ctk.CTkLabel(frame, text=title, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).pack(anchor="w", pady=(0, 8))
-        ctk.CTkFrame(frame, height=1, corner_radius=0, fg_color="#E5E5EA").pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(frame, text=title, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).pack(anchor="w", pady=(0, 6))
+        ctk.CTkFrame(frame, height=1, corner_radius=0, fg_color="#E5E5EA").pack(fill="x", pady=(0, 10))
         content = ctk.CTkFrame(frame, fg_color="transparent")
         content.pack(fill="both", expand=True)
         return content
+
+    def _field_grid(self, frame):
+        """Reserve the shared label/control columns used by every task-tab row."""
+        frame.grid_columnconfigure(0, minsize=FIELD_LABEL_MIN)
+        frame.grid_columnconfigure(1, minsize=FIELD_CONTROL_MIN)
+        frame.grid_columnconfigure(2, minsize=FIELD_LABEL_MIN, pad=FIELD_PAIR_GAP)
+        frame.grid_columnconfigure(3, minsize=FIELD_CONTROL_MIN)
+        frame.grid_columnconfigure(4, pad=10)
+        return frame
+
+    def _update_note_top_label(self, value=None):
+        top = int(round(_clamp_note_top(self.note_top_var.get())))
+        self.note_top_var.set(top)
+        self.note_top_value.configure(text=f"{top}%")
 
     def _checkbox(self, parent, text, variable):
         return ctk.CTkCheckBox(
@@ -1096,17 +1744,191 @@ class AutoSubGUI:
         entry.grid(row=r, column=1, padx=5)
         self._button(p, "选择...", c).grid(row=r, column=2)
 
-    def create_style_row(self, p, l1, v1, val1, l2, v2, val2, r):
-        ctk.CTkLabel(p, text=l1).grid(row=r, column=0, sticky="w")
-        var1 = tk.StringVar(value=str(self.settings.get(v1.replace("_var", ""), "")))
-        setattr(self, v1, var1)
-        if val1: self._combo(p, variable=var1, values=val1, width=240).grid(row=r, column=1, sticky="w", padx=5)
-        else: self._entry(p, textvariable=var1, width=240).grid(row=r, column=1, sticky="w", padx=5)
-        ctk.CTkLabel(p, text=l2).grid(row=r, column=2, sticky="w", padx=10)
-        var2 = tk.StringVar(value=str(self.settings.get(v2.replace("_var", ""), "")))
-        setattr(self, v2, var2)
-        if val2: self._combo(p, variable=var2, values=val2, width=240).grid(row=r, column=3, sticky="w", padx=5)
-        else: self._entry(p, textvariable=var2, width=240).grid(row=r, column=3, sticky="w", padx=5)
+    def create_style_row(self, p, l1, v1, val1, l2, v2, val2, r, w1=240, w2=240, m1=None, m2=None):
+        """One label/control pair on each half of a subtitle-style row."""
+        ctk.CTkLabel(p, text=l1).grid(row=r, column=0, sticky="w", pady=STYLE_ROW_PADY)
+        var1 = self._stored_choice_var(v1, val1, m1)
+        if val1: self._combo(p, variable=var1, values=val1, width=w1).grid(row=r, column=1, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        else: self._entry(p, textvariable=var1, width=w1).grid(row=r, column=1, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        ctk.CTkLabel(p, text=l2).grid(row=r, column=2, sticky="w", padx=10, pady=STYLE_ROW_PADY)
+        var2 = self._stored_choice_var(v2, val2, m2)
+        if val2: self._combo(p, variable=var2, values=val2, width=w2).grid(row=r, column=3, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        else: self._entry(p, textvariable=var2, width=w2).grid(row=r, column=3, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+
+    def _choice_map(self, key, values):
+        """Display label -> canonical value map for one dropdown's options."""
+        labels = CHOICE_LABELS.get(key, {})
+        return {labels.get(v, v): v for v in values}
+
+    def _stored_choice_var(self, var_name, values, mapping=None):
+        """StringVar seeded with the display label of the stored canonical value."""
+        key = var_name[:-4] if var_name.endswith("_var") else var_name
+        if mapping is None:
+            mapping = self._choice_map(key, values or [])
+        if mapping:
+            self.font_family_maps[var_name] = mapping
+        stored = str(self.settings.get(key, ""))
+        reverse = {v: k for k, v in mapping.items()}
+        display = reverse.get(stored) or mapping.get(stored) or stored
+        if not display and values:
+            display = values[0]
+        var = tk.StringVar(value=display)
+        setattr(self, var_name, var)
+        return var
+
+    def _choice_value(self, var_name):
+        """Canonical value behind a dropdown's current display label."""
+        return self._resolve_choice(var_name, getattr(self, var_name).get())
+
+    def _resolve_choice(self, var_name, value):
+        """Canonical value for a dropdown label; canonical values pass through."""
+        return self.font_family_maps.get(var_name, {}).get(value, value)
+
+    def _choice_combo(self, parent, key, values, readonly=True, **kwargs):
+        """Dropdown showing Chinese labels while the var keeps canonical values."""
+        var = self._stored_choice_var(key + "_var", values)
+        combo = self._combo(
+            parent,
+            variable=var,
+            values=list(self.font_family_maps[key + "_var"]),
+            state="readonly" if readonly else "normal",
+            **kwargs,
+        )
+        return combo
+
+    def _update_bg_opacity_label(self, value):
+        opacity = int(round(float(value)))
+        self.bg_opacity_var.set(opacity)
+        self.bg_opacity_value.configure(text=f"{opacity}%")
+
+    def _style_preview_options(self):
+        """Current style settings, in the shape subtitle_preview_plan expects."""
+        return {
+            "mode": self._choice_value("layout_var"),
+            "main_lang": self._choice_value("main_lang_var"),
+            "cn_font": self._font_family("cn_font_var"),
+            "en_font": self._font_family("en_font_var"),
+            "cn_size": self.cn_size_var.get(),
+            "en_size": self.en_size_var.get(),
+            "cn_color": self._choice_value("cn_color_var"),
+            "en_color": self._choice_value("en_color_var"),
+            "bg_box": self.bg_box_var.get(),
+            "bg_opacity": self.bg_opacity_var.get(),
+            "bg_color": self._choice_value("bg_color_var"),
+        }
+
+    def _font_family(self, var_name):
+        """Canonical family behind a font dropdown's current label."""
+        return self._choice_value(var_name)
+
+    def _watch_style_preview(self):
+        self._preview_refresh_pending = False
+        for name in ("layout_var", "main_lang_var", "cn_font_var", "cn_size_var",
+                     "cn_color_var", "en_font_var", "en_size_var", "en_color_var",
+                     "bg_box_var", "bg_opacity_var", "bg_color_var"):
+            getattr(self, name).trace_add("write", self._on_style_setting_change)
+
+    def _on_style_setting_change(self, *_args):
+        """Coalesce bursts such as slider drags into one redraw per idle pass."""
+        if self._preview_refresh_pending:
+            return
+        self._preview_refresh_pending = True
+        self.root.after_idle(self._run_preview_refresh)
+
+    def _run_preview_refresh(self):
+        self._preview_refresh_pending = False
+        self._refresh_style_preview()
+
+    def _refresh_style_preview(self):
+        canvas = getattr(self, "style_preview_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        plan = subtitle_preview_plan(PREVIEW_WIDTH, PREVIEW_HEIGHT, self._style_preview_options())
+        canvas.delete("all")
+        self._draw_preview_backdrop(canvas, plan)
+        if plan is None:
+            canvas.create_text(
+                PREVIEW_WIDTH / 2, PREVIEW_HEIGHT / 2,
+                text="预览不可用", fill="#8E8E93", font=self.ui_font,
+            )
+            return
+
+        for line in plan["lines"]:
+            # Negative sizes are pixels, matching the ASS font size unit.
+            font = (line["font"], -max(int(round(line["size"])), 1), "bold")
+            # ASS draws a black outline around every glyph; fake it so the
+            # preview keeps the same contrast against a bright frame.
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                canvas.create_text(
+                    plan["center_x"] + dx, line["center_y"] + dy, text=line["text"],
+                    font=font, fill="#000000", anchor="center",
+                )
+            canvas.create_text(
+                plan["center_x"], line["center_y"], text=line["text"],
+                font=font, fill=rgb_to_hex(line["color"]), anchor="center",
+            )
+
+    def _draw_preview_backdrop(self, canvas, plan):
+        """Paint an interview frame, compositing the subtitle box with real alpha."""
+        base = self._preview_backdrop_image(self.preview_backdrop_var.get())
+        if base is None:
+            steps = 24
+            for index in range(steps):
+                color = mix_colors(
+                    PREVIEW_BACKDROP_TOP, PREVIEW_BACKDROP_BOTTOM, index / (steps - 1)
+                )
+                top = PREVIEW_HEIGHT * index // steps
+                bottom = PREVIEW_HEIGHT * (index + 1) // steps + 1
+                canvas.create_rectangle(
+                    0, top, PREVIEW_WIDTH, bottom, width=0, fill=rgb_to_hex(color)
+                )
+            if plan and plan["box"]:
+                left, top, right, bottom = plan["box"]
+                backdrop = mix_colors(
+                    PREVIEW_BACKDROP_TOP, PREVIEW_BACKDROP_BOTTOM,
+                    ((top + bottom) / 2.0) / PREVIEW_HEIGHT,
+                )
+                canvas.create_rectangle(
+                    left, top, right, bottom, width=0,
+                    fill=rgb_to_hex(mix_colors(backdrop, plan["box_color"], plan["box_opacity"])),
+                )
+            return
+
+        frame = base.convert("RGBA")
+        if plan and plan["box"]:
+            overlay = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+            ImageDraw.Draw(overlay).rectangle(
+                plan["box"],
+                fill=(*plan["box_color"], int(round(plan["box_opacity"] * 255))),
+            )
+            frame = Image.alpha_composite(frame, overlay)
+        # Kept alive on self: Tk drops the image once the reference goes away.
+        self._preview_photo = ImageTk.PhotoImage(frame.convert("RGB"), master=canvas)
+        canvas.create_image(0, 0, anchor="nw", image=self._preview_photo)
+
+    def _preview_backdrop_image(self, mode):
+        cache = getattr(self, "_preview_backdrop_cache", None)
+        if cache is None:
+            cache = self._preview_backdrop_cache = {}
+        if mode not in cache:
+            path = os.path.join(
+                CURRENT_DIR, PREVIEW_BACKDROPS.get(mode, PREVIEW_BACKDROPS["dark"])
+            )
+            try:
+                cache[mode] = Image.open(path).convert("RGB").resize(
+                    (PREVIEW_WIDTH, PREVIEW_HEIGHT), Image.LANCZOS
+                )
+            except Exception:
+                cache[mode] = None
+        return cache[mode]
+
+    def _on_preview_backdrop_change(self, label):
+        mode = next(
+            (key for key, text in PREVIEW_BACKDROP_LABELS.items() if text == label),
+            "dark",
+        )
+        self.preview_backdrop_var.set(mode)
+        self._refresh_style_preview()
 
     def _pipeline_stage_flags(self):
         """Return CLI flags for stages disabled in the GUI."""
@@ -1346,6 +2168,41 @@ class AutoSubGUI:
         else:
             self._prev_model = selected
 
+    def _selected_bili_season(self):
+        """None means bili_upload.py picks (or creates) the 合集 itself."""
+        value = self.bili_season_var.get().strip()
+        if not value or value == BILI_SEASON_AUTO:
+            return None
+        return value
+
+    def fetch_bili_seasons_async(self):
+        """Fill the 合集 dropdown from the B站 account without blocking startup."""
+        def _worker():
+            try:
+                from autosub import BILI_PYTHON, BILI_SCRIPT
+                if not (os.path.exists(BILI_SCRIPT) and os.path.exists(BILI_PYTHON)):
+                    return
+                proc = subprocess.run(
+                    [BILI_PYTHON, "-u", BILI_SCRIPT, "--list-seasons"],
+                    capture_output=True, text=True, timeout=90,
+                )
+                names = []
+                for line in (proc.stdout or "").splitlines():
+                    match = re.search(r"ep=\d+\s+(.+)$", line.strip())
+                    if match and match.group(1).strip():
+                        names.append(match.group(1).strip())
+                if not names:
+                    self.root.after(0, lambda: self.log(
+                        "⚠️ 未读取到B站合集列表，合集栏可手动输入名称"))
+                    return
+                values = [BILI_SEASON_AUTO] + names
+                self.root.after(0, lambda: self.bili_season_combo.configure(values=values))
+                if self.bili_season_var.get().strip() not in values:
+                    self.root.after(0, lambda: self.bili_season_var.set(BILI_SEASON_AUTO))
+            except Exception as exc:
+                self.root.after(0, lambda: self.log(f"⚠️ 读取B站合集列表失败: {exc}"))
+        threading.Thread(target=_worker, daemon=True).start()
+
     def fetch_models_async(self, v_name):
         try:
             from llm_utils import LLMProvider, LLMClient
@@ -1532,34 +2389,46 @@ class AutoSubGUI:
             except Exception: pass
         self._upload_abort.clear()
 
-        # Robust Mapping for Localized Values
-        trans_mode_map = {"平衡模式 (Balanced)": "balanced", "意译模式 (Paraphrase)": "paraphrase", "balanced": "balanced", "paraphrase": "paraphrase"}
-        style_map = {"智能检测 (Auto)": "auto", "普通 (Casual)": "casual", "正式 (Formal)": "formal", "犀利 (Edgy)": "edgy", "auto": "auto", "casual": "casual", "formal": "formal", "edgy": "edgy"}
-        
-        t_mode = trans_mode_map.get(self.trans_mode_var.get(), "balanced")
-        s_style = style_map.get(self.style_var.get(), "auto")
+        # Dropdowns display Chinese labels; the pipeline needs canonical values.
+        t_mode = self._choice_value("trans_mode_var")
+        s_style = self._choice_value("style_var")
 
         py_exe = sys.executable
         venv_py = os.path.join(CURRENT_DIR, ".venv", "bin", "python" if sys.platform != "win32" else "python.exe")
         if os.path.exists(venv_py):
             py_exe = venv_py
         cmd = [py_exe, AUTOSUB_SCRIPT, v, "--headless"]
-        cmd.extend(["--model", self.whisper_var.get(), "--llm-model", self.llm_model_var.get()])
+        cmd.extend([
+            "--model",
+            transcription_model_value(self.whisper_var.get()),
+            "--llm-model",
+            self.llm_model_var.get(),
+        ])
         cmd.extend(self._pipeline_stage_flags())
         v_id_str = self.vendor_map.get(self.vendor_var.get(), "")
         if v_id_str:
             cmd.extend(["--llm-provider", v_id_str])
         
-        cmd.extend(["--style", s_style, "--trans-mode", t_mode, "--quality", self.quality_var.get()])
-        cmd.extend(["--layout", self.layout_var.get(), "--main-lang", self.main_lang_var.get()])
-        cmd.extend(["--cn-font", self.cn_font_var.get(), "--en-font", self.en_font_var.get()])
-        cmd.extend(["--ja-font", self.jp_font_var.get()])
+        cmd.extend(["--style", s_style, "--trans-mode", t_mode, "--quality", self._choice_value("quality_var")])
+        cmd.extend(["--layout", self._choice_value("layout_var"), "--main-lang", self._choice_value("main_lang_var")])
+        cmd.extend([
+            "--cn-font", self._font_family("cn_font_var"),
+            "--en-font", self._font_family("en_font_var"),
+        ])
+        cmd.extend(["--ja-font", self._font_family("jp_font_var")])
         cmd.extend(["--cn-size", self.cn_size_var.get(), "--en-size", self.en_size_var.get()])
         cmd.extend(["--ja-size", self.jp_size_var.get()])
         if not self.bg_box_var.get(): cmd.append("--no-bg-box")
-        if self.quick_var.get(): cmd.append("--quick")
+        cmd.extend(["--bg-opacity", str(int(round(self.bg_opacity_var.get())))])
+        cmd.extend(["--bg-color", self._choice_value("bg_color_var")])
+        quick_var = getattr(self, "quick_var", None)
+        if quick_var is not None and quick_var.get(): cmd.append("--quick")
         if self.multilang_var.get(): cmd.append("--multilang")
-        c_val = self.cookies_var.get().strip()
+        notes_level = self._choice_value("notes_level_var")
+        if notes_level not in NOTES_LEVELS:
+            notes_level = NOTES_LEVEL_DEFAULT
+        cmd.extend(["--notes-level", notes_level, "--note-top", str(int(round(_clamp_note_top(self.note_top_var.get()))))])
+        c_val = self._choice_value("cookies_var").strip()
         if c_val:
             cmd.extend(["--cookies", c_val])
         if self.output_dir_var.get(): cmd.extend(["--output-dir", self.output_dir_var.get()])
@@ -1709,38 +2578,43 @@ class AutoSubGUI:
                 except Exception as log_error:
                     self.root.after(0, self.log, f"⚠️ 无法写入上传日志: {log_error}")
 
-                # Cut ads before building upload jobs. BI/WX must not publish the
-                # full version when the user asked for the ad-cut version.
+                # Cut ads / political-sensitive segments before building upload jobs.
+                # BI/WX must not publish the raw version when the user requested filtered output.
                 ad_removal_ok = True
-                if getattr(self, "remove_ads_var", None) and self.remove_ads_var.get() and sync_dir:
-                    _persist("📱 主流程完成，开始剪除广告片段...")
-                    _ra_script = os.path.join(CURRENT_DIR, "remove_ads.py")
-                    _ra_model = self.llm_model_var.get() or "glm-5.2"
-                    _ra_prov = self.vendor_map.get(self.vendor_var.get(), "")
-                    _ra_cmd = [py_exe, _ra_script, sync_dir, "--model", _ra_model]
-                    if _ra_prov:
-                        _ra_cmd += ["--provider", _ra_prov]
-                    _ra_cmd += [
-                        "--detector", self.ad_detector_var.get(),
-                        "--cut-mode", self.ad_cut_mode_var.get(),
-                    ]
+                _want_ads = bool(getattr(self, "remove_ads_var", None) and self.remove_ads_var.get())
+                _want_sens = bool(getattr(self, "remove_sensitive_var", None) and self.remove_sensitive_var.get())
+                if (_want_ads or _want_sens) and sync_dir:
+                    _label_parts = []
+                    if _want_ads:
+                        _label_parts.append("广告")
+                    if _want_sens:
+                        _label_parts.append("政治敏感")
+                    _persist(f"📱 主流程完成，开始剪除{' + '.join(_label_parts)}片段...")
+                    _ra_cmd = self._build_remove_ads_cmd(
+                        sync_dir,
+                        py_exe=py_exe,
+                        remove_ads=_want_ads,
+                        remove_sensitive=_want_sens,
+                        sensitivity=(self.sensitive_level_var.get() if getattr(self, "sensitive_level_var", None) else "strict"),
+                        cut_mode=self.ad_cut_mode_var.get(),
+                    )
                     _ra_proc = None
                     try:
                         _ra_proc = subprocess.Popen(_ra_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1)
                         self._register_process(_ra_proc)
                         if _ra_proc.stdout:
                             for _ra_line in _ra_proc.stdout:
-                                _persist(f"📱 [Ads] {_ra_line.strip()}")
+                                _persist(f"📱 [CleanCut] {_ra_line.strip()}")
                         _ra_proc.wait()
                         ad_removal_ok = _ra_proc.returncode == 0
                     except Exception as _ra_e:
                         ad_removal_ok = False
-                        _persist(f"❌ 广告剪除异常: {_ra_e}")
+                        _persist(f"❌ 内容剪除异常: {_ra_e}")
                     finally:
                         if _ra_proc is not None:
                             self._unregister_process(_ra_proc)
                     if not ad_removal_ok:
-                        _persist("⚠️ 广告剪除失败，Bilibili/微信上传已停止；Google Drive 仍同步完整版。")
+                        _persist("⚠️ 内容剪除失败，Bilibili/微信上传已停止；Google Drive 仍同步完整版。")
 
                 upload_results = {}
                 upload_threads = []
@@ -1962,7 +2836,7 @@ class AutoSubGUI:
                             tid=bili_tid,
                             category_name=bili_category,
                             tags=self.bili_tags_var.get().strip() or None,
-                            season=self.bili_season_var.get().strip() or None,
+                            season=self._selected_bili_season(),
                             title=bili_metadata["title"],
                             desc=bili_metadata["desc"],
                             cover_title=bili_metadata["cover_title"],
@@ -2122,41 +2996,382 @@ class AutoSubGUI:
         self.is_paused = False
 
 
+    @staticmethod
+    def _format_cut_time(seconds):
+        try:
+            s = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            s = 0.0
+        h = int(s // 3600)
+        m = int((s % 3600) // 60)
+        rem = s - h * 3600 - m * 60
+        if h > 0:
+            return f"{h:d}:{m:02d}:{rem:05.2f}"
+        return f"{m:02d}:{rem:05.2f}"
+
+    @staticmethod
+    def _parse_cut_time(raw_text):
+        text = str(raw_text or "").strip().replace(",", ".")
+        if not text:
+            return None
+        parts = text.split(":")
+        try:
+            if len(parts) == 1:
+                return max(0.0, float(parts[0]))
+            if len(parts) == 2:
+                return max(0.0, int(parts[0]) * 60 + float(parts[1]))
+            if len(parts) == 3:
+                return max(0.0, int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]))
+        except ValueError:
+            return None
+        return None
+
+    def _resolve_cut_python(self):
+        py_exe = sys.executable
+        venv_py = os.path.join(CURRENT_DIR, ".venv", "bin", "python" if sys.platform != "win32" else "python.exe")
+        if os.path.exists(venv_py):
+            py_exe = venv_py
+        return py_exe
+
+    def _build_remove_ads_cmd(
+        self,
+        target,
+        *,
+        py_exe=None,
+        remove_ads=True,
+        remove_sensitive=False,
+        sensitivity="strict",
+        cut_mode=None,
+        segments_json=None,
+        detect_only=False,
+        redetect=False,
+    ):
+        script = os.path.join(CURRENT_DIR, "remove_ads.py")
+        model = self.llm_model_var.get() or "glm-5.2"
+        provider_id = self.vendor_map.get(self.vendor_var.get(), "")
+        eff_py = py_exe or self._resolve_cut_python()
+        eff_cut_mode = self._resolve_choice("ad_cut_mode_var", cut_mode or self.ad_cut_mode_var.get())
+        cmd = [eff_py, script, target, "--model", model]
+        if provider_id:
+            cmd += ["--provider", provider_id]
+        cmd += [
+            "--detector", self._resolve_choice("ad_detector_var", self.ad_detector_var.get()),
+            "--cut-mode", eff_cut_mode,
+        ]
+        if not remove_ads:
+            cmd.append("--no-ads")
+        if remove_sensitive:
+            cmd += [
+                "--remove-sensitive",
+                "--sensitivity",
+                self._resolve_choice("sensitive_level_var", sensitivity or "strict"),
+            ]
+        if segments_json:
+            cmd += ["--segments-json", segments_json]
+        if detect_only:
+            cmd.append("--detect-only")
+        if redetect:
+            cmd.append("--redetect")
+        return cmd
+
+    def _find_project_cut_json(self, target):
+        try:
+            import remove_ads as ra
+            srt = ra.find_main_srt(target) if os.path.isdir(target) else target
+            if srt:
+                c_json = ra.cut_json_path_for(target if os.path.isdir(target) else os.path.dirname(target), srt)
+                a_json = ra.ad_json_path_for(target if os.path.isdir(target) else os.path.dirname(target), srt)
+                if os.path.isfile(c_json):
+                    return c_json, c_json
+                if os.path.isfile(a_json):
+                    return c_json, a_json
+                return c_json, None
+        except Exception:
+            pass
+        fallback = os.path.join(target if os.path.isdir(target) else os.path.dirname(target), "cut_segments.json")
+        return fallback, (fallback if os.path.isfile(fallback) else None)
+
     def cut_ads_now(self):
-        """Standalone button: run ad-removal on the project dir from the input field."""
+        """Standalone button: open interactive review modal for ad & political-sensitive cuts."""
         v = self.input_var.get().strip()
         if not v:
             return messagebox.showwarning("警告", "请在输入源填入项目目录或已完成视频的文件路径")
         if v.startswith("http"):
-            return messagebox.showwarning("警告", "剪切广告需要本地项目目录。请先处理视频，再对已完成的项目剪切广告。")
+            return messagebox.showwarning("警告", "剪除广告与政治敏感内容需要本地项目目录。请先处理视频，再对已完成的项目执行。")
         target = v if os.path.isdir(v) else os.path.dirname(v)
         if not target or not os.path.isdir(target):
             return messagebox.showwarning("警告", f"找不到项目目录: {target}")
-        self.run_remove_ads(target)
+        self._open_content_cut_dialog(target)
 
-    def run_remove_ads(self, target):
+    def _open_content_cut_dialog(self, target):
+        """Interactive modal to AI-scan, toggle, edit boundaries, and cut ads / political-sensitive spans."""
+        cut_json_out, existing_json = self._find_project_cut_json(target)
+        segments_state = []
+        if existing_json and os.path.isfile(existing_json):
+            try:
+                with open(existing_json, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, list):
+                    for idx, seg in enumerate(loaded, 1):
+                        if not isinstance(seg, dict):
+                            continue
+                        item = dict(seg)
+                        item.setdefault("id", f"cut_{idx:02d}")
+                        item.setdefault("kind", "ad")
+                        item.setdefault("enabled", True)
+                        item.setdefault("detector", "llm")
+                        segments_state.append(item)
+            except Exception:
+                pass
+
+        win = ctk.CTkToplevel(self.root)
+        win.title(f"广告与政治敏感内容审核 - {os.path.basename(target)}")
+        win.geometry("920x620")
+        win.transient(self.root)
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+
+        default_ads = bool(self.remove_ads_var.get())
+        default_sens = bool(self.remove_sensitive_var.get())
+        if not default_ads and not default_sens:
+            default_ads, default_sens = True, True
+        want_ads = tk.BooleanVar(value=default_ads)
+        want_sens = tk.BooleanVar(value=default_sens)
+        sens_lvl = tk.StringVar(value=self.sensitive_level_var.get() or "严格")
+        cut_mode = tk.StringVar(value=self.ad_cut_mode_var.get() or "自动")
+
+        top = ctk.CTkFrame(win, fg_color="#FFFFFF", corner_radius=8)
+        top.pack(fill="x", padx=14, pady=(12, 8))
+
+        self._checkbox(top, "广告", want_ads).pack(side="left", padx=(10, 8), pady=8)
+        self._checkbox(top, "政治敏感", want_sens).pack(side="left", padx=8, pady=8)
+        ctk.CTkLabel(top, text="标准:").pack(side="left", padx=(10, 4))
+        self._combo(top, variable=sens_lvl, values=list(self.font_family_maps.get("sensitive_level_var", {})) or ["严格", "平衡", "宽松"], state="readonly", width=105).pack(side="left", padx=4)
+        ctk.CTkLabel(top, text="剪切:").pack(side="left", padx=(10, 4))
+        self._combo(top, variable=cut_mode, values=list(self.font_family_maps.get("ad_cut_mode_var", {})) or ["自动", "精确剪切", "重编码", "旧版"], state="readonly", width=110).pack(side="left", padx=4)
+
+        summary_var = tk.StringVar(value="")
+        row_bindings = []
+
+        list_frame = ctk.CTkScrollableFrame(win, fg_color="#F8F9FA", corner_radius=8)
+        list_frame.pack(fill="both", expand=True, padx=14, pady=6)
+
+        def _sync_from_widgets():
+            for item, en_var, kind_var, s_var, e_var in row_bindings:
+                item["enabled"] = bool(en_var.get())
+                item["kind"] = kind_var.get()
+                ps = self._parse_cut_time(s_var.get())
+                pe = self._parse_cut_time(e_var.get())
+                if ps is not None:
+                    item["start_time"] = ps
+                if pe is not None:
+                    item["end_time"] = pe
+
+        def _update_summary(*_):
+            _sync_from_widgets()
+            enabled_items = [x for x in segments_state if x.get("enabled", True)]
+            ad_n = sum(1 for x in enabled_items if x.get("kind") != "political_sensitive")
+            se_n = sum(1 for x in enabled_items if x.get("kind") == "political_sensitive")
+            tot_s = sum(max(0.0, float(x.get("end_time", 0)) - float(x.get("start_time", 0))) for x in enabled_items)
+            summary_var.set(f"共 {len(segments_state)} 段 · 已勾选 {len(enabled_items)} 段（广告 {ad_n} / 政治敏感 {se_n}）· 预计剪除 {self._format_cut_time(tot_s)}")
+
+        def _render_rows():
+            row_bindings.clear()
+            for child in list_frame.winfo_children():
+                child.destroy()
+            if not segments_state:
+                ctk.CTkLabel(
+                    list_frame,
+                    text="暂无候选片段。点击右上角「AI 扫描」自动检测广告与政治敏感内容，或手动添加片段。",
+                    text_color="#6E6E73",
+                ).pack(pady=36)
+                _update_summary()
+                return
+
+            for idx, item in enumerate(segments_state):
+                card = ctk.CTkFrame(list_frame, fg_color="#FFFFFF", corner_radius=8, border_width=1, border_color="#E5E5EA")
+                card.pack(fill="x", padx=6, pady=4)
+
+                en_var = tk.BooleanVar(value=bool(item.get("enabled", True)))
+                kind_var = tk.StringVar(value=str(item.get("kind") or "ad"))
+                s_var = tk.StringVar(value=self._format_cut_time(item.get("start_time", item.get("start", 0))))
+                e_var = tk.StringVar(value=self._format_cut_time(item.get("end_time", item.get("end", 0))))
+                en_var.trace_add("write", _update_summary)
+                kind_var.trace_add("write", _update_summary)
+
+                head = ctk.CTkFrame(card, fg_color="transparent")
+                head.pack(fill="x", padx=8, pady=(6, 2))
+                self._checkbox(head, "", en_var).pack(side="left", padx=(0, 4))
+                self._combo(head, variable=kind_var, values=["ad", "political_sensitive"], state="readonly", width=135).pack(side="left", padx=4)
+                ctk.CTkLabel(head, text="起:", text_color="#6E6E73").pack(side="left", padx=(6, 2))
+                s_entry = self._entry(head, textvariable=s_var, width=84)
+                s_entry.pack(side="left", padx=2)
+                s_entry.bind("<FocusOut>", lambda _e: _update_summary())
+                ctk.CTkLabel(head, text="止:", text_color="#6E6E73").pack(side="left", padx=(6, 2))
+                e_entry = self._entry(head, textvariable=e_var, width=84)
+                e_entry.pack(side="left", padx=2)
+                e_entry.bind("<FocusOut>", lambda _e: _update_summary())
+
+                reason_txt = str(item.get("reason") or "").strip()
+                det_txt = str(item.get("detector") or "llm")
+                ctk.CTkLabel(head, text=f"[{det_txt}] {reason_txt}", text_color="#1D1D1F").pack(side="left", padx=10, fill="x", expand=True)
+
+                def _delete_row(i=idx):
+                    _sync_from_widgets()
+                    segments_state.pop(i)
+                    _render_rows()
+
+                self._button(head, "删除", _delete_row, width=56).pack(side="right", padx=2)
+
+                quote_txt = str(item.get("quote") or "").strip()
+                if quote_txt:
+                    ctk.CTkLabel(
+                        card,
+                        text=f"原文: {quote_txt}",
+                        text_color="#6E6E73",
+                        anchor="w",
+                        justify="left",
+                        wraplength=820,
+                    ).pack(fill="x", padx=38, pady=(0, 6))
+
+                row_bindings.append((item, en_var, kind_var, s_var, e_var))
+            _update_summary()
+
+        def _add_manual():
+            _sync_from_widgets()
+            segments_state.append({
+                "id": f"cut_{len(segments_state) + 1:02d}",
+                "kind": "political_sensitive" if want_sens.get() else "ad",
+                "enabled": True,
+                "detector": "manual",
+                "start_time": 0.0,
+                "end_time": 10.0,
+                "reason": "人工手动添加屏蔽区间",
+                "quote": "",
+            })
+            _render_rows()
+
+        scan_btn_ref = {}
+
+        def _run_scan():
+            if not want_ads.get() and not want_sens.get():
+                messagebox.showwarning("提示", "请至少勾选「广告」或「政治敏感」之一", parent=win)
+                return
+            scan_btn_ref["btn"].configure(state="disabled", text="AI 扫描中...")
+            summary_var.set("正在调用 AI 全片扫描，请稍候...")
+            cmd = self._build_remove_ads_cmd(
+                target,
+                remove_ads=want_ads.get(),
+                remove_sensitive=want_sens.get(),
+                sensitivity=sens_lvl.get(),
+                cut_mode=cut_mode.get(),
+                detect_only=True,
+                redetect=True,
+            )
+
+            def _worker():
+                err_msg = ""
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+                    if proc.returncode != 0:
+                        err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}")[-300:]
+                except Exception as exc:
+                    err_msg = str(exc)
+
+                def _finish():
+                    if not win.winfo_exists():
+                        return
+                    scan_btn_ref["btn"].configure(state="normal", text="AI 扫描")
+                    if err_msg:
+                        summary_var.set(f"扫描失败: {err_msg}")
+                        messagebox.showerror("扫描失败", err_msg, parent=win)
+                        return
+                    _, new_json = self._find_project_cut_json(target)
+                    segments_state.clear()
+                    if new_json and os.path.isfile(new_json):
+                        with open(new_json, "r", encoding="utf-8") as f:
+                            loaded = json.load(f)
+                        if isinstance(loaded, list):
+                            for idx, seg in enumerate(loaded, 1):
+                                if isinstance(seg, dict):
+                                    it = dict(seg)
+                                    it.setdefault("id", f"cut_{idx:02d}")
+                                    it.setdefault("kind", "ad")
+                                    it.setdefault("enabled", True)
+                                    segments_state.append(it)
+                    _render_rows()
+
+                self.root.after(0, _finish)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _confirm_cut():
+            _sync_from_widgets()
+            enabled_items = [x for x in segments_state if x.get("enabled", True)]
+            if not enabled_items:
+                messagebox.showwarning("提示", "当前没有勾选任何要剪除的片段", parent=win)
+                return
+            os.makedirs(os.path.dirname(cut_json_out), exist_ok=True)
+            with open(cut_json_out, "w", encoding="utf-8") as f:
+                json.dump(segments_state, f, ensure_ascii=False, indent=2)
+            self.ad_cut_mode_var.set(cut_mode.get())
+            self.sensitive_level_var.set(sens_lvl.get())
+            win.destroy()
+            self.run_remove_ads(
+                target,
+                segments_json=cut_json_out,
+                cut_mode=cut_mode.get(),
+                remove_ads=want_ads.get(),
+                remove_sensitive=want_sens.get(),
+                sensitivity=sens_lvl.get(),
+            )
+
+        scan_btn = self._button(top, "AI 扫描", _run_scan, primary=True, width=96)
+        scan_btn.pack(side="right", padx=8, pady=6)
+        scan_btn_ref["btn"] = scan_btn
+        self._button(top, "+ 手动添加", _add_manual, width=96).pack(side="right", padx=4, pady=6)
+
+        foot = ctk.CTkFrame(win, fg_color="#FFFFFF", corner_radius=8)
+        foot.pack(fill="x", padx=14, pady=(6, 12))
+        ctk.CTkLabel(foot, textvariable=summary_var, text_color="#1D1D1F").pack(side="left", padx=12, pady=10)
+        self._button(foot, "确认剪除（输出到 noads/）", _confirm_cut, primary=True, width=190).pack(side="right", padx=10, pady=8)
+        self._button(foot, "取消", win.destroy, width=80).pack(side="right", padx=4, pady=8)
+
+        _render_rows()
+
+    def run_remove_ads(
+        self,
+        target,
+        *,
+        segments_json=None,
+        cut_mode=None,
+        remove_ads=None,
+        remove_sensitive=None,
+        sensitivity=None,
+    ):
         """Launch remove_ads.py in a background thread, streaming logs to tab3."""
         try:
             self.notebook.select(self.tab3)
         except Exception:
             pass
         self._reset_progress()
-        self.status_label.configure(text="📺 正在识别并剪除广告片段...")
+        self.status_label.configure(text="📺 正在识别并剪除指定片段...")
         self.log_text.configure(state="normal"); self.log_text.delete(1.0, tk.END); self.log_text.configure(state="disabled")
-        py_exe = sys.executable
-        venv_py = os.path.join(CURRENT_DIR, ".venv", "bin", "python" if sys.platform != "win32" else "python.exe")
-        if os.path.exists(venv_py):
-            py_exe = venv_py
-        script = os.path.join(CURRENT_DIR, "remove_ads.py")
-        model = self.llm_model_var.get() or "glm-5.2"
-        provider_id = self.vendor_map.get(self.vendor_var.get(), "")
-        cmd = [py_exe, script, target, "--model", model]
-        if provider_id:
-            cmd += ["--provider", provider_id]
-        cmd += [
-            "--detector", self.ad_detector_var.get(),
-            "--cut-mode", self.ad_cut_mode_var.get(),
-        ]
+        eff_ads = self.remove_ads_var.get() if remove_ads is None else bool(remove_ads)
+        eff_sens = self.remove_sensitive_var.get() if remove_sensitive is None else bool(remove_sensitive)
+        if not eff_ads and not eff_sens:
+            eff_ads = True
+        eff_lvl = sensitivity or (self.sensitive_level_var.get() if getattr(self, "sensitive_level_var", None) else "strict")
+        cmd = self._build_remove_ads_cmd(
+            target,
+            remove_ads=eff_ads,
+            remove_sensitive=eff_sens,
+            sensitivity=eff_lvl,
+            cut_mode=cut_mode or self.ad_cut_mode_var.get(),
+            segments_json=segments_json,
+        )
         print(f"📺 [GUI] Launching remove_ads: {' '.join(cmd)}")
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
@@ -2173,11 +3388,11 @@ class AutoSubGUI:
                     self.root.after(0, self.log, line.strip())
             ret = proc.wait()
             if ret == 0:
-                self.root.after(0, lambda: self.status_label.configure(text="✅ 广告剪除完成"))
+                self.root.after(0, lambda: self.status_label.configure(text="✅ 净版剪除完成"))
             else:
-                self.root.after(0, lambda: self.status_label.configure(text="❌ 广告剪除失败"))
+                self.root.after(0, lambda: self.status_label.configure(text="❌ 净版剪除失败"))
         except Exception as e:
-            self.root.after(0, lambda: self.log(f"❌ 广告剪除异常: {e}"))
+            self.root.after(0, lambda: self.log(f"❌ 净版剪除异常: {e}"))
         finally:
             if proc is not None:
                 self._unregister_process(proc)
@@ -2193,25 +3408,32 @@ class AutoSubGUI:
             "vendor": self.vendor_var.get(),
             "llm_vendor": self.vendor_var.get(),
             "llm_model": self.llm_model_var.get(),
-            "trans_mode": self.trans_mode_var.get(),
-            "quality": self.quality_var.get(),
-            "layout": self.layout_var.get(),
-            "main_lang": self.main_lang_var.get(),
-            "cn_font": self.cn_font_var.get(),
-            "jp_font": self.jp_font_var.get(),
+            "model": transcription_model_value(self.whisper_var.get()),
+            "trans_mode": self._choice_value("trans_mode_var"),
+            "quality": self._choice_value("quality_var"),
+            "layout": self._choice_value("layout_var"),
+            "main_lang": self._choice_value("main_lang_var"),
+            "cn_font": self._font_family("cn_font_var"),
+            "jp_font": self._font_family("jp_font_var"),
             "jp_size": self.jp_size_var.get(),
-            "en_font": self.en_font_var.get(),
+            "en_font": self._font_family("en_font_var"),
             "cn_size": self.cn_size_var.get(),
             "en_size": self.en_size_var.get(),
-            "cn_color": self.cn_color_var.get(),
-            "en_color": self.en_color_var.get(),
+            "cn_color": self._choice_value("cn_color_var"),
+            "en_color": self._choice_value("en_color_var"),
             "bg_box": self.bg_box_var.get(),
+            "bg_opacity": int(round(self.bg_opacity_var.get())),
+            "bg_color": self._choice_value("bg_color_var"),
+            "preview_backdrop": self.preview_backdrop_var.get(),
             "api_key": self.api_key_var.get(),
-            "quick": self.quick_var.get(),
             "multilang": self.multilang_var.get(),
             "remove_ads": self.remove_ads_var.get(),
-            "ad_detector": self.ad_detector_var.get(),
-            "ad_cut_mode": self.ad_cut_mode_var.get(),
+            "remove_sensitive": self.remove_sensitive_var.get(),
+            "sensitive_level": self._choice_value("sensitive_level_var"),
+            "ad_detector": self._choice_value("ad_detector_var"),
+            "ad_cut_mode": self._choice_value("ad_cut_mode_var"),
+            "notes_level": self._choice_value("notes_level_var"),
+            "note_top": int(round(_clamp_note_top(self.note_top_var.get()))),
             "sync_gdrive": self.sync_gdrive_var.get(),
             "gdrive_enabled": self.gdrive_enabled_var.get(),
             "transcription_enabled": self.transcription_enabled_var.get(),

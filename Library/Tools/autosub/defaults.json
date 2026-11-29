@@ -13,5 +13,7 @@
     "en_size": "36",
     "cn_color": "Gold",
     "en_color": "White",
-    "bg_box": true
+    "bg_box": true,
+  "bg_opacity": 81,
+  "bg_color": "Black"
 }
