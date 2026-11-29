@@ -18,6 +18,7 @@ import os
 import sys
 import re
 import json
+import functools
 import argparse
 import subprocess
 import tempfile
@@ -38,7 +39,7 @@ sys.path.append(os.path.join(TOOLS_DIR, "common"))
 
 from llm_utils import LLMClient, LLMProvider  # noqa: E402
 import srt_utils  # noqa: E402
-from smart_translate import detect_ad_segments  # noqa: E402
+from smart_translate import detect_ad_segments, detect_sensitive_segments  # noqa: E402
 
 try:
     from dotenv import load_dotenv
@@ -329,6 +330,100 @@ def refine_boundaries_with_vad(merged, media_path, search_window=15.0):
         else:
             final.append((s, e))
     return final
+
+
+def _snap_dialogue_safe_spans(spans, blocks, max_pad=0.25):
+    """Tightly snap sensitive/manual dialogue cut spans without blanket padding.
+
+    Caps extension into adjacent non-cut gaps at *max_pad* (midpoint-safe) so
+    neighboring clean words are never swallowed by a 3s padding heuristic.
+    """
+    if not spans:
+        return []
+    blk_times = sorted(
+        ((float(b.get("start", 0)), float(b.get("end", 0))) for b in (blocks or [])),
+        key=lambda x: x[0],
+    )
+    out = []
+    for s, e in spans:
+        if e <= s:
+            continue
+        new_s, new_e = float(s), float(e)
+        if blk_times:
+            prev_end = None
+            next_start = None
+            for bs, be in blk_times:
+                if be <= s + 0.01:
+                    prev_end = be
+                elif bs >= e - 0.01 and next_start is None:
+                    next_start = bs
+                    break
+            if prev_end is not None and s > prev_end:
+                gap_before = s - prev_end
+                pad_s = min(max_pad, gap_before * 0.5)
+                new_s = max(prev_end, s - pad_s)
+            if next_start is not None and next_start > e:
+                gap_after = next_start - e
+                pad_e = min(max_pad, gap_after * 0.5)
+                new_e = min(next_start, e + pad_e)
+        out.append((max(0.0, new_s), new_e))
+
+    out.sort(key=lambda x: x[0])
+    merged = []
+    for s, e in out:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def refine_cut_segments(segments, blocks, media_path=None):
+    """Refine heterogeneous cut segments (ad visual, ad llm, political_sensitive, manual).
+
+    - Only enabled entries (seg.get('enabled', True)) are included.
+    - Visual ads keep exact timestamps.
+    - LLM ads use expand_ad_boundaries + optional VAD refinement.
+    - Political-sensitive & manual cuts use tight dialogue-safe boundary snapping
+      (never blanket +3s padding).
+    """
+    visual_spans = []
+    llm_ad_spans = []
+    tight_spans = []
+
+    for seg in (segments or []):
+        if not isinstance(seg, dict):
+            continue
+        if seg.get("enabled", True) is False:
+            continue
+        s = float(seg.get("start_time", seg.get("start", 0)) or 0)
+        e = float(seg.get("end_time", seg.get("end", 0)) or 0)
+        if e <= s:
+            continue
+        kind = str(seg.get("kind") or "ad").strip().lower()
+        detector = str(seg.get("detector") or "llm").strip().lower()
+        if kind == "ad" and detector == "visual":
+            visual_spans.append((s, e))
+        elif kind == "ad" and detector != "manual":
+            llm_ad_spans.append((s, e))
+        else:
+            tight_spans.append((s, e))
+
+    all_spans = []
+    if visual_spans:
+        all_spans.extend(visual_spans)
+    if llm_ad_spans:
+        llm_ad_merged = merge_ad_segments([{"start_time": s, "end_time": e} for s, e in llm_ad_spans])
+        llm_ad_merged = expand_ad_boundaries(llm_ad_merged, blocks)
+        if media_path:
+            llm_ad_merged = refine_boundaries_with_vad(llm_ad_merged, media_path)
+        all_spans.extend(llm_ad_merged)
+    if tight_spans:
+        tight_merged = merge_ad_segments([{"start_time": s, "end_time": e} for s, e in tight_spans])
+        tight_merged = _snap_dialogue_safe_spans(tight_merged, blocks, max_pad=0.25)
+        all_spans.extend(tight_merged)
+
+    return merge_ad_segments([{"start_time": s, "end_time": e} for s, e in all_spans])
 
 
 def build_remap(merged):
@@ -702,50 +797,98 @@ def _cut_media_legacy(media_path, keep_segments, out_path):
     return out_path
 
 
+@functools.lru_cache(maxsize=1)
+def _has_videotoolbox():
+    try:
+        out = subprocess.check_output(
+            [FFMPEG, "-hide_banner", "-encoders"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        return "h264_videotoolbox" in out
+    except Exception:
+        return False
+
+
+def _cut_media_reencode_video(media_path, keep_segments, out_path):
+    """Frame-accurate per-segment encode (VideoToolbox -> libx264 fallback) + audio micro-fades."""
+    total_dur = probe_duration(media_path)
+    use_vt = _has_videotoolbox()
+    n = len(keep_segments)
+    fade_s = 0.025
+
+    with tempfile.TemporaryDirectory(prefix="removeads_reenc_") as tmpdir:
+        part_files = []
+        for idx, (s, e) in enumerate(keep_segments):
+            start_s = max(0.0, float(s))
+            end_s = float(e) if e is not None else total_dur
+            seg_mp4 = os.path.join(tmpdir, f"seg_{idx:03d}.mp4")
+            dur = max(0.05, (end_s - start_s)) if end_s is not None else None
+
+            af_filters = []
+            eff_fade = min(fade_s, dur * 0.2) if dur is not None else fade_s
+            if idx > 0 and eff_fade >= 0.005:
+                af_filters.append(f"afade=t=in:st=0:d={eff_fade:.3f}")
+            if idx < n - 1 and dur is not None and eff_fade >= 0.005:
+                fade_out_st = max(0.0, dur - eff_fade)
+                af_filters.append(f"afade=t=out:st={fade_out_st:.3f}:d={eff_fade:.3f}")
+
+            base = [FFMPEG, "-y", "-v", "error", "-ss", f"{start_s:.6f}", "-i", media_path]
+            if dur is not None:
+                base += ["-t", f"{dur:.6f}"]
+            if af_filters:
+                base += ["-af", ",".join(af_filters)]
+            base += ["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]
+
+            enc_ok = False
+            if use_vt:
+                cmd_vt = base + ["-c:v", "h264_videotoolbox", "-q:v", "60", seg_mp4]
+                proc = subprocess.run(cmd_vt, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                enc_ok = proc.returncode == 0 and os.path.exists(seg_mp4)
+            if not enc_ok:
+                cmd_x264 = base + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", seg_mp4]
+                _run_checked(cmd_x264, f"re-encode segment {idx + 1}")
+            part_files.append(seg_mp4)
+
+        concat_list = os.path.join(tmpdir, "concat.txt")
+        _write_concat_list(concat_list, part_files)
+        concat_cmd = [
+            FFMPEG, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+            "-i", concat_list, "-c", "copy", "-movflags", "+faststart", out_path,
+        ]
+        _run_checked(concat_cmd, "re-encode concat")
+    return out_path
+
+
 def cut_media(media_path, keep_segments, out_path, reencode=False, cut_mode="auto"):
-    """Cut ad spans out of media. Audio-only: filter (atrim+concat). Video: stream-copy."""
+    """Cut ad/sensitive spans out of media. Audio-only: filter (atrim+concat). Video: stream-copy or VT re-encode."""
     has_video = probe_has_video(media_path)
-    use_filter = reencode or not has_video
+    use_filter = reencode or (cut_mode == "reencode") or (not has_video)
     n = len(keep_segments)
     if n == 0:
-        raise RuntimeError("No keep segments (whole file is ads?). Nothing to write.")
+        raise RuntimeError("No keep segments (whole file excluded?). Nothing to write.")
 
     if use_filter:
+        if has_video:
+            enc_label = "h264_videotoolbox" if _has_videotoolbox() else "libx264"
+            print(f"   ffmpeg: re-encode ({enc_label}) | {n} segment(s)")
+            return _cut_media_reencode_video(media_path, keep_segments, out_path)
         parts = []
         labels = []
         for i, seg in enumerate(keep_segments):
             parts.append(f"[0:a]atrim={_keep_arg(seg)},asetpts=PTS-STARTPTS[a{i}]")
             labels.append(f"[a{i}]")
-
-        if has_video:
-            vparts = []
-            vlabels = []
-            for i, seg in enumerate(keep_segments):
-                vparts.append(f"[0:v]trim={_keep_arg(seg)},setpts=PTS-STARTPTS[v{i}]")
-                vlabels.append(f"[v{i}]")
-            fc = ";".join(vparts + parts)
-            concat_in = "".join(l + r for l, r in zip(vlabels, labels))
-            fc += f";{concat_in}concat=n={n}:v=1:a=1[outv][outa]"
-            cmd = [
-                FFMPEG, "-y", "-i", media_path, "-filter_complex", fc,
-                "-map", "[outv]", "-map", "[outa]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "192k", out_path,
-            ]
-        else:
-            fc = ";".join(parts)
-            concat_in = "".join(labels)
-            fc += f";{concat_in}concat=n={n}:v=0:a=1[outa]"
-            ext = os.path.splitext(out_path)[1].lower()
-            if ext == ".mp3":
-                ac = ["-c:a", "libmp3lame", "-b:a", "192k"]
-            else:
-                ac = ["-c:a", "aac", "-b:a", "192k"]
-            cmd = [
-                FFMPEG, "-y", "-i", media_path, "-filter_complex", fc,
-                "-map", "[outa]",
-            ] + ac + [out_path]
-        print(f"   ffmpeg: re-encode (filter) | {n} segment(s)")
+        fc = ";".join(parts)
+        concat_in = "".join(labels)
+        fc += f";{concat_in}concat=n={n}:v=0:a=1[outa]"
+        ext = os.path.splitext(out_path)[1].lower()
+        ac = ["-c:a", "libmp3lame", "-b:a", "192k"] if ext == ".mp3" else ["-c:a", "aac", "-b:a", "192k"]
+        cmd = [
+            FFMPEG, "-y", "-i", media_path, "-filter_complex", fc,
+            "-map", "[outa]",
+        ] + ac + [out_path]
+        print(f"   ffmpeg: re-encode audio (filter) | {n} segment(s)")
         subprocess.run(cmd, check=True)
         return out_path
     else:
@@ -890,22 +1033,53 @@ def ad_json_path_for(project_dir, srt_path):
     return os.path.join(project_dir, base + ".ad_segments.json")
 
 
+def cut_json_path_for(project_dir, srt_path):
+    base = os.path.splitext(os.path.basename(srt_path))[0]
+    for suf in (".en", ".cn", ".bi", ".zh"):
+        if base.lower().endswith(suf):
+            base = base[: -len(suf)]
+            break
+    return os.path.join(project_dir, base + ".cut_segments.json")
+
+
+def _normalize_loaded_segments(raw_segments):
+    normalized = []
+    for idx, seg in enumerate(raw_segments or [], 1):
+        if not isinstance(seg, dict):
+            continue
+        item = dict(seg)
+        item.setdefault("id", f"cut_{idx:02d}")
+        item.setdefault("kind", "ad")
+        item.setdefault("enabled", True)
+        item.setdefault("detector", "llm")
+        normalized.append(item)
+    return normalized
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Auto-detect ads and cut them from media + subtitles.")
+    ap = argparse.ArgumentParser(description="Auto-detect ads / political-sensitive segments and cut them from media + subtitles.")
     ap.add_argument("target", help="Project directory or a single .srt file")
     ap.add_argument("--media", default=None, help="Explicit media path (else auto-detected)")
-    ap.add_argument("--model", default="glm-5.2", help="LLM model for ad detection")
+    ap.add_argument("--model", default="glm-5.2", help="LLM model for detection")
     ap.add_argument("--provider", default="dashscope", help="LLM provider")
     ap.add_argument(
         "--detector", choices=("auto", "llm", "visual"), default="auto",
         help="Ad detector: auto tries visual keyframes first, then LLM",
     )
     ap.add_argument(
-        "--cut-mode", choices=("auto", "precise", "legacy"), default="auto",
-        help="Video cut mode: precise splits A/V for packet-accurate stream copy",
+        "--cut-mode", choices=("auto", "precise", "legacy", "reencode"), default="auto",
+        help="Video cut mode: precise splits A/V copy; reencode forces frame-accurate encode; auto uses reencode when political_sensitive segments exist",
     )
-    ap.add_argument("--reencode", action="store_true", help="Re-encode media (slower, frame-accurate)")
-    ap.add_argument("--redetect", action="store_true", help="Re-run ad detection even if json exists")
+    ap.add_argument("--no-ads", action="store_true", help="Skip ad detection/cutting")
+    ap.add_argument("--remove-sensitive", action="store_true", help="Detect and cut politically sensitive content")
+    ap.add_argument(
+        "--sensitivity", choices=("strict", "balanced", "loose"), default="strict",
+        help="Political-sensitive compliance strictness (default: strict)",
+    )
+    ap.add_argument("--segments-json", default=None, help="Explicit JSON file with reviewed/edited cut segments")
+    ap.add_argument("--detect-only", action="store_true", help="Detect segments, write JSON, and exit without cutting")
+    ap.add_argument("--reencode", action="store_true", help="Re-encode media (frame-accurate)")
+    ap.add_argument("--redetect", action="store_true", help="Re-run detection even if json exists")
     ap.add_argument("--dry-run", action="store_true", help="Detect + report only; do not cut/rewrite")
     ap.add_argument("--keep-originals", action="store_true", help="Keep originals; write outputs to noads/ subdirectory")
     args = ap.parse_args()
@@ -928,88 +1102,145 @@ def main():
     print(f"Project: {project_dir}")
     print(f"Source SRT: {os.path.basename(srt_path)}")
 
+    detect_ads = not args.no_ads
+    detect_sensitive = bool(args.remove_sensitive)
     ad_json = ad_json_path_for(project_dir, srt_path)
+    cut_json = cut_json_path_for(project_dir, srt_path)
     blocks = srt_utils.parse_srt(srt_path)
     print(f"   Parsed {len(blocks)} subtitle blocks.")
     media = find_media(project_dir, args.media)
 
-    if os.path.isfile(ad_json) and not args.redetect:
+    cut_segments = []
+    if args.segments_json:
+        if not os.path.isfile(args.segments_json):
+            print(f"Segments JSON not found: {args.segments_json}")
+            sys.exit(1)
+        print(f"Loading reviewed segments: {os.path.basename(args.segments_json)}")
+        with open(args.segments_json, "r", encoding="utf-8") as f:
+            cut_segments = _normalize_loaded_segments(json.load(f))
+    elif not detect_sensitive and detect_ads and os.path.isfile(ad_json) and not args.redetect:
         print(f"Reusing existing ad map: {os.path.basename(ad_json)}")
         with open(ad_json, "r", encoding="utf-8") as f:
-            ad_segments = json.load(f)
-        used_visual = any(
-            isinstance(seg, dict) and seg.get("detector") == "visual"
-            for seg in ad_segments
-        ) if isinstance(ad_segments, list) else False
+            cut_segments = _normalize_loaded_segments(json.load(f))
+    elif detect_sensitive and os.path.isfile(cut_json) and not args.redetect:
+        print(f"Reusing existing cut map: {os.path.basename(cut_json)}")
+        with open(cut_json, "r", encoding="utf-8") as f:
+            cut_segments = _normalize_loaded_segments(json.load(f))
     else:
-        visual_segments = []
-        if args.detector in ("auto", "visual"):
-            if media:
-                print("Detecting ad segments via visual keyframe resolution scan...")
-                visual_segments = detect_visual_ad_segments(media)
+        client = None
+        provider_enum = None
+        if args.provider:
+            try:
+                provider_enum = LLMProvider(args.provider)
+            except ValueError:
+                pass
+
+        if detect_ads:
+            visual_segments = []
+            if args.detector in ("auto", "visual"):
+                if media:
+                    print("Detecting ad segments via visual keyframe resolution scan...")
+                    visual_segments = detect_visual_ad_segments(media)
+                elif args.detector == "visual":
+                    print("Visual detector requires a media file, but none was found.")
+                    sys.exit(1)
+                else:
+                    print("No media found for visual detector; using LLM detector.")
+
+            if visual_segments:
+                ad_segments = [
+                    {"kind": "ad", "enabled": True, "start_time": s, "end_time": e, "detector": "visual", "reason": "画面分辨率切换广告"}
+                    for s, e in visual_segments
+                ]
             elif args.detector == "visual":
-                print("Visual detector requires a media file, but none was found.")
-                sys.exit(1)
+                ad_segments = []
             else:
-                print("No media found for visual detector; using LLM detector.")
+                print(f"Detecting ad segments via LLM ({args.provider}/{args.model})...")
+                client = client or LLMClient()
+                ad_segments = detect_ad_segments(blocks, client, model=args.model, provider=provider_enum)
+            cut_segments.extend(ad_segments)
 
-        if visual_segments:
-            ad_segments = [
-                {"start_time": s, "end_time": e, "detector": "visual"}
-                for s, e in visual_segments
-            ]
-            used_visual = True
-        elif args.detector == "visual":
-            ad_segments = []
-            used_visual = True
-        else:
-            print(f"Detecting ad segments via LLM ({args.provider}/{args.model})...")
-            client = LLMClient()
-            provider_enum = None
-            if args.provider:
-                try:
-                    provider_enum = LLMProvider(args.provider)
-                except ValueError:
-                    pass
-            ad_segments = detect_ad_segments(blocks, client, model=args.model, provider=provider_enum)
-            used_visual = False
+        if detect_sensitive:
+            print(f"Detecting political-sensitive segments via LLM ({args.provider}/{args.model}, level={args.sensitivity})...")
+            client = client or LLMClient()
+            sens_segments = detect_sensitive_segments(
+                blocks, client, model=args.model, provider=provider_enum, sensitivity=args.sensitivity
+            )
+            cut_segments.extend(sens_segments)
 
-        with open(ad_json, "w", encoding="utf-8") as f:
-            json.dump(ad_segments, f, ensure_ascii=False, indent=2)
-        print(f"   Saved -> {os.path.basename(ad_json)}")
+        cut_segments = _normalize_loaded_segments(cut_segments)
+        cut_segments.sort(key=lambda x: (float(x.get("start_time", x.get("start", 0)) or 0), float(x.get("end_time", x.get("end", 0)) or 0)))
+        for idx, seg in enumerate(cut_segments, 1):
+            seg["id"] = f"cut_{idx:02d}"
 
-    merged = merge_ad_segments(ad_segments)
-    if not used_visual:
-        merged = expand_ad_boundaries(merged, blocks)
-        if media:
-            merged = refine_boundaries_with_vad(merged, media)
+        if not detect_sensitive and detect_ads:
+            with open(ad_json, "w", encoding="utf-8") as f:
+                json.dump(cut_segments, f, ensure_ascii=False, indent=2)
+            print(f"   Saved -> {os.path.basename(ad_json)}")
+        if detect_sensitive or args.detect_only:
+            with open(cut_json, "w", encoding="utf-8") as f:
+                json.dump(cut_segments, f, ensure_ascii=False, indent=2)
+            print(f"   Saved -> {os.path.basename(cut_json)}")
+
+    active_segments = [
+        seg for seg in cut_segments
+        if isinstance(seg, dict) and seg.get("enabled", True) is not False
+    ]
+    if args.segments_json is None:
+        if not detect_ads:
+            active_segments = [s for s in active_segments if str(s.get("kind") or "ad") != "ad"]
+        if not detect_sensitive and any(str(s.get("kind") or "ad") == "political_sensitive" for s in active_segments):
+            # Only apply political cuts when requested unless explicitly loaded from a reviewed JSON.
+            active_segments = [s for s in active_segments if str(s.get("kind") or "ad") != "political_sensitive"]
+
+    merged = refine_cut_segments(active_segments, blocks, media_path=None if (args.detect_only or args.dry_run) else media)
     remap, total_removed = build_remap(merged)
 
-    print(f"\nAd report: {len(merged)} segment(s), {total_removed:.1f}s (~{int(total_removed // 60)}m{int(total_removed % 60)}s) to cut.")
+    has_sensitive_active = any(
+        str(seg.get("kind") or "ad") == "political_sensitive" for seg in active_segments
+    )
+    effective_reencode = bool(
+        args.reencode
+        or args.cut_mode == "reencode"
+        or (args.cut_mode == "auto" and has_sensitive_active)
+    )
+
+    ad_cnt = sum(1 for s in active_segments if str(s.get("kind") or "ad") == "ad")
+    sens_cnt = sum(1 for s in active_segments if str(s.get("kind") or "ad") == "political_sensitive")
+    print(
+        f"\nCut report: {len(merged)} merged span(s) (ads={ad_cnt}, sensitive={sens_cnt}), "
+        f"{total_removed:.1f}s (~{int(total_removed // 60)}m{int(total_removed % 60)}s) to cut"
+        f"{' [frame-accurate reencode]' if effective_reencode else ''}."
+    )
     for i, (s, e) in enumerate(merged, 1):
         mm, ss = divmod(s, 60)
         em, es = divmod(e, 60)
         print(f"   {i}. {int(mm):02d}:{ss:05.2f} - {int(em):02d}:{es:05.2f}  ({e - s:.1f}s)")
 
+    if args.detect_only:
+        print("\n--detect-only: detection JSON written; exiting without cutting.")
+        return None
+
     if not merged:
-        print("No ads detected. Nothing to cut.")
+        print("No enabled segments to cut.")
         return None
 
     if args.dry_run:
         print("\n--dry-run: stopping after detection.")
         return None
 
+    keep = []
     if media:
         dur = probe_duration(media)
         keep = compute_keep_segments(merged, dur)
         out_media = noads_path(media)
         print(f"\nCutting media: {os.path.basename(media)} -> {os.path.basename(out_media)}")
-        cut_media(media, keep, out_media, reencode=args.reencode, cut_mode=args.cut_mode)
+        cut_media(media, keep, out_media, reencode=effective_reencode, cut_mode=args.cut_mode)
         print(f"   OK {out_media}")
     else:
         print("\nNo media file found; skipping media cut (subtitles only).")
 
-    # Cut ad spans from hardsub videos using the same keep segments (stream-copy concat)
+    # Cut spans from hardsub videos using the same keep segments
     hardsubs = find_hardsub_videos(project_dir)
     if hardsubs and keep:
         print("\nCutting hardsub videos...")
@@ -1017,7 +1248,7 @@ def main():
             out_hb = noads_path(hb)
             print(f"   {os.path.basename(hb)} -> {os.path.basename(out_hb)}")
             try:
-                cut_media(hb, keep, out_hb, reencode=False, cut_mode=args.cut_mode)
+                cut_media(hb, keep, out_hb, reencode=effective_reencode, cut_mode=args.cut_mode)
                 print(f"   OK {out_hb}")
             except Exception as he:
                 print(f"   WARN {os.path.basename(hb)}: {he}")
