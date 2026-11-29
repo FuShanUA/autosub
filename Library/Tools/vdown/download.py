@@ -168,6 +168,17 @@ def get_progress_from_line(line):
         return match.group(1)
     return None
 
+def normalize_ytdlp_line(line):
+    """Return the newest text from a line containing progress carriage returns."""
+    stripped = line.strip()
+    if not stripped:
+        return ""
+    parts = [part.strip() for part in stripped.split("\r") if part.strip()]
+    return parts[-1] if parts else stripped
+
+def is_twitter_url(url):
+    return any(domain in url for domain in ("twitter.com", "x.com"))
+
 def get_youtube_args(url):
     """Returns necessary yt-dlp arguments for resolving YouTube challenges."""
     if not ("youtube.com" in url or "youtu.be" in url):
@@ -374,12 +385,17 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
     if sys.platform == "win32":
         cmd.append("--windows-filenames")
 
+    subs_only = bool(kwargs.get("subs_only"))
+    if subs_only:
+        cmd.extend(["--skip-download", "--ignore-no-formats-error"])
+
     # Subtitles support
     if kwargs.get("write_subs"):
+        sub_langs = str(kwargs.get("sub_langs") or "en.*,en-orig")
         cmd.extend([
             "--write-auto-subs",
             "--write-subs",
-            "--sub-langs", "en.*",
+            "--sub-langs", sub_langs,
             "--sub-format", "srt/vtt/best"
         ])
 
@@ -396,7 +412,8 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
 
     # Handle cookies and platform specific optimizations
     resolved_cookies = find_cookies(custom_cookies)
-    cmd.extend(get_youtube_args(url))
+    if not subs_only:
+        cmd.extend(get_youtube_args(url))
 
     if resolved_cookies and resolved_cookies.startswith("browser:"):
         browser_name = resolved_cookies.split(":")[1]
@@ -415,7 +432,9 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
             # Without cookies, yt-dlp defaults handle client selection
             pass
 
-        if "youtube.com" in url or "youtu.be" in url:
+        if subs_only:
+            pass
+        elif "youtube.com" in url or "youtu.be" in url:
             # Force 1080p search with fallback
             cmd.extend(["-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"])
         else:
@@ -432,7 +451,7 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
             def run_ytdlp(extra_args=None):
                 local_cmd = list(cmd)
                 if extra_args:
-                    local_cmd.extend(extra_args)
+                    local_cmd = list(extra_args) + local_cmd
 
                 # Ensure node.js path is available for n-challenge solving
                 current_env = os.environ.copy()
@@ -467,7 +486,7 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
                 line = process.stdout.readline()
                 if not line and process.poll() is not None:
                     break
-                line = line.strip()
+                line = normalize_ytdlp_line(line)
                 if not line: continue
                 output_lines.append(line)
 
@@ -491,6 +510,40 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
                         range_error = True
 
             process.wait()
+
+            if subs_only:
+                return process.returncode == 0
+
+            # X's GraphQL response can omit HLS variants. Its HTTP 1080p URL is
+            # then repeatedly reset by the CDN, while the syndication endpoint
+            # exposes the same resolution as smaller HLS fragments.
+            if (
+                process.returncode != 0
+                and is_twitter_url(url)
+                and not kwargs.get("_twitter_syndication_retry")
+            ):
+                log("⚠️  X download failed. Retrying with the syndication API and HLS formats...")
+                kwargs["_twitter_syndication_retry"] = True
+                process = run_ytdlp([
+                    "--extractor-args", "twitter:api=syndication",
+                    "--no-continue",
+                ])
+                while True:
+                    if process.stdout is None:
+                        break
+                    line = process.stdout.readline()
+                    if not line and process.poll() is not None:
+                        break
+                    line = normalize_ytdlp_line(line)
+                    if not line:
+                        continue
+                    output_lines.append(line)
+                    p = get_progress_from_line(line)
+                    if p and float(p) < 100.0:
+                        print(f"Progress: {p}%", flush=True)
+                    elif any(x in line for x in ("[twitter]", "[info]", "ERROR", "WARNING")):
+                        print(line, flush=True)
+                process.wait()
 
             # Auto-retry if 416 error detected
             if process.returncode != 0 and range_error:
@@ -551,6 +604,20 @@ if __name__ == "__main__":
     if "--write-subs" in sys.argv:
         write_subs = True
         sys.argv.remove("--write-subs")
+
+    subs_only = False
+    if "--subs-only" in sys.argv:
+        subs_only = True
+        write_subs = True
+        sys.argv.remove("--subs-only")
+
+    sub_langs = "en.*,en-orig"
+    if "--sub-langs" in sys.argv:
+        try:
+            idx = sys.argv.index("--sub-langs")
+            sub_langs = sys.argv[idx + 1]
+            del sys.argv[idx:idx+2]
+        except: pass
 
     cookies_arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2].strip() else None
     out_dir_arg = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3].strip() else None
@@ -627,6 +694,16 @@ if __name__ == "__main__":
     if _YTDLP_FOUND:
         log(f"Using yt-dlp: {YTDLP_EXE}")
 
-    success = download_video(video_url, cookies_arg, out_dir_arg, title=provided_title, write_subs=write_subs, start_time=start_arg, end_time=end_arg)
+    success = download_video(
+        video_url,
+        cookies_arg,
+        out_dir_arg,
+        title=provided_title,
+        write_subs=write_subs,
+        sub_langs=sub_langs,
+        subs_only=subs_only,
+        start_time=start_arg,
+        end_time=end_arg,
+    )
     if not success:
         sys.exit(1)

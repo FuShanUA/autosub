@@ -37,6 +37,19 @@ class TestVdownMetadata(unittest.TestCase):
         )
         self.assertEqual(self.module.normalize_publish_date(None), "")
 
+    def test_normalizes_embedded_ytdlp_error_text(self):
+        self.assertEqual(
+            self.module.normalize_ytdlp_line("ERROR:\r[download] Got error\r"),
+            "[download] Got error",
+        )
+        self.assertEqual(self.module.normalize_ytdlp_line(""), "")
+
+    def test_detects_twitter_urls(self):
+        self.assertTrue(
+            self.module.is_twitter_url("https://x.com/user/status/1/video/1")
+        )
+        self.assertFalse(self.module.is_twitter_url("https://youtube.com/watch?v=1"))
+
     def test_writes_sidecar_metadata_from_info_json(self):
         info_path = os.path.join(self.temp_dir, "source video.info.json")
         with open(info_path, "w", encoding="utf-8") as handle:

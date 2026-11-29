@@ -65,6 +65,7 @@ multiprocessing.freeze_support()
 # Configuration
 STD_CACHE = os.path.join(os.path.expanduser("~"), ".cache", "faster-whisper")
 DEFAULT_MODEL_SIZE = "large-v2"
+SOURCE_SUBTITLE_MODELS = {"source-subs", "source-subtitles", "source_subtitle"}
 # Anchor RESULT_ROOT to the repository structure
 CURRENT_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 # Library/Tools/transcriber -> Library/Tools -> Library -> Root
@@ -870,6 +871,51 @@ def _clamp_language(lang):
         return lang
     return 'en'
 
+def _normalize_language_code(value):
+    """Normalize metadata values such as en-US and zh-Hans for Whisper."""
+    code = str(value or "").strip().split("-", 1)[0].split("_", 1)[0].lower()
+    return code or None
+
+def _source_metadata_language(file_path):
+    """Read the downloader language from an adjacent .info.json file."""
+    candidates = [
+        os.path.splitext(file_path)[0] + ".info.json",
+        os.path.join(os.path.dirname(file_path), "video.info.json"),
+    ]
+    for candidate in candidates:
+        try:
+            with open(candidate, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            language = _normalize_language_code(
+                data.get("language") or data.get("original_language")
+            )
+            if language:
+                return language
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
+
+def _detect_audio_language(model, file_path, max_seconds=30.0):
+    """Detect one high-confidence language from the beginning of the audio."""
+    try:
+        from faster_whisper.audio import decode_audio
+        audio = decode_audio(file_path, sampling_rate=16000)
+        if len(audio) < 16000:
+            return None, 0.0
+        lang, probability, _ = model.detect_language(
+            audio=audio[: int(max_seconds * 16000)]
+        )
+        return str(lang), float(probability)
+    except Exception:
+        return None, 0.0
+
+def _apply_detected_language(kwargs, language, probability, threshold=0.95):
+    """Pin a language only when no override exists and confidence is high."""
+    if kwargs.get("language") or not language or probability < threshold:
+        return False
+    kwargs["language"] = str(language)
+    return True
+
 def chunk_segments(segments_list, content_type=None):
     if content_type is None: content_type = detect_content_type(segments_list)
     p = CHUNK_PROFILES[content_type]
@@ -1481,10 +1527,34 @@ def main():
     parser = argparse.ArgumentParser(description="Standalone Faster-Whisper Transcriber")
     parser.add_argument("file", help="Path to video/audio file")
     parser.add_argument("--device", default=None, help="Device (cuda/cpu)")
-    parser.add_argument("--model", default=DEFAULT_MODEL_SIZE, help="Whisper model name/path")
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL_SIZE,
+        help="Whisper model name/path, or source-subs to use downloaded captions",
+    )
     parser.add_argument("--output", default=None, help="Output directory for SRT")
     parser.add_argument("--no-gui", action="store_true", help="Run without UI progress")
-    parser.add_argument("--quick", action="store_true", help="Experimental: Quick Transcribe (YouTube Subs + LLM)")
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Legacy alias for --model source-subs",
+    )
+    parser.add_argument(
+        "--llm-model",
+        default="glm-5.3",
+        help="LLM used to repair source subtitles",
+    )
+    parser.add_argument(
+        "--llm-provider",
+        default=None,
+        help="LLM provider ID used to repair source subtitles",
+    )
+    parser.add_argument(
+        "--clip-start",
+        type=float,
+        default=0.0,
+        help="Source-video start time when transcription input is a clip",
+    )
     parser.add_argument("--language", default=None, help="Source language code (e.g. ja, en, zh). Auto-detect if omitted.")
     parser.add_argument("--multilang", action="store_true", help="Enable per-segment language detection for mixed-language videos")
     parser.add_argument("--rebuild-only", action="store_true", help="Rebuild SRT from transcribe_state.json without transcribing")
@@ -1494,6 +1564,14 @@ def main():
     output_dir = os.path.abspath(args.output) if args.output else get_project_folder(file_path)
     raw_model_name = args.model
     if raw_model_name.startswith("faster-whisper-"): raw_model_name = raw_model_name.replace("faster-whisper-", "", 1)
+    source_subtitle_requested = (
+        raw_model_name.lower() in SOURCE_SUBTITLE_MODELS or args.quick
+    )
+    fallback_model_name = (
+        DEFAULT_MODEL_SIZE
+        if raw_model_name.lower() in SOURCE_SUBTITLE_MODELS
+        else raw_model_name
+    )
 
     os.makedirs(output_dir, exist_ok=True)
     lock_file = os.path.join(output_dir, ".transcribe.lock")
@@ -1525,26 +1603,35 @@ def main():
         if not os.path.exists(file_path):
             print(f"❌ File not found: {file_path}"); sys.exit(1)
 
-        print(f"🎙️ File: {os.path.basename(file_path)}\n📂 Output: {output_dir}\n🧠 Model: {raw_model_name}")
+        model_label = (
+            f"{raw_model_name} (fallback {fallback_model_name})"
+            if source_subtitle_requested
+            else raw_model_name
+        )
+        print(f"🎙️ File: {os.path.basename(file_path)}\n📂 Output: {output_dir}\n🧠 Model: {model_label}")
 
-        # --- Quick Mode (YouTube + LLM) ---
-        if args.quick:
-            print("⚡ Mode: Quick Transcribe (Experimental)")
-            quick_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quick_transcribe.py")
-            cmd = [sys.executable, quick_script, file_path, "--output", output_dir]
-            # Try to pass cookies if we can find them
-            cookies = r"D:\Downloads\cookies.txt"
-            if os.path.exists(cookies):
-                cmd.extend(["--cookies", cookies])
-
+        # --- Source Subtitle Mode (YouTube/X captions + LLM repair) ---
+        if source_subtitle_requested:
+            print("⚡ Mode: Source subtitles (fallback to Whisper)")
             try:
-                creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000) if sys.platform == "win32" else 0
-                subprocess.run(cmd, check=True, creationflags=creationflags)
-                print("✅ Quick Transcribe finished.")
-                if os.path.exists(lock_file): os.remove(lock_file)
-                sys.exit(0)
+                from quick_transcribe import process_source_subtitles
+
+                source_srt = process_source_subtitles(
+                    file_path,
+                    output_dir,
+                    model=args.llm_model,
+                    provider=args.llm_provider,
+                    clip_start=args.clip_start,
+                )
+                if source_srt:
+                    print("✅ Source-subtitle transcription finished.")
+                    if os.path.exists(lock_file):
+                        os.remove(lock_file)
+                    sys.exit(0)
             except Exception as e:
-                print(f"❌ Quick Transcribe failed: {e}. Falling back to normal transcription.")
+                print(f"❌ Source-subtitle transcription failed: {e}. Falling back to Whisper.")
+            print(f"⚠️ No usable source subtitle. Falling back to {fallback_model_name}.")
+            raw_model_name = fallback_model_name
 
         total_duration = get_duration(file_path)
 
@@ -1616,6 +1703,7 @@ def main():
         elif total_duration > 0 and clip_start >= total_duration - 1.0:
             print(f"✅ Transcription already completed ({clip_start:.1f}s / {total_duration:.1f}s). Skipping to output.", flush=True)
             segments = []
+            skip_loop_progress = True
         else:
             # --- Transcription Engine Selection ---
             skip_loop_progress = False
@@ -1639,6 +1727,21 @@ def main():
                 # take 20+ minutes on CPU with no progress or checkpoint.
                 # Splitting into 5-minute chunks with per-segment checkpointing
                 # ensures progress is visible and resumable.
+                if "language" not in kwargs:
+                    detected_language = _source_metadata_language(file_path)
+                    detected_probability = 1.0 if detected_language else 0.0
+                    if not detected_language:
+                        detected_language, detected_probability = _detect_audio_language(
+                            model, file_path
+                        )
+                    if _apply_detected_language(
+                        kwargs, detected_language, detected_probability
+                    ):
+                        print(
+                            f"🌐 Pinned chunk language: {kwargs['language']} "
+                            f"(confidence {detected_probability:.2f})",
+                            flush=True,
+                        )
                 CHUNK_SEC = 300  # 5 minutes per chunk
                 segments = []
                 # Resume from the checkpoint instead of submitting the whole

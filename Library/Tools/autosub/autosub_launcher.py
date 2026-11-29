@@ -1497,6 +1497,7 @@ def main():
     all_entries: List[Dict[str, Any]] = []
     final_title = None
     data: Optional[Dict[str, Any]] = None
+    last_error = "yt-dlp did not return any video metadata."
 
     for i, url in enumerate(urls):
         data = None
@@ -1505,6 +1506,7 @@ def main():
             if data and "error" not in data: break
 
             err_detail = data.get("error", "未知错误") if data else "空返回"
+            last_error = err_detail.strip() or last_error
             if is_cookie_error(err_detail):
                 console.print(Panel(f"[bold red]❌ 权限验证失败 (URL #{i+1})[/]\n\n{err_detail.strip()}", title="身份验证", border_style="yellow"))
                 console.print("  [bold]1.[/] 指定新的 [cyan]cookies.txt[/] 路径\n  [bold]2.[/] 尝试从 [cyan]Chrome[/] 读取 Cookies\n  [bold]3.[/] 忽略 Cookies，尝试匿名访问\n  [bold]q.[/] 退出程序")
@@ -1538,7 +1540,7 @@ def main():
             if not final_title: final_title = data.get('title')
 
     if not all_entries:
-        console.print("[bold red]❌ 错误：[/]未找到任何有效的视频信息。")
+        console.print(f"[bold red]❌ 错误：[/]未找到任何有效的视频信息。\n\n{last_error}")
         input("\n按回车键退出..."); return
 
     # Construct virtual data object

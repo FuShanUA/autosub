@@ -69,10 +69,11 @@ def main():
             print("ℹ️  未发现可用 Cookies，将尝试直接下载。")
 
     # 2. Transcription Model (Whisper)
-    print("\n--- [第一阶段] 转录模型选择 (Whisper) ---")
-    whisper_models = ["large-v2", "medium", "small", "base", "tiny"]
+    print("\n--- [第一阶段] 转录模型选择 ---")
+    whisper_models = ["source-subs", "large-v2", "medium", "small", "base", "tiny"]
     for i, m in enumerate(whisper_models):
-        print(f"[{i+1}] {m}")
+        label = "源字幕（如有，缺失时回退 Whisper）" if m == "source-subs" else m
+        print(f"[{i+1}] {label}")
 
     m_choice = input(f"请选择转录模型 [默认 1]: ").strip()
     try:

@@ -47,12 +47,43 @@ Speakers (especially thinkers like Alex Karp) often restart sentences: "So if yo
 3. **Do NOT mimic broken grammar**: Do NOT produce broken Chinese grammar just because the English is broken. Use `...` to indicate shifts but keep the Chinese grammatical.
 
 ## Filler Words (虚词/口头禅处理)
-- 🚫 **"You know"**: Rarely translates to "你知道".
-  - **Pause/Filler**: "The economy is, you know, bad." -> "经济嘛/那个...挺差的。"
-  - **Confirmation**: "It's hard, you know?" -> "很难，对吧？/是吧？"
-  - **Leading**: "You know, I think..." -> "你想啊/那个...我觉得..."
-- 🚫 **"I mean"**: "我是说", "其实", "也就是".
-- 🚫 **"Like"**: "像是...", "比如...", "大概".
+Spoken English is full of discourse markers that carry rhythm and stance rather
+than content. Decide what the marker is DOING in the sentence, then use the
+Chinese equivalent for that function, or drop it when the Chinese reads fine
+without it.
+
+### "You know" (最高频错误)
+- 🚫 **Never default to "你知道" / "你知道的".** In subtitle speech this is a filler
+  in the large majority of lines. A literal rendering makes it sound as if the
+  speaker is asserting that the listener holds some specific knowledge.
+- **Test**: delete "you know" from the English. If the factual content is
+  unchanged, it is a filler — do NOT write 你知道.
+- Choose by function:
+  - **Seeking agreement** (tag position): "It's hard, you know?" -> "很难，对吧？" / "挺难的，是吧？"
+  - **Pause / hedge mid-clause** (parenthetical, no content):
+    "The economy is, you know, bad." -> "经济嘛...挺差的。"
+    Usually best **omitted**: "to, you know, build pipelines" -> "去搭流水线"
+  - **Leading into an explanation** (clause-initial):
+    "You know, I think..." -> "你想啊，我觉得..." / "这么说吧，我觉得..."
+  - **Softening a blunt claim**: "You know, that's just not true." -> "说实话，这就不对。"
+- ✅ **The rare literal case**: keep "你知道的" / "你也知道" ONLY when the speaker
+  really refers to knowledge the listener holds and the clause still works as a
+  statement about knowing:
+  - "You know the numbers better than I do." -> "这些数字你比我清楚。"
+  - "Unlike text, you know when the input ends." -> "不像文本，你能知道输入什么时候结束。"
+
+### Other common markers
+- 🚫 **"I mean"**: "其实", "也就是说", "我是说"; omit when it only buys time. Not "我的意思是" in casual speech.
+- 🚫 **"Like"**: "像是...", "比如...", "大概"; omit as a pure pause.
+- 🚫 **"Actually"**: "其实", "实际上"; not "事实上" when it is only a softener.
+- 🚫 **"Literally"**: usually an intensifier -> "真的", "简直"; not "字面上".
+- 🚫 **"Basically"**: "说白了", "基本上"; often omit.
+- 🚫 **"Right?" / "Yeah?"**: "对吧？", "是吧？", "对不对？"
+- 🚫 **"You see"**: "你看", "你想想".
+- 🚫 **"Kind of / sort of"**: "有点", "算是"; often omit.
+- 🚫 **"I guess"**: "我猜", "估计", "大概吧".
+- **Consistency**: do not render one speaker's recurring tic with a different
+  Chinese word every time. Pick one or two equivalents and rotate between them.
 
 ## Cross-Block Sentences (跨行长句处理)
 English subtitles often split sentences across blocks. You MUST align the Chinese split to match the English break semantically if possible, or ensure the split flows naturally.

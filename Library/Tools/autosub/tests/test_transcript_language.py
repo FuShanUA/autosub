@@ -53,6 +53,24 @@ class TestTranscriptLanguage(unittest.TestCase):
             "我觉得这是一个很有趣的点，Vincent是Ventus AI的Co-Founder",
         )
 
+    def test_completed_checkpoint_branch_initializes_skip_loop_progress(self):
+        path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "..",
+                "transcriber",
+                "transcribe_engine.py",
+            )
+        )
+        with open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+        branch = source.split(
+            "elif total_duration > 0 and clip_start >= total_duration - 1.0:",
+            1,
+        )[1].split("else:", 1)[0]
+        self.assertIn("skip_loop_progress = True", branch)
+
     def test_normalizes_rolling_ai_and_anthropic_fragments(self):
         engine = _load_transcribe_engine()
         normalized = engine.normalize_transcript_text(
@@ -254,6 +272,41 @@ class TestTranscriptLanguage(unittest.TestCase):
         }
         for expected, segments in cases.items():
             self.assertEqual(engine.detect_primary_language(segments), expected)
+
+    def test_normalizes_source_language_codes(self):
+        engine = _load_transcribe_engine()
+        cases = {
+            "en-US": "en",
+            "zh-Hans": "zh",
+            "ja_JP": "ja",
+            "en": "en",
+            "": None,
+            None: None,
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(engine._normalize_language_code(source), expected)
+
+    def test_reads_adjacent_metadata_language(self):
+        engine = _load_transcribe_engine()
+        video_path = os.path.join(self.temp_dir, "video.mp4")
+        info_path = os.path.join(self.temp_dir, "video.info.json")
+        with open(info_path, "w", encoding="utf-8") as handle:
+            handle.write('{"language": "en-US"}')
+
+        self.assertEqual(engine._source_metadata_language(video_path), "en")
+
+    def test_pins_only_high_confidence_language_without_override(self):
+        engine = _load_transcribe_engine()
+        kwargs = {}
+        self.assertFalse(engine._apply_detected_language(kwargs, "en", 0.94))
+        self.assertNotIn("language", kwargs)
+
+        self.assertTrue(engine._apply_detected_language(kwargs, "en", 0.95))
+        self.assertEqual(kwargs["language"], "en")
+
+        self.assertFalse(engine._apply_detected_language(kwargs, "ja", 1.0))
+        self.assertEqual(kwargs["language"], "en")
 
     def test_fixes_terms_split_across_chunks(self):
         engine = _load_transcribe_engine()
