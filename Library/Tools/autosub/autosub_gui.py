@@ -583,16 +583,20 @@ BOX_GROUP_WIDTHS = (48, 268, 100, 100, 288)
 # Upload panels: three equal cards whose row shares the style card's right
 # edge. Controls keep a fixed requested width so a long collection name cannot
 # widen one panel and push the others out of the container.
-UPLOAD_ROW_PAD = 15
-
 # Width of the save/test button pair on the model section's right edge; the
 # 设为默认 button sits in a frame of the same width so both rows' left-hand
 # controls stop at the same distance from the right-hand group.
 KEY_GROUP_WIDTH = 206
+# Upload panels: three equal cards whose row shares the style card's right
+# edge. Controls keep a fixed requested width so a long collection name cannot
+# widen one panel and push the others out of the container.
 UPLOAD_PANEL_GAP = 8
 UPLOAD_LABEL_MIN = 162
 UPLOAD_ENTRY_WIDTH = 170
 UPLOAD_COMBO_WIDTH = 170
+# The task tab keeps its own content width instead of stretching across the
+# whole window, so the three label/control pairs stay grouped.
+TASK_CONTENT_WIDTH = 1200
 # Label for "no border colour" in the box border dropdowns.
 BOX_NONE_LABEL = "无"
 # Gap between the style matrix and the preview panel.
@@ -1154,7 +1158,14 @@ class AutoSubGUI:
         ctk.CTkFrame(self.tab1_body, height=20, corner_radius=0, fg_color="transparent").pack(fill="x")
 
         # 1. Input Section (Parent: tab1)
-        f1 = self._section(self.tab1_body, "输入源")
+        # The task tab's cards live in one fixed-width column so the control
+        # pairs keep a readable rhythm instead of spreading to the window edge.
+        self.tab1_wrap = ctk.CTkFrame(self.tab1_body, fg_color="transparent")
+        self.tab1_wrap.pack(anchor="w")
+        self.tab1_wrap.grid_columnconfigure(0, minsize=TASK_CONTENT_WIDTH)
+
+        f1 = self._section_frame(self.tab1_wrap, "输入源")
+        f1.master.grid(row=0, column=0, sticky="new", pady=(0, 36))
         self._form_grid(f1, action_min=112)
         self.create_entry_row(f1, "视频/URL", "input_var", 0, self.browse_video)
         self.create_entry_row(f1, "项目根目录", "output_dir_var", 1, self.browse_folder)
@@ -1176,7 +1187,8 @@ class AutoSubGUI:
         self.cookies_var.trace_add("write", self._on_cookies_mode_change)
 
         # 1.5 Execution Stages (Parent: tab1)
-        stage_frame = self._section(self.tab1_body, "执行环节")
+        stage_frame = self._section_frame(self.tab1_wrap, "执行环节")
+        stage_frame.master.grid(row=1, column=0, sticky="new", pady=(0, 36))
         stage_strip = ctk.CTkFrame(stage_frame, fg_color="transparent")
         stage_strip.pack(fill="x")
         self.transcription_enabled_var = tk.BooleanVar(
@@ -1203,7 +1215,8 @@ class AutoSubGUI:
         self._checkbox(stage_strip, "上传", self.upload_enabled_var).pack(side="left")
 
         # 2. Model configuration (Parent: tab1)
-        fm = self._section(self.tab1_body, "模型配置")
+        fm = self._section_frame(self.tab1_wrap, "模型配置")
+        fm.master.grid(row=2, column=0, sticky="new", pady=(0, 36))
         self._form_grid(fm)
 
         ctk.CTkLabel(fm, text="模型厂商").grid(row=0, column=0, sticky="e", pady=FIELD_ROW_PADY)
@@ -1277,7 +1290,8 @@ class AutoSubGUI:
         self._choice_combo(notes_wrap, "notes_level", NOTES_LEVELS, width=150).pack(side="left")
 
         # 2.5 Video processing (Parent: tab1)
-        fp = self._section(self.tab1_body, "影片处理")
+        fp = self._section_frame(self.tab1_wrap, "影片处理")
+        fp.master.grid(row=3, column=0, sticky="new", pady=(0, 36))
         self._form_grid(fp)
 
         ctk.CTkLabel(fp, text="压制画质").grid(row=0, column=0, sticky="e", pady=FIELD_ROW_PADY)
@@ -1418,7 +1432,7 @@ class AutoSubGUI:
 
         # 4.5 Platform uploads: three equal panels inside the same container.
         upload_row = ctk.CTkFrame(tab2_wrap, fg_color="transparent")
-        upload_row.grid(row=1, column=0, sticky="new", pady=(0, 36), padx=(0, UPLOAD_ROW_PAD))
+        upload_row.grid(row=1, column=0, sticky="new", pady=(0, 36))
         # Three equal panel columns separated by fixed spacer columns: padding
         # on the cards themselves would make the outer two wider than the middle.
         for col in (0, 2, 4):
@@ -1534,7 +1548,10 @@ class AutoSubGUI:
 
 
         # 4. Cloud Sync (Parent: tab2)
-        f4 = self._section(self.tab2_body, "Google Drive")
+        # Shares the fixed-width column so its edges line up with the style
+        # card and the upload panel row above it.
+        f4 = self._section_frame(tab2_wrap, "Google Drive")
+        f4.master.grid(row=2, column=0, sticky="new", pady=(0, 36))
         self.gdrive_section = f4.master
         # Trailing spacer: keeps the last card's bottom border inside the
         # scrollable viewport instead of clipped at its edge.
@@ -1624,9 +1641,12 @@ class AutoSubGUI:
         for col, (_key, _text, width) in enumerate(self.history_columns):
             self.history_body.grid_columnconfigure(col * 2, minsize=width, weight=0)
             self.history_body.grid_columnconfigure(col * 2 + 1, minsize=1, weight=0)
-        # A trailing slack column absorbs leftover width so user-set column
-        # sizes stay exact instead of being stretched by grid weights.
-        self.history_body.grid_columnconfigure(len(self.history_columns) * 2, minsize=0, weight=1)
+        # The last column absorbs leftover width so the table's right border
+        # always closes at the view's right edge. The other columns keep
+        # weight 0 so dragged widths stay exact.
+        self.history_body.grid_columnconfigure(
+            (len(self.history_columns) - 1) * 2, weight=1
+        )
         self._history_selected = None
         self._history_rows = []
         self._history_row_texts = {}
@@ -2830,6 +2850,10 @@ class AutoSubGUI:
             cell.bind("<Button-3>", lambda e, r=row, t=text: self._history_right_click(e, r, t))
             cell.bind("<Control-c>", lambda _e, t=text: self._copy_to_clipboard(t))
             cell.bind("<Command-c>", lambda _e, t=text: self._copy_to_clipboard(t))
+        # Internal grid line closing the row, matching the header separator.
+        ctk.CTkFrame(
+            self.history_body, height=1, corner_radius=0, fg_color="#EFEFF2",
+        ).grid(row=row + 1, column=0, columnspan=len(self.history_columns) * 2, sticky="ew")
         self._history_rows.append((row, cells))
 
     def _build_history_menu(self, row, text):
@@ -2868,7 +2892,7 @@ class AutoSubGUI:
         return "break"
 
     def _select_history_row(self, row, text=None):
-        self._history_selected = row - 2
+        self._history_selected = (row - 2) // 2
         if text is not None:
             self._history_clip = str(text)
         for target, cells in self._history_rows:
@@ -2914,7 +2938,9 @@ class AutoSubGUI:
         # record list stays available for selection and export.
         visible = self.task_history[:HISTORY_VISIBLE_ROWS]
         for index, record in enumerate(visible):
-            self._render_history_row(index + 2, record)
+            # Data rows and their closing grid lines alternate, so each record
+            # owns two grid rows.
+            self._render_history_row(2 + 2 * index, record)
         if not visible:
             ctk.CTkLabel(
                 self.history_body,
@@ -2931,7 +2957,7 @@ class AutoSubGUI:
                 font=(self.ui_font[0], self.ui_font[1] - 1),
                 anchor="w",
             ).grid(
-                row=len(visible) + 2, column=0,
+                row=2 + 2 * len(visible), column=0,
                 columnspan=len(self.history_columns) * 2, sticky="w", padx=10, pady=6,
             )
 

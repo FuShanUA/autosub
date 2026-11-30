@@ -137,11 +137,17 @@ class TestAutoSubGUIEditing(unittest.TestCase):
         self.assertGreater(panels[0].winfo_width(), 100)
         self.assertEqual(len({p.winfo_y() for p in panels}), 1)
         self.assertEqual([p.winfo_x() for p in panels], sorted(p.winfo_x() for p in panels))
-        # Their shared right edge lines up with the preview's right edge.
-        canvas = self.gui.style_preview_canvas
+        # Their shared right edge is the style card's right edge, which the
+        # Google Drive card below also closes on.
+        card = self.gui.style_preview_canvas.master.master.master
         self.assertAlmostEqual(
             panels[2].winfo_rootx() + panels[2].winfo_width(),
-            canvas.winfo_rootx() + canvas.winfo_width(),
+            card.winfo_rootx() + card.winfo_width(),
+            delta=2,
+        )
+        self.assertAlmostEqual(
+            self.gui.gdrive_section.winfo_rootx() + self.gui.gdrive_section.winfo_width(),
+            card.winfo_rootx() + card.winfo_width(),
             delta=2,
         )
         # Matching rows of the panels sit at the same height.
@@ -242,8 +248,17 @@ class TestAutoSubGUIEditing(unittest.TestCase):
         # back by the grid; a slack column absorbs the leftover space.
         self.assertEqual(int(body.grid_columnconfigure(2)["weight"]), 0)
         self.assertEqual(
-            int(body.grid_columnconfigure(len(self.gui.history_columns) * 2)["weight"]), 1
+            int(body.grid_columnconfigure((len(self.gui.history_columns) - 1) * 2)["weight"]), 1
         )
+
+    def test_history_rows_are_closed_by_grid_lines(self):
+        for row, _cells in self.gui._history_rows:
+            separators = [
+                w for w in self.gui.history_body.winfo_children()
+                if isinstance(w, ctk.CTkFrame) and w.winfo_reqheight() == 1
+                and str(w.grid_info().get("row")) == str(row + 1)
+            ]
+            self.assertEqual(len(separators), 1, row)
 
     def test_history_long_source_keeps_trailing_columns_visible(self):
         gui = self.gui
@@ -270,6 +285,9 @@ class TestAutoSubGUIEditing(unittest.TestCase):
         last_col = len(gui.history_columns) - 1
         cell = gui._history_cells[last_col][0]
         self.assertLessEqual(cell.winfo_x() + cell.winfo_width(), body_width + 1)
+        # The last column stretches to the view's right edge instead of
+        # leaving dead space before the table border.
+        self.assertGreater(cell.winfo_x() + cell.winfo_width(), body_width - 20)
         # The oversized source cell wraps instead of stretching its column.
         source = gui._history_cells[2][0]
         self.assertLessEqual(source.winfo_reqwidth(), source.winfo_width() + 30)
