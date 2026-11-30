@@ -1,5 +1,5 @@
 {
-    "input": "/Users/shanfu/Downloads/OpenXiaZai/[03] - Harnoor Singh - Spencer Huang explains training to deployment - parallely!   Ful [local]/Harnoor Singh - Spencer Huang explains training to deployment - parallely!   Full video__hardsub.mp4",
+    "input": "https://youtu.be/XgC1QTs6A2U",
     "output_dir": "",
     "vendor": "Alibaba (Bailian)",
     "llm_vendor": "Alibaba (Bailian)",
@@ -43,7 +43,7 @@
     "note_outline_color": "White",
     "cn_outline_color": "Black",
     "en_outline_color": "Black",
-    "jp_type": "bold",
+    "jp_type": "normal",
     "jp_color": "White",
     "jp_outline_color": "Black",
     "sync_gdrive": "18iAFFSuHQmZlxVN0dri1Gbje9SmpS96f",
@@ -54,6 +54,9 @@
     "upload_enabled": true,
     "wechat_enabled": true,
     "wechat_public": false,
+    "bili_public": false,
+    "wechat_collection": "",
+    "wechat_collections": [],
     "vendor_default_models": {
         "Alibaba (Bailian)": "glm-5.2"
     }

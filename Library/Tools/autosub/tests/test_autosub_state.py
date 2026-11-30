@@ -299,10 +299,12 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui.current_processes = [FakeProcess(101), FakeProcess(202)]
         gui._process_lock = threading.Lock()
         gui.is_paused = False
-        pause_texts = []
-        gui.pause_btn = SimpleNamespace(
-            configure=lambda **kwargs: pause_texts.append(kwargs.get("text"))
+        state_texts = []
+        gui.start_btn = SimpleNamespace(
+            configure=lambda **kwargs: state_texts.append(kwargs.get("text"))
         )
+        gui.stop_btn = SimpleNamespace(configure=lambda **kwargs: None)
+        gui._run_state = "running"
         logs = []
         gui.log = logs.append
 
@@ -318,7 +320,7 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
 
         self.assertIn("⏸️ 已暂停 2 个进程", logs)
         self.assertIn("▶️ 已继续 2 个进程", logs)
-        self.assertEqual(pause_texts, ["继续", "暂停"])
+        self.assertEqual(state_texts, ["继续", "暂停"])
 
     def test_gui_progress_maps_stage_percent_to_normalized_bar(self):
         """A stage's 100% must not fill the whole workflow bar."""
@@ -367,49 +369,6 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui._reset_progress(stage="upload")
         gui._update_progress_from_log("覆盖率 90%，不是进度行")
         self.assertEqual(gui.progress_var.get(), 0.0)
-
-    def test_upload_only_leaves_platform_uploads_to_worker(self):
-        """Upload-only must not let autosub.py bypass ad removal and job setup."""
-        import autosub_gui
-
-        gui = autosub_gui.AutoSubGUI.__new__(autosub_gui.AutoSubGUI)
-        gui.root = SimpleNamespace(after=lambda _delay, callback: callback())
-        gui._upload_abort = threading.Event()
-        notebook_calls = []
-        gui.notebook = SimpleNamespace(set=notebook_calls.append)
-        gui.start_btn = SimpleNamespace(configure=lambda **_kwargs: None)
-        gui.upload_btn = SimpleNamespace(configure=lambda **_kwargs: None)
-        gui.stop_btn = SimpleNamespace(configure=lambda **_kwargs: None)
-        gui.progress_var = SimpleNamespace(get=lambda: 0.0, set=lambda _value: None)
-        gui.status_label = SimpleNamespace(configure=lambda **_kwargs: None)
-        gui.log_text = SimpleNamespace(
-            configure=lambda **_kwargs: None,
-            delete=lambda *_args: None,
-        )
-        gui.input_var = SimpleNamespace(get=lambda: "video.mp4")
-        gui.output_dir_var = SimpleNamespace(get=lambda: "")
-        gui.vendor_var = SimpleNamespace(get=lambda: "Alibaba (Bailian)")
-        gui.llm_model_var = SimpleNamespace(get=lambda: "qwen3.7-max")
-        gui.sync_gdrive_var = SimpleNamespace(get=lambda: "remote-folder")
-        gui.gdrive_enabled_var = SimpleNamespace(get=lambda: True)
-        gui.bili_enabled_var = SimpleNamespace(get=lambda: True)
-        gui.wechat_enabled_var = SimpleNamespace(get=lambda: True)
-        gui.wechat_public_var = SimpleNamespace(get=lambda: True)
-        gui.vendor_map = {"Alibaba (Bailian)": "dashscope"}
-
-        with patch.object(autosub_gui.threading, "Thread") as mock_thread, \
-             patch.object(gui, "_persist_input_value") as mock_persist:
-            mock_thread.return_value = SimpleNamespace(start=lambda: None)
-            gui.start_upload_only()
-
-        cmd = mock_thread.call_args.kwargs["args"][0]
-        mock_persist.assert_called_once_with("video.mp4")
-        self.assertEqual(notebook_calls, ["日志"])
-        self.assertIn("--upload-only", cmd)
-        self.assertNotIn("--sync-gdrive", cmd)
-        self.assertNotIn("--bili-upload", cmd)
-        self.assertNotIn("--wechat-upload", cmd)
-        self.assertNotIn("--wechat-public", cmd)
 
     def test_start_process_switches_to_log_tab(self):
         """Starting the main pipeline must immediately show the log page."""
@@ -470,6 +429,8 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui.note_outline_color_var = SimpleNamespace(get=lambda: "Black")
         gui.note_box_color_var = SimpleNamespace(get=lambda: "Black")
         gui.note_box_opacity_var = SimpleNamespace(get=lambda: 62)
+        gui.sub_border_color_var = SimpleNamespace(get=lambda: "")
+        gui.note_border_color_var = SimpleNamespace(get=lambda: "")
         gui.jp_type_var = SimpleNamespace(get=lambda: "")
         gui.jp_color_var = SimpleNamespace(get=lambda: "")
         gui.jp_outline_color_var = SimpleNamespace(get=lambda: "")
@@ -544,6 +505,8 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui.note_outline_color_var = SimpleNamespace(get=lambda: "Black")
         gui.note_box_color_var = SimpleNamespace(get=lambda: "Black")
         gui.note_box_opacity_var = SimpleNamespace(get=lambda: 62)
+        gui.sub_border_color_var = SimpleNamespace(get=lambda: "")
+        gui.note_border_color_var = SimpleNamespace(get=lambda: "")
         gui.jp_type_var = SimpleNamespace(get=lambda: "")
         gui.jp_color_var = SimpleNamespace(get=lambda: "")
         gui.jp_outline_color_var = SimpleNamespace(get=lambda: "")
@@ -645,7 +608,7 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
             handle.write("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
         with open(os.path.join(complete_dir, "video_hardsub.mp4"), "wb") as handle:
             handle.write(b"video")
-        for marker in (".synced", ".bili_uploaded", ".wechat_uploaded"):
+        for marker in (".synced", ".bili_uploaded", ".wechat_uploaded", ".xhs_uploaded"):
             with open(os.path.join(complete_dir, marker), "w", encoding="utf-8") as handle:
                 handle.write("1")
         os.makedirs(os.path.join(complete_dir, "noads"))
@@ -670,12 +633,13 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         self.assertIn("GDrive", complete["completed"])
         self.assertIn("B站", complete["completed"])
         self.assertIn("微信", complete["completed"])
+        self.assertIn("小红书", complete["completed"])
         self.assertIn("去广告", complete["completed"])
         self.assertEqual(complete["missing"], [])
 
         self.assertEqual(partial["source"], partial_source)
         self.assertEqual(partial["status"], "本地完成，上传未完成")
-        self.assertEqual(partial["missing"], ["GDrive", "B站", "微信"])
+        self.assertEqual(partial["missing"], ["GDrive", "B站", "微信", "小红书"])
         self.assertEqual(failed["status"], "未生成字幕和压制视频")
 
     def test_history_index_survives_app_update(self):

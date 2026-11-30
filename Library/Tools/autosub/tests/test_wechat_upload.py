@@ -92,6 +92,31 @@ class TestAutosubWechatCommand(unittest.TestCase):
         finally:
             sys.modules.pop("autosub_wechat_command_under_test", None)
 
+    def test_wechat_command_carries_collection_and_explicit_form_title(self):
+        spec, module = self._load_module()
+        try:
+            spec.loader.exec_module(module)
+            with tempfile.TemporaryDirectory() as temp_dir:
+                python, script, video = self._make_upload_fixture(temp_dir)
+
+                with patch.object(module, "WECHAT_SCRIPT", script), \
+                     patch.object(module, "WECHAT_PYTHON", python), \
+                     patch.object(module, "find_hardsub_video", lambda _workdir: video), \
+                     patch.object(module, "get_video_duration", lambda _path: 600):
+                    cmd = module.build_wechat_cmd(
+                        temp_dir,
+                        title="数据要素十五讲",
+                        collection="数据要素",
+                    )
+
+                self.assertEqual(cmd[4], "数据要素十五讲")
+                self.assertIn("--collection", cmd)
+                self.assertEqual(cmd[cmd.index("--collection") + 1], "数据要素")
+                # An explicit form title must survive subtitle auto-titling.
+                self.assertIn("--no_auto_title", cmd)
+        finally:
+            sys.modules.pop("autosub_wechat_command_under_test", None)
+
     def test_wechat_command_accepts_video_over_ten_minutes(self):
         spec, module = self._load_module()
         try:

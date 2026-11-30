@@ -44,6 +44,49 @@ class SrtToAssTests(unittest.TestCase):
 
         self.assertIn("한국어 자막", content)
 
+    def test_box_border_draws_a_ring_around_the_fill(self):
+        """A border colour adds a ring event; empty keeps the single flat rect."""
+        parsed = [
+            {"s": "0:00:01.00", "e": "0:00:03.00", "cn": "数据要素", "en": "Data"}
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plain_path = os.path.join(temp_dir, "plain.ass")
+            srt_to_ass.generate_ass(parsed, plain_path, srt_to_ass.TkinterConfig())
+            with open(plain_path, encoding="utf-8") as handle:
+                plain_boxes = self._drawings(handle.read(), "BoxBase")
+
+            config = srt_to_ass.TkinterConfig()
+            config.sub_border_color = "White"
+            config.note_box = True
+            config.note_border_color = "Gray"
+            config.annotations = [{"start": 1.0, "end": 4.0, "text": "数据要素：生产要素"}]
+            bordered_path = os.path.join(temp_dir, "bordered.ass")
+            srt_to_ass.generate_ass(parsed, bordered_path, config)
+            with open(bordered_path, encoding="utf-8") as handle:
+                bordered = handle.read()
+
+        self.assertEqual(len(plain_boxes), 1)
+        sub_boxes = self._drawings(bordered, "BoxBase")
+        note_boxes = self._drawings(bordered, "NoteBox")
+        # Ring first (four edge quads), then the inset fill.
+        self.assertEqual(len(sub_boxes), 2)
+        self.assertIn("\\c&HFFFFFF&", sub_boxes[0])
+        self.assertEqual(sub_boxes[0].count("m "), 4)
+        self.assertIn("\\c&H101010&", sub_boxes[1])
+        self.assertEqual(sub_boxes[1].count("m "), 1)
+        self.assertEqual(len(note_boxes), 2)
+        self.assertIn("\\c&H404040&", note_boxes[0])
+        self.assertIn("\\c&H101010&", note_boxes[1])
+
+    @staticmethod
+    def _drawings(content, style):
+        """Drawing payloads written for one box style, in file order."""
+        return [
+            line.split(",,", 1)[1]
+            for line in content.splitlines()
+            if line.startswith("Dialogue:") and f",{style}," in line
+        ]
+
 
 if __name__ == "__main__":
     unittest.main()

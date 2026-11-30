@@ -16,6 +16,7 @@
     "bg_box": true,
   "bg_opacity": 81,
   "bg_color": "Black",
+  "sub_border_color": "",
   "notes_level": "off",
   "note_top": 12,
   "note_box": false,
@@ -33,5 +34,6 @@
   "note_color": "White",
   "note_outline_color": "Black",
   "note_box_color": "Black",
-  "note_box_opacity": 62
+  "note_box_opacity": 62,
+  "note_border_color": ""
 }

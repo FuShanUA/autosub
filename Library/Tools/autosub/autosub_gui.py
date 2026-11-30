@@ -15,6 +15,10 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk
 import customtkinter as ctk
 from ttkbootstrap.style import Style
 
+# Windows hides console windows for child processes with this flag; other
+# platforms ignore it.
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 class ProcessTree:
     """Manages cross-platform process suspension and termination."""
     @staticmethod
@@ -59,6 +63,11 @@ SETTINGS_FILE = os.path.join(CURRENT_DIR, "settings.json")
 DEFAULTS_FILE = os.path.join(CURRENT_DIR, "defaults.json")
 # Shown in the B站 合集 dropdown when the uploader should pick the season itself.
 BILI_SEASON_AUTO = "智能识别 (Auto)"
+# Shown in the WeChat collection dropdown when the uploader should pick the
+# collection itself, mirroring BILI_SEASON_AUTO.
+WECHAT_COLLECTION_AUTO = "智能识别 (Auto)"
+# Rows rendered in the history table; scanning keeps the full record list.
+HISTORY_VISIBLE_ROWS = 120
 HISTORY_FILE = os.path.join(
     os.path.expanduser("~"), ".autosub", "history.json"
 )
@@ -178,7 +187,8 @@ def _history_timestamp(workdir):
         os.path.join(workdir, name)
         for name in names
         if name in {
-            ".burn_complete", ".synced", ".bili_uploaded", ".wechat_uploaded"
+            ".burn_complete", ".synced", ".bili_uploaded", ".wechat_uploaded",
+            ".xhs_uploaded"
         } or os.path.splitext(name)[1].lower() in VIDEO_EXTS
     )
     latest = 0.0
@@ -226,6 +236,7 @@ def scan_task_history(base_dir, limit=300):
             ("GDrive", ".synced"),
             ("B站", ".bili_uploaded"),
             ("微信", ".wechat_uploaded"),
+            ("小红书", ".xhs_uploaded"),
         ):
             if _history_marker(workdir, marker):
                 completed.append(label)
@@ -553,19 +564,41 @@ def _sorted_by_pinyin(labels):
 # padding, line leading and font scaling on screen match the burned result
 # instead of being a second, drifting implementation.
 STYLE_ROW_PADY = 7
+# App-wide standard gap between a label and the control it names. Every row
+# uses this instead of a per-widget padx so columns stay aligned.
+LABEL_GAP = 6
 STYLE_SIZE_WIDTH = 90
 STYLE_COLOR_WIDTH = 140
 STYLE_COLOR_CHOICES = [
     "White", "Gold", "Yellow", "Orange", "Red", "Pink",
     "Purple", "Blue", "Cyan", "Green", "Gray", "Black",
 ]
-PREVIEW_WIDTH = 520
-PREVIEW_HEIGHT = 293
+PREVIEW_WIDTH = 460
+PREVIEW_HEIGHT = 259
 PREVIEW_SAMPLE_CN = "数据要素正在成为新的生产资料"
 PREVIEW_SAMPLE_EN = "Data is becoming a factor of production"
 PREVIEW_SAMPLE_NOTE = "数据要素：数据作为生产不可或缺的元素"
 # Group widths inside a background-box row: checkbox, opacity, colour, offset.
-BOX_GROUP_WIDTHS = (30, 200, 100, 210)
+BOX_GROUP_WIDTHS = (48, 268, 100, 100, 288)
+# Upload panels: three equal cards whose row shares the style card's right
+# edge. Controls keep a fixed requested width so a long collection name cannot
+# widen one panel and push the others out of the container.
+UPLOAD_ROW_PAD = 15
+
+# Width of the save/test button pair on the model section's right edge; the
+# 设为默认 button sits in a frame of the same width so both rows' left-hand
+# controls stop at the same distance from the right-hand group.
+KEY_GROUP_WIDTH = 206
+UPLOAD_PANEL_GAP = 8
+UPLOAD_LABEL_MIN = 162
+UPLOAD_ENTRY_WIDTH = 170
+UPLOAD_COMBO_WIDTH = 170
+# Label for "no border colour" in the box border dropdowns.
+BOX_NONE_LABEL = "无"
+# Gap between the style matrix and the preview panel.
+PREVIEW_GAP = 24
+# Left indent of a section title sitting on the card border.
+SECTION_TITLE_INDENT = 28
 # Column widths of the subtitle style matrix: font, size, type, colour, stroke.
 STYLE_MATRIX_WIDTHS = (170, 60, 210, 92, 92)
 PREVIEW_BACKDROP_TOP = (0x3B, 0x42, 0x52)
@@ -603,7 +636,7 @@ CHOICE_LABELS = {
     "sensitive_level": {"strict": "严格", "balanced": "平衡", "loose": "宽松"},
     "layout": {"bilingual": "双语", "cn": "仅中文", "en": "仅英文"},
     "main_lang": {"cn": "中文", "en": "英文"},
-    "cookies": {"None": "不使用"},
+    "cookies": {"None": "不使用", "local": "本地文件"},
 }
 TYPE_LABELS = {"normal": "正常", "italic": "斜体", "bold": "加粗", "outline": "描边"}
 SUBTITLE_TYPE_VALUES = ["normal", "italic", "bold", "outline"]
@@ -721,6 +754,19 @@ def mix_colors(base, overlay, weight):
 
 def rgb_to_hex(color):
     return "#%02X%02X%02X" % tuple(int(min(max(c, 0), 255)) for c in color)
+
+
+def preview_border_rgb(value):
+    """(r, g, b) for a box border colour, or None when no border is selected."""
+    raw = str(value or "").strip()
+    if not raw or raw.lower() in ("none", "null", "无"):
+        return None
+    return ass_box_color_to_rgb(raw)
+
+
+def preview_border_width(height):
+    """Border ring thickness in preview pixels, scaled from the 1080p design."""
+    return max(2, int(round(float(height) * 3.0 / 1080.0)))
 
 
 def subtitle_preview_plan(width, height, options):
@@ -863,11 +909,14 @@ def subtitle_preview_plan(width, height, options):
         "box": box,
         "box_opacity": min(max(opacity, 0.0), 100.0) / 100.0,
         "box_color": ass_box_color_to_rgb(options.get("bg_color") or "Black"),
+        "box_border": preview_border_rgb(options.get("sub_border_color")),
         "lines": lines,
         "note": note,
         "note_box": note_box,
         "note_box_opacity": min(max(note_opacity, 0.0), 100.0) / 100.0,
         "note_box_color": ass_box_color_to_rgb(options.get("note_box_color") or "Black"),
+        "note_box_border": preview_border_rgb(options.get("note_border_color")),
+        "border_width": preview_border_width(height),
     }
 
 
@@ -997,6 +1046,7 @@ class AutoSubGUI:
             "remove_sensitive": False, "sensitive_level": "strict",
             "ad_detector": "auto", "ad_cut_mode": "auto", "quality": "high",
             "notes_level": NOTES_LEVEL_DEFAULT, "note_top": NOTE_TOP_DEFAULT,
+            "cookies_path": "",
             "cn_outline_color": "Black", "en_outline_color": "Black",
             "note_color": "White", "note_outline_color": "Black",
             "note_box_color": "Black", "note_box_opacity": 62,
@@ -1087,6 +1137,8 @@ class AutoSubGUI:
             scrollbar_button_hover_color="#AEAEB2",
         )
         self.tab2_body.pack(fill="both", expand=True)
+        # Room for section legends that straddle the first card's top border.
+        ctk.CTkFrame(self.tab2_body, height=20, corner_radius=0, fg_color="transparent").pack(fill="x")
 
         # The task tab now carries four sections; at the minimum window height
         # the last one would otherwise be clipped, so it scrolls like the
@@ -1099,82 +1151,99 @@ class AutoSubGUI:
             scrollbar_button_hover_color="#AEAEB2",
         )
         self.tab1_body.pack(fill="both", expand=True)
+        ctk.CTkFrame(self.tab1_body, height=20, corner_radius=0, fg_color="transparent").pack(fill="x")
 
         # 1. Input Section (Parent: tab1)
         f1 = self._section(self.tab1_body, "输入源")
-        f1.pack(fill="x", pady=(0, 12))
-        self._field_grid(f1)
-        self.create_entry_row(f1, "视频/URL:", "input_var", 0, self.browse_video)
-        
-        # Cookies Row (Dropdown + Entry)
-        ctk.CTkLabel(f1, text="Cookies:").grid(row=1, column=0, sticky="w", pady=FIELD_ROW_PADY)
-        self.cookies_combo = self._choice_combo(
-            f1,
-            "cookies",
-            ["None", "chrome", "safari", "firefox", "edge"],
-            readonly=False,
-            width=420,
-        )
-        self.cookies_combo.grid(row=1, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
-        self._button(f1, "选择...", self.browse_cookies).grid(row=1, column=2, pady=FIELD_ROW_PADY)
+        self._form_grid(f1, action_min=112)
+        self.create_entry_row(f1, "视频/URL", "input_var", 0, self.browse_video)
+        self.create_entry_row(f1, "项目根目录", "output_dir_var", 1, self.browse_folder)
 
-        self.create_entry_row(f1, "项目根目录:", "output_dir_var", 2, self.browse_folder)
+        # Cookies row: mode dropdown plus a path entry whose right edge shares
+        # the anchor line of the browse buttons.
+        ctk.CTkLabel(f1, text="Cookies").grid(row=2, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        cookies_wrap = ctk.CTkFrame(f1, fg_color="transparent")
+        cookies_wrap.grid(row=2, column=1, columnspan=4, sticky="ew", padx=(6, 0), pady=FIELD_ROW_PADY)
+        self.cookies_combo = self._choice_combo(
+            cookies_wrap,
+            "cookies",
+            ["None", "chrome", "safari", "firefox", "edge", "local"],
+        )
+        self.cookies_combo.pack(side="left")
+        self.cookies_path_var = tk.StringVar(value=str(self.settings.get("cookies_path", "")))
+        self.cookies_path_entry = self._text_entry(cookies_wrap, self.cookies_path_var)
+        self._sync_cookies_path_state()
+        self.cookies_var.trace_add("write", self._on_cookies_mode_change)
 
         # 1.5 Execution Stages (Parent: tab1)
         stage_frame = self._section(self.tab1_body, "执行环节")
-        stage_frame.pack(fill="x", pady=(0, 12))
+        stage_strip = ctk.CTkFrame(stage_frame, fg_color="transparent")
+        stage_strip.pack(fill="x")
         self.transcription_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("transcription_enabled", True))
         )
-        self._checkbox(stage_frame, "转录", self.transcription_enabled_var).grid(row=0, column=0, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self._checkbox(stage_strip, "转录", self.transcription_enabled_var).pack(side="left", padx=(0, 24))
         self.translation_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("translation_enabled", True))
         )
-        self._checkbox(stage_frame, "翻译", self.translation_enabled_var).grid(row=0, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self._checkbox(stage_strip, "翻译", self.translation_enabled_var).pack(side="left", padx=(0, 24))
         self.burn_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("burn_enabled", True))
         )
-        self._checkbox(stage_frame, "烧制", self.burn_enabled_var).grid(row=0, column=2, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self._checkbox(stage_strip, "烧制", self.burn_enabled_var).pack(side="left", padx=(0, 24))
+        # Cutting stages sit between 烧制 and 上传: ticking them inserts the
+        # clean-cut step before anything is uploaded.
+        self.remove_ads_var = tk.BooleanVar(value=bool(self.settings.get("remove_ads", False)))
+        self._checkbox(stage_strip, "剪除广告", self.remove_ads_var).pack(side="left", padx=(0, 24))
+        self.remove_sensitive_var = tk.BooleanVar(value=bool(self.settings.get("remove_sensitive", False)))
+        self._checkbox(stage_strip, "剪除敏感", self.remove_sensitive_var).pack(side="left", padx=(0, 24))
         self.upload_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("upload_enabled", True))
         )
-        self._checkbox(stage_frame, "上传", self.upload_enabled_var).grid(row=0, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self._checkbox(stage_strip, "上传", self.upload_enabled_var).pack(side="left")
 
         # 2. Model configuration (Parent: tab1)
         fm = self._section(self.tab1_body, "模型配置")
-        fm.pack(fill="x", pady=(0, 12))
-        self._field_grid(fm)
+        self._form_grid(fm)
 
-        ctk.CTkLabel(fm, text="模型厂商:").grid(row=0, column=0, sticky="w", pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fm, text="模型厂商").grid(row=0, column=0, sticky="e", pady=FIELD_ROW_PADY)
         current_vendor = str(
             self.settings.get("llm_vendor", self.settings.get("vendor", ""))
         )
         vendors = list(self.vendor_map.keys())
         if current_vendor not in vendors:
             current_vendor = "Alibaba (Bailian)"
-            
+
         self.vendor_var = tk.StringVar(value=current_vendor)
-        self.vendor_combo = self._combo(fm, variable=self.vendor_var, values=vendors, state="readonly", width=FIELD_CONTROL_MIN)
-        self.vendor_combo.grid(row=0, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self.vendor_combo = self._combo(fm, variable=self.vendor_var, values=vendors, state="readonly", width=150)
+        self.vendor_combo.grid(row=0, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
         self.vendor_combo.bind("<<ComboboxSelected>>", self.on_vendor_change)
 
-        ctk.CTkLabel(fm, text="选择模型:").grid(row=0, column=2, sticky="w", pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fm, text="选择模型").grid(row=0, column=2, sticky="e", pady=FIELD_ROW_PADY)
         self.llm_model_var = tk.StringVar(value=str(self.settings.get("llm_model", "")))
-        self.llm_combo = self._combo(fm, variable=self.llm_model_var, width=340)
-        self.llm_combo.grid(row=0, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        self.llm_combo = self._combo(fm, variable=self.llm_model_var, width=150)
+        self.llm_combo.grid(row=0, column=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
         self.llm_combo.bind("<<ComboboxSelected>>", self.on_model_select)
-        self._button(fm, "设为默认", self.set_llm_model_default, width=100).grid(row=0, column=4, padx=5, pady=FIELD_ROW_PADY)
+        default_wrap = ctk.CTkFrame(fm, fg_color="transparent")
+        default_wrap.grid(row=0, column=4, sticky="e", pady=FIELD_ROW_PADY)
+        default_wrap.grid_columnconfigure(0, minsize=KEY_GROUP_WIDTH - 100)
+        self._button(default_wrap, "设为默认", self.set_llm_model_default, width=100).grid(
+            row=0, column=1, sticky="e"
+        )
 
-        self.api_key_label = ctk.CTkLabel(fm, text="API Key:")
-        self.api_key_label.grid(row=1, column=0, sticky="w", pady=FIELD_ROW_PADY)
+        self.api_key_label = ctk.CTkLabel(fm, text="API Key")
+        self.api_key_label.grid(row=1, column=0, sticky="e", pady=FIELD_ROW_PADY)
         self.api_key_var = tk.StringVar()
-        self.api_key_entry = self._entry(fm, textvariable=self.api_key_var, show="*", width=340)
-        self.api_key_entry.grid(row=1, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        api_wrap = self._text_entry(fm, self.api_key_var, show="*")
+        self.api_key_entry = api_wrap.entry
+        api_wrap.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
         self.api_key_entry.bind("<FocusOut>", lambda e: self.on_vendor_change(None))
-        self._button(fm, "保存该密钥", self.save_api_key, width=110).grid(row=1, column=2, sticky="e", pady=FIELD_ROW_PADY)
-        self._button(fm, "测试连接", self.test_connection, width=110).grid(row=1, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        key_btns = ctk.CTkFrame(fm, fg_color="transparent")
+        key_btns.grid(row=1, column=4, sticky="e", pady=FIELD_ROW_PADY)
+        self._button(key_btns, "保存密钥", self.save_api_key, width=100).pack(side="left")
+        self._button(key_btns, "测试连接", self.test_connection, width=100).pack(side="left", padx=(6, 0))
 
-        ctk.CTkLabel(fm, text="转录模型:").grid(row=2, column=0, sticky="w", pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fm, text="转录模型").grid(row=2, column=0, sticky="e", pady=FIELD_ROW_PADY)
         configured_model = str(self.settings.get("model", "large-v2"))
         if self.settings.get("quick") and configured_model != "source-subs":
             configured_model = "source-subs"
@@ -1191,60 +1260,42 @@ class AutoSubGUI:
                 "medium",
                 "small",
             ],
-            width=FIELD_CONTROL_MIN,
-        ).grid(row=2, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
-
+            width=150,
+        ).grid(row=2, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
         self.multilang_var = tk.BooleanVar(value=bool(self.settings.get("multilang", False)))
         self._checkbox(fm, "多语言检测（混合语言视频自动分段检测）", self.multilang_var).grid(
-            row=2, column=2, columnspan=4, sticky="w", pady=FIELD_ROW_PADY
+            row=2, column=2, columnspan=3, sticky="w", padx=(24, 0), pady=FIELD_ROW_PADY
         )
 
-        ctk.CTkLabel(fm, text="翻译策略:").grid(row=3, column=0, sticky="w", pady=FIELD_ROW_PADY)
-        self._choice_combo(fm, "trans_mode", ["balanced", "paraphrase"], width=FIELD_CONTROL_MIN).grid(row=3, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
-
-        ctk.CTkLabel(fm, text="内容语气:").grid(row=3, column=2, sticky="w", pady=FIELD_ROW_PADY)
-        self._choice_combo(fm, "style", ["auto", "casual", "formal", "edgy"], width=FIELD_CONTROL_MIN).grid(row=3, column=3, sticky="w", padx=5, pady=FIELD_ROW_PADY)
-
-        ctk.CTkLabel(fm, text="术语注释:").grid(row=3, column=4, sticky="w", pady=FIELD_ROW_PADY)
-        self._choice_combo(fm, "notes_level", NOTES_LEVELS, width=FIELD_CONTROL_MIN).grid(row=3, column=5, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fm, text="翻译策略").grid(row=3, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        self._choice_combo(fm, "trans_mode", ["balanced", "paraphrase"], width=150).grid(row=3, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fm, text="内容语气").grid(row=3, column=2, sticky="e", pady=FIELD_ROW_PADY)
+        self._choice_combo(fm, "style", ["auto", "casual", "formal", "edgy"], width=150).grid(row=3, column=3, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        notes_wrap = ctk.CTkFrame(fm, fg_color="transparent")
+        notes_wrap.grid(row=3, column=4, sticky="e", pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(notes_wrap, text="术语注释").pack(side="left", padx=(0, 6))
+        self._choice_combo(notes_wrap, "notes_level", NOTES_LEVELS, width=150).pack(side="left")
 
         # 2.5 Video processing (Parent: tab1)
         fp = self._section(self.tab1_body, "影片处理")
-        fp.pack(fill="x", pady=(0, 12))
-        self._field_grid(fp)
+        self._form_grid(fp)
 
-        ctk.CTkLabel(fp, text="压制画质:").grid(row=0, column=0, sticky="w", pady=FIELD_ROW_PADY)
-        self._choice_combo(fp, "quality", ["standard", "high", "lossless"], width=FIELD_CONTROL_MIN).grid(row=0, column=1, sticky="w", padx=5, pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fp, text="压制画质").grid(row=0, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        self._choice_combo(fp, "quality", ["standard", "high", "lossless"], width=150).grid(row=0, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
 
-        # The cut toggles and their mode dropdowns are packed into one strip so
-        # each label sits right next to the checkbox it belongs to instead of
-        # being pushed to the next grid column pair.
-        ad_row = ctk.CTkFrame(fp, fg_color="transparent")
-        ad_row.grid(row=1, column=0, columnspan=6, sticky="w", pady=FIELD_ROW_PADY)
-        self.remove_ads_var = tk.BooleanVar(value=bool(self.settings.get("remove_ads", False)))
-        self._checkbox(ad_row, "剪除广告片段", self.remove_ads_var).pack(side="left")
-        ctk.CTkLabel(ad_row, text="广告检测:").pack(side="left", padx=(18, 4))
-        self._choice_combo(ad_row, "ad_detector", ["auto", "visual", "llm"], width=170).pack(side="left")
-        ctk.CTkLabel(ad_row, text="剪切方式:").pack(side="left", padx=(18, 4))
-        self._choice_combo(ad_row, "ad_cut_mode", ["auto", "precise", "reencode", "legacy"], width=170).pack(side="left")
+        ctk.CTkLabel(fp, text="广告检测").grid(row=1, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        self._choice_combo(fp, "ad_detector", ["auto", "visual", "llm"], width=150).grid(row=1, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fp, text="政审标准").grid(row=1, column=2, sticky="e", pady=FIELD_ROW_PADY)
+        self._choice_combo(fp, "sensitive_level", ["strict", "balanced", "loose"], width=150).grid(row=1, column=3, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        cut_wrap = ctk.CTkFrame(fp, fg_color="transparent")
+        cut_wrap.grid(row=1, column=4, sticky="e", pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(cut_wrap, text="剪切方式").pack(side="left", padx=(0, 6))
+        self._choice_combo(cut_wrap, "ad_cut_mode", ["auto", "precise", "reencode", "legacy"], width=150).pack(side="left")
 
-        sens_row = ctk.CTkFrame(fp, fg_color="transparent")
-        sens_row.grid(row=2, column=0, columnspan=6, sticky="w", pady=FIELD_ROW_PADY)
-        self.remove_sensitive_var = tk.BooleanVar(value=bool(self.settings.get("remove_sensitive", False)))
-        self._checkbox(sens_row, "剪除政治敏感内容（严格）", self.remove_sensitive_var).pack(side="left")
-        ctk.CTkLabel(sens_row, text="政审标准:").pack(side="left", padx=(18, 4))
-        self._choice_combo(sens_row, "sensitive_level", ["strict", "balanced", "loose"], width=170).pack(side="left")
 
-        # 3. Subtitle Style (Parent: tab2)
-        f3 = self._section(self.tab2_body, "字幕样式")
-        f3.pack(fill="x", pady=(0, 12))
-        layout_map = self._choice_map("layout", ["bilingual", "cn", "en"])
-        main_lang_map = self._choice_map("main_lang", ["cn", "en"])
-        self.create_style_row(
-            f3, "布局模式:", "layout_var", list(layout_map),
-            "首选语言:", "main_lang_var", list(main_lang_map), 0, w1=170, w2=110,
-            m1=layout_map, m2=main_lang_map,
-        )
+        # 3. Subtitle Style (Parent: tab2). The style card, preview and the
+        # three upload panels share one fixed-width container so their right
+        # edges line up.
         cn_choices, cn_map = system_font_choices("cn", self.settings.get("cn_font", "STKaiti"))
         en_choices, en_map = system_font_choices("en", self.settings.get("en_font", "Calibri"))
         jp_choices, jp_map = system_font_choices("jp", self.settings.get("jp_font", "Hiragino Maru Gothic ProN"))
@@ -1256,33 +1307,57 @@ class AutoSubGUI:
         color_choices = list(color_map)
         box_values = list(ass_box_color_map()) or ["Black"]
         box_map = {BOX_COLOR_LABELS.get(c, c): c for c in box_values}
+        box_choices = [BOX_NONE_LABEL] + list(box_map)
+        box_full_map = {BOX_NONE_LABEL: "", **box_map}
 
-        # The three rendered tracks share one column grid whose labels sit on
-        # top, so every setting of the same kind lines up vertically.
-        for col, width in enumerate(STYLE_MATRIX_WIDTHS, start=1):
-            f3.grid_columnconfigure(col, minsize=width)
+        font_width = max(
+            self._combo_width(c) for c in (cn_choices, en_choices, jp_choices, note_choices)
+        )
+        color_width = self._combo_width(color_choices)
+        matrix_w = 84 + (font_width + 18) + (76 + 18) + (214 + 18) + (color_width + 18) + color_width
+        container_w = 30 + matrix_w + PREVIEW_GAP + PREVIEW_WIDTH
+
+        # One fixed-width column shared by the style card and the upload panels,
+        # so their right edges line up. Grid (not a frozen pack_propagate frame)
+        # keeps the height content-driven; a fixed height clipped the panels.
+        tab2_wrap = ctk.CTkFrame(self.tab2_body, fg_color="transparent")
+        tab2_wrap.pack(anchor="w")
+        tab2_wrap.grid_columnconfigure(0, minsize=container_w)
+
+        f3 = self._section_frame(tab2_wrap, "字幕样式")
+        f3.master.grid(row=0, column=0, sticky="new", pady=(0, 36))
+        f3.grid_columnconfigure(0, minsize=84)
+        f3.grid_columnconfigure(1, minsize=font_width + 18)
+        f3.grid_columnconfigure(2, minsize=76 + 18)
+        f3.grid_columnconfigure(3, minsize=214 + 18)
+        f3.grid_columnconfigure(4, minsize=color_width + 18)
+        f3.grid_columnconfigure(5, minsize=color_width)
         for col, text in enumerate(("字体", "字号", "字型", "字体颜色", "描边颜色"), start=1):
             ctk.CTkLabel(
                 f3, text=text, text_color="#86868B",
                 font=(self.ui_font[0], self.ui_font[1] - 1, "bold"),
-            ).grid(row=1, column=col, sticky="w", padx=5, pady=(0, 2))
-        self._style_track_row(f3, 2, "中文字幕", "cn", cn_choices, cn_map, color_choices, color_map)
-        self._style_track_row(f3, 3, "英文字幕", "en", en_choices, en_map, color_choices, color_map)
-        self._style_track_row(f3, 4, "日文字幕", "jp", jp_choices, jp_map, color_choices, color_map)
-        self._style_track_row(f3, 5, "注释", "note", note_choices, note_map, color_choices, color_map)
+            ).grid(
+                row=1, column=col, sticky="w", pady=(0, 2),
+                padx=(LABEL_GAP, 0) if col == 1 else 0,
+            )
+        self._style_track_row(f3, 2, "中文字幕", "cn", cn_choices, cn_map, color_choices, color_map, font_width, color_width)
+        self._style_track_row(f3, 3, "英文字幕", "en", en_choices, en_map, color_choices, color_map, font_width, color_width)
+        self._style_track_row(f3, 4, "日文字幕", "jp", jp_choices, jp_map, color_choices, color_map, font_width, color_width)
+        self._style_track_row(f3, 5, "注释", "note", note_choices, note_map, color_choices, color_map, font_width, color_width)
 
         box_header = ctk.CTkFrame(f3, fg_color="transparent")
-        box_header.grid(row=6, column=1, columnspan=5, sticky="w", pady=(8, 2))
+        box_header.grid(row=6, column=1, columnspan=5, sticky="w", padx=(LABEL_GAP, 0), pady=(8, 2))
         for col, width in enumerate(BOX_GROUP_WIDTHS):
             box_header.grid_columnconfigure(col, minsize=width)
-        for col, text in enumerate(("启用", "不透明度", "颜色", "垂直位置")):
+        for col, text in enumerate(("启用", "不透明度", "背景颜色", "边框颜色", "垂直位置")):
             ctk.CTkLabel(
                 box_header, text=text, text_color="#86868B",
                 font=(self.ui_font[0], self.ui_font[1] - 1, "bold"),
-            ).grid(row=0, column=col, sticky="w", padx=(0, 0) if col == 0 else (6, 0))
+            ).grid(row=0, column=col, sticky="w", padx=0)
         self.bg_box_var = tk.BooleanVar(value=bool(self.settings.get("bg_box", True)))
         self._style_box_row(
             f3, 7, "字幕背景框", self.bg_box_var, "bg_opacity", 81, "bg_color", box_map,
+            border_key="sub_border_color", border_choices=box_choices, border_map=box_full_map,
             margin_key="sub_bottom", margin_suffix="（距底）",
             margin_range=(SUB_BOTTOM_MIN, SUB_BOTTOM_MAX),
             margin_clamp=_clamp_sub_bottom, margin_default=SUB_BOTTOM_DEFAULT,
@@ -1290,14 +1365,22 @@ class AutoSubGUI:
         self.note_box_var = tk.BooleanVar(value=bool(self.settings.get("note_box", False)))
         self._style_box_row(
             f3, 8, "注释背景框", self.note_box_var, "note_box_opacity", 62, "note_box_color", box_map,
+            border_key="note_border_color", border_choices=box_choices, border_map=box_full_map,
             margin_key="note_top", margin_suffix="（距顶）",
             margin_range=(NOTE_TOP_MIN, NOTE_TOP_MAX),
             margin_clamp=_clamp_note_top, margin_default=NOTE_TOP_DEFAULT,
         )
 
+        self.create_style_row(
+            f3, "布局模式", "layout_var", list(self._choice_map("layout", ["bilingual", "cn", "en"])),
+            "首选语言", "main_lang_var", list(self._choice_map("main_lang", ["cn", "en"])), 0,
+            m1=self._choice_map("layout", ["bilingual", "cn", "en"]),
+            m2=self._choice_map("main_lang", ["cn", "en"]),
+        )
+
         # Live preview of the burned subtitle, redrawn whenever a style changes.
         preview_frame = ctk.CTkFrame(f3, fg_color="transparent")
-        preview_frame.grid(row=0, column=6, rowspan=9, sticky="n", padx=(32, 12), pady=STYLE_ROW_PADY)
+        preview_frame.grid(row=0, column=6, rowspan=9, sticky="ne", padx=(PREVIEW_GAP, 0), pady=STYLE_ROW_PADY)
         self.preview_backdrop_var = tk.StringVar(
             value=str(self.settings.get("preview_backdrop", "dark"))
         )
@@ -1325,29 +1408,59 @@ class AutoSubGUI:
             width=PREVIEW_WIDTH,
             height=PREVIEW_HEIGHT,
             highlightthickness=1,
-            highlightbackground="#D2D2D7",
-            bd=0,
+            highlightbackground="#D9D9DE",
+            highlightcolor="#D9D9DE",
+            bg="#14161C",
         )
         self.style_preview_canvas.pack()
         self._watch_style_preview()
         self._refresh_style_preview()
 
-        # 4. Cloud Sync (Parent: tab2)
-        f4 = self._section(self.tab2_body, "Google Drive")
-        f4.pack(fill="x", pady=(0, 12))
-        self.gdrive_enabled_var = tk.BooleanVar(value=bool(self.settings.get("gdrive_enabled", True)))
-        self._checkbox(f4, "自动同步到 Google Drive", self.gdrive_enabled_var).grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(f4, text="文件夹 ID:").grid(row=0, column=1, padx=10)
-        self.sync_gdrive_var = tk.StringVar(value=str(self.settings.get("sync_gdrive", "")))
-        self._entry(f4, textvariable=self.sync_gdrive_var, width=360).grid(row=0, column=2, padx=5)
+        # 4.5 Platform uploads: three equal panels inside the same container.
+        upload_row = ctk.CTkFrame(tab2_wrap, fg_color="transparent")
+        upload_row.grid(row=1, column=0, sticky="new", pady=(0, 36), padx=(0, UPLOAD_ROW_PAD))
+        # Three equal panel columns separated by fixed spacer columns: padding
+        # on the cards themselves would make the outer two wider than the middle.
+        for col in (0, 2, 4):
+            upload_row.grid_columnconfigure(col, weight=1, uniform="upload")
+        for col in (1, 3):
+            upload_row.grid_columnconfigure(col, minsize=UPLOAD_PANEL_GAP)
+        f4_5 = self._section_frame(upload_row, "Bilibili")
+        f4_5.master.grid(row=0, column=0, sticky="nsew")
+        f4_6 = self._section_frame(upload_row, "微信视频号")
+        f4_6.master.grid(row=0, column=2, sticky="nsew")
+        f4_7 = self._section_frame(upload_row, "小红书")
+        f4_7.master.grid(row=0, column=4, sticky="nsew")
+        self.bili_section = f4_5.master
+        self.wechat_section = f4_6.master
+        self.xhs_section = f4_7.master
+        for panel in (f4_5, f4_6, f4_7):
+            panel.columnconfigure(0, minsize=UPLOAD_LABEL_MIN)
+            panel.columnconfigure(1, weight=1)
 
-        # 4.5 Bilibili Sync (Parent: tab2)
-        f4_5 = self._section(self.tab2_body, "Bilibili")
-        f4_5.pack(fill="x", pady=(0, 12))
         self.bili_enabled_var = tk.BooleanVar(value=bool(self.settings.get("bili_enabled", True)))
-        self._checkbox(f4_5, "默认上传到 Bilibili", self.bili_enabled_var).grid(row=0, column=0, sticky="w", pady=2)
-        
-        ctk.CTkLabel(f4_5, text="分区:").grid(row=0, column=1, padx=10, pady=2, sticky="e")
+        self._checkbox(f4_5, "默认上传到 Bilibili", self.bili_enabled_var).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
+        self.bili_public_var = tk.BooleanVar(value=bool(self.settings.get("bili_public", False)))
+        self._checkbox(f4_5, "公开发布（不勾选则仅自己可见，等同草稿箱）", self.bili_public_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        ctk.CTkLabel(f4_5, text="表单标题 (留空自动)").grid(row=2, column=0, padx=0, pady=2, sticky="e")
+        self.bili_form_title_var = tk.StringVar(value="")
+        self._limit_entry(self.bili_form_title_var, 80)
+        self._text_entry(f4_5, self.bili_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=2, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_5, text="封面标题 (留空自动)").grid(row=3, column=0, padx=0, pady=2, sticky="e")
+        self.bili_cover_title_var = tk.StringVar(value="")
+        self._text_entry(f4_5, self.bili_cover_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_5, text="标签 (逗号/顿号分隔)").grid(row=4, column=0, padx=0, pady=2, sticky="e")
+        self.bili_tags_var = tk.StringVar(value="")
+        self._text_entry(f4_5, self.bili_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=4, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_5, text="合集名称 (新建/选择)").grid(row=5, column=0, padx=0, pady=2, sticky="e")
+        self.bili_season_var = tk.StringVar(
+            value=str(self.settings.get("bili_season", "")).strip() or BILI_SEASON_AUTO
+        )
+        self.bili_season_combo = self._combo(
+            f4_5, variable=self.bili_season_var, values=[BILI_SEASON_AUTO],
+            width=UPLOAD_COMBO_WIDTH,
+        )
+        self.bili_season_combo.grid(row=5, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="w")
         self.bili_tid_var = tk.StringVar(value=str(self.settings.get("bili_tid", "智能识别 (Auto)")))
         bili_partitions = [
             "智能识别 (Auto)",
@@ -1363,37 +1476,75 @@ class AutoSubGUI:
             "资讯-热点 (212)",
             "生活-日常 (21)"
         ]
-        self._combo(f4_5, variable=self.bili_tid_var, values=bili_partitions, width=300).grid(row=0, column=2, padx=5, pady=2, sticky="w")
-        
-        ctk.CTkLabel(f4_5, text="标签 (逗号/顿号分隔):").grid(row=1, column=0, padx=10, pady=2, sticky="e")
-        self.bili_tags_var = tk.StringVar(value="")  # Tags: dynamically generated per upload, not persisted
-        self._entry(f4_5, textvariable=self.bili_tags_var, width=360).grid(row=1, column=1, columnspan=2, padx=5, pady=2, sticky="w")
-        
-        ctk.CTkLabel(f4_5, text="合集名称 (新建/选择):").grid(row=2, column=0, padx=10, pady=2, sticky="e")
-        self.bili_season_var = tk.StringVar(
-            value=str(self.settings.get("bili_season", "")).strip() or BILI_SEASON_AUTO
+        # Three panels share the container width, so 分区 gets its own row
+        # instead of sitting beside the collection picker.
+        ctk.CTkLabel(f4_5, text="分区").grid(row=6, column=0, padx=0, pady=2, sticky="e")
+        self.bili_tid_combo = self._combo(
+            f4_5, variable=self.bili_tid_var, values=bili_partitions,
+            width=UPLOAD_COMBO_WIDTH,
         )
-        # CTkComboBox keeps its entry editable, so a name that is not on the
-        # account yet can still be typed in and will be created after upload.
-        self.bili_season_combo = self._combo(
-            f4_5, variable=self.bili_season_var, values=[BILI_SEASON_AUTO], width=360
-        )
-        self.bili_season_combo.grid(row=2, column=1, columnspan=2, padx=5, pady=2, sticky="w")
+        self.bili_tid_combo.grid(row=6, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="w")
 
-        # 4.6 WeChat Channels Sync (Parent: tab2)
-        f4_6 = self._section(self.tab2_body, "微信视频号")
-        f4_6.pack(fill="x", pady=(0, 12))
         self.wechat_enabled_var = tk.BooleanVar(value=bool(self.settings.get("wechat_enabled", False)))
-        self._checkbox(f4_6, "上传到微信视频号", self.wechat_enabled_var).grid(row=0, column=0, sticky="w", pady=2)
+        self._checkbox(f4_6, "上传到微信视频号", self.wechat_enabled_var).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
         self.wechat_public_var = tk.BooleanVar(value=bool(self.settings.get("wechat_public", False)))
-        self._checkbox(f4_6, "公开发布（不勾选则保存草稿）", self.wechat_public_var).grid(row=0, column=1, padx=15, sticky="w", pady=2)
-        ctk.CTkLabel(f4_6, text="封面标题 (留空自动):").grid(row=1, column=0, padx=10, pady=2, sticky="e")
+        self._checkbox(f4_6, "公开发布（不勾选则保存草稿）", self.wechat_public_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        ctk.CTkLabel(f4_6, text="表单标题 (留空自动, ≤16字)").grid(row=2, column=0, padx=0, pady=2, sticky="e")
+        self.wechat_form_title_var = tk.StringVar(value="")
+        self._limit_entry(self.wechat_form_title_var, 16)
+        self._text_entry(f4_6, self.wechat_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=2, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_6, text="封面标题 (留空自动)").grid(row=3, column=0, padx=0, pady=2, sticky="e")
         self.wechat_cover_title_var = tk.StringVar(value="")
-        self._entry(f4_6, textvariable=self.wechat_cover_title_var, width=420).grid(
-            row=1, column=1, columnspan=2, padx=5, pady=2, sticky="ew"
+        self._text_entry(f4_6, self.wechat_cover_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_6, text="标签 (逗号/顿号分隔)").grid(row=4, column=0, padx=0, pady=2, sticky="e")
+        self.wechat_tags_var = tk.StringVar(value="")
+        self._text_entry(f4_6, self.wechat_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=4, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_6, text="合集名称 (新建/选择)").grid(row=5, column=0, padx=0, pady=2, sticky="e")
+        wx_wrap = ctk.CTkFrame(f4_6, fg_color="transparent")
+        wx_wrap.grid(row=5, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        self.wechat_collection_var = tk.StringVar(
+            value=str(self.settings.get("wechat_collection", "")).strip() or WECHAT_COLLECTION_AUTO
         )
-        f4_6.columnconfigure(1, weight=1)
-        f4_6.columnconfigure(2, weight=1)
+        seeded_collections = [str(c) for c in self.settings.get("wechat_collections", [])]
+        if not seeded_collections:
+            seeded_collections = self._read_wechat_collections_cache()
+        self.wechat_collection_combo = self._combo(
+            wx_wrap,
+            variable=self.wechat_collection_var,
+            values=[WECHAT_COLLECTION_AUTO] + seeded_collections,
+            width=UPLOAD_COMBO_WIDTH,
+        )
+        self.wechat_collection_combo.pack(side="left")
+        self.wechat_collection_refresh_btn = self._button(
+            wx_wrap, "刷新", self._refresh_wechat_collections, width=64
+        )
+        self.wechat_collection_refresh_btn.pack(side="left", padx=(6, 0))
+
+        self.xhs_enabled_var = tk.BooleanVar(value=bool(self.settings.get("xhs_enabled", False)))
+        self._checkbox(f4_7, "上传到小红书", self.xhs_enabled_var).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
+        self.xhs_public_var = tk.BooleanVar(value=bool(self.settings.get("xhs_public", False)))
+        self._checkbox(f4_7, "公开发布（不勾选则保存草稿）", self.xhs_public_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        ctk.CTkLabel(f4_7, text="表单标题 (留空自动, ≤20字)").grid(row=2, column=0, padx=0, pady=2, sticky="e")
+        self.xhs_form_title_var = tk.StringVar(value="")
+        self._limit_entry(self.xhs_form_title_var, 20)
+        self._text_entry(f4_7, self.xhs_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=2, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_7, text="标签 (逗号/顿号分隔)").grid(row=3, column=0, padx=0, pady=2, sticky="e")
+        self.xhs_tags_var = tk.StringVar(value="")
+        self._text_entry(f4_7, self.xhs_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+
+
+        # 4. Cloud Sync (Parent: tab2)
+        f4 = self._section(self.tab2_body, "Google Drive")
+        self.gdrive_section = f4.master
+        # Trailing spacer: keeps the last card's bottom border inside the
+        # scrollable viewport instead of clipped at its edge.
+        ctk.CTkFrame(self.tab2_body, height=2, corner_radius=0, fg_color="transparent").pack(fill="x")
+        self.gdrive_enabled_var = tk.BooleanVar(value=bool(self.settings.get("gdrive_enabled", True)))
+        self._checkbox(f4, "自动同步到 Google Drive", self.gdrive_enabled_var).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(f4, text="文件夹 ID").grid(row=0, column=1, padx=10)
+        self.sync_gdrive_var = tk.StringVar(value=str(self.settings.get("sync_gdrive", "")))
+        self._text_entry(f4, self.sync_gdrive_var, width=360).grid(row=0, column=2, padx=(6, 0))
+
 
         # 5. Log Area (Parent: tab3)
         f5 = self._section(self.tab3, "执行状态", expand=True)
@@ -1444,50 +1595,46 @@ class AutoSubGUI:
             command=self.load_selected_history_input,
         ).pack(side="left")
 
-        history_columns = ("time", "name", "source", "status", "completed", "missing")
-        self.history_tree = ttk.Treeview(
-            history_frame,
-            columns=history_columns,
-            show="headings",
-            selectmode="browse",
-        )
-        headings = (
+        self.history_columns = (
             ("time", "最近更新", 125),
             ("name", "视频名称", 300),
             ("source", "视频URL/输入", 330),
-            ("status", "处理结果", 165),
-            ("completed", "已完成输出/上传", 220),
+            ("completed", "已完成", 220),
             ("missing", "未完成", 180),
         )
-        for column, text, width in headings:
-            self.history_tree.heading(column, text=text)
-            self.history_tree.column(
-                column,
-                width=width,
-                minwidth=90,
-                stretch=True,
-                anchor="w",
-            )
-        history_scroll_y = ttk.Scrollbar(
+        self._history_col_widths = {col: width for col, (_k, _t, width) in enumerate(self.history_columns)}
+        self.history_table = ctk.CTkScrollableFrame(
             history_frame,
-            orient="vertical",
-            command=self.history_tree.yview,
+            fg_color="#FFFFFF",
+            corner_radius=10,
+            border_width=1,
+            border_color="#E5E5EA",
+            scrollbar_button_color="#C7C7CC",
+            scrollbar_button_hover_color="#AEAEB2",
         )
-        history_scroll_x = ttk.Scrollbar(
-            history_frame,
-            orient="horizontal",
-            command=self.history_tree.xview,
-        )
-        self.history_tree.configure(
-            yscrollcommand=history_scroll_y.set,
-            xscrollcommand=history_scroll_x.set,
-        )
-        self.history_tree.grid(row=1, column=0, sticky="nsew")
-        history_scroll_y.grid(row=1, column=1, sticky="ns")
-        history_scroll_x.grid(row=2, column=0, sticky="ew")
+        self.history_table.grid(row=1, column=0, sticky="nsew")
         history_frame.rowconfigure(1, weight=1)
         history_frame.columnconfigure(0, weight=1)
-        self.history_tree.bind("<Double-1>", lambda _event: self.load_selected_history_input())
+        # Content lives in a top-anchored body so rows keep their natural
+        # height inside the scrollable frame.
+        self.history_body = ctk.CTkFrame(self.history_table, fg_color="transparent")
+        self.history_body.pack(fill="x")
+        # Even columns carry content, odd columns are 1px vertical rules that
+        # separate the columns across header and every row.
+        for col, (_key, _text, width) in enumerate(self.history_columns):
+            self.history_body.grid_columnconfigure(col * 2, minsize=width, weight=0)
+            self.history_body.grid_columnconfigure(col * 2 + 1, minsize=1, weight=0)
+        # A trailing slack column absorbs leftover width so user-set column
+        # sizes stay exact instead of being stretched by grid weights.
+        self.history_body.grid_columnconfigure(len(self.history_columns) * 2, minsize=0, weight=1)
+        self._history_selected = None
+        self._history_rows = []
+        self._history_row_texts = {}
+        self._history_cells = {}
+        self._history_clip = ""
+        self.root.bind("<Control-c>", self._history_copy_shortcut, add=True)
+        self.root.bind("<Command-c>", self._history_copy_shortcut, add=True)
+        self._render_history_header()
         self.refresh_history()
 
         self.footer = ctk.CTkFrame(self.main_area, height=70, corner_radius=0, fg_color="#FFFFFF")
@@ -1495,6 +1642,7 @@ class AutoSubGUI:
         self.footer.pack(side="bottom", fill="x")
         self.footer.pack_propagate(False)
         self._build_footer()
+        self._watch_scrollbars()
         self.fetch_bili_seasons_async()
 
     def _configure_theme(self):
@@ -1566,21 +1714,36 @@ class AutoSubGUI:
         left = ctk.CTkFrame(self.footer, fg_color="transparent")
         left.pack(side="left", fill="y", padx=18, pady=14)
         self._button(left, "保存设置", self.save_settings).pack(side="left", padx=(0, 8))
-        self._button(left, "剪广告/敏感", self.cut_ads_now).pack(side="left", padx=(0, 8))
-        self._button(left, "退出", self.root.destroy).pack(side="left")
 
         right = ctk.CTkFrame(self.footer, fg_color="transparent")
         right.pack(side="right", fill="y", padx=18, pady=14)
-        self.stop_btn = self._button(right, "中止", self.stop_process, danger=True, state="disabled")
-        self.stop_btn.pack(side="right", padx=(8, 0))
-        self.pause_btn = self._button(right, "暂停", self.toggle_pause, state="disabled")
-        self.pause_btn.pack(side="right", padx=8)
-        self.upload_btn = self._button(right, "只上传", self.start_upload_only)
-        self.upload_btn.pack(side="right", padx=8)
-        self.start_btn = self._button(right, "开始处理", self.start_process, primary=True)
-        self.start_btn.pack(side="right", padx=8)
+        # Packed right-to-left: 退出 sits right of 中止, and the merged
+        # start/pause button is the leftmost of the three.
+        self._button(right, "退出", self.root.destroy, width=120, height=40,
+                     font=(self.ui_font[0], 14, "bold")).pack(side="right")
+        self.stop_btn = self._button(right, "中止", self.stop_process, state="disabled",
+                                     width=120, height=40, font=(self.ui_font[0], 14, "bold"))
+        self.stop_btn.pack(side="right", padx=8)
+        self.start_btn = self._button(right, "开始", self._run_or_pause,
+                                      width=120, height=40, font=(self.ui_font[0], 14, "bold"))
+        self.start_btn.pack(side="right", padx=(8, 8))
+        self._run_state = "idle"
 
     def _section(self, parent, title, expand=False):
+        content = self._section_frame(parent, title)
+        if expand:
+            content.master.pack(fill="both", expand=True, pady=(0, 12))
+        else:
+            content.master.pack(fill="x", pady=(0, 36))
+        return content
+
+    def _section_frame(self, parent, title):
+        """Section card whose caller decides how the outer frame is placed.
+
+        The card keeps one continuous rounded ring; the title is overlaid on
+        the top border with equal padding on both sides, so it reads as a
+        fieldset legend without costing vertical space.
+        """
         frame = ctk.CTkFrame(
             parent,
             corner_radius=12,
@@ -1588,18 +1751,136 @@ class AutoSubGUI:
             border_width=1,
             border_color="#E5E5EA",
         )
-        frame.pack(fill="both", expand=expand, pady=(0, 12))
-        ctk.CTkLabel(frame, text=title, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).pack(anchor="w", pady=(0, 6))
-        ctk.CTkFrame(frame, height=1, corner_radius=0, fg_color="#E5E5EA").pack(fill="x", pady=(0, 10))
+        inner = getattr(parent, "_parent_frame", None) or getattr(parent, "master", parent)
+        legend = ctk.CTkLabel(
+            inner,
+            text=title,
+            text_color="#1D1D1F",
+            fg_color="#FFFFFF",
+            font=(self.ui_font[0], self.ui_font[1], "bold"),
+            height=20,
+            padx=10,
+            anchor="w",
+        )
+        legend.place(in_=frame, x=SECTION_TITLE_INDENT, y=-10)
+        frame.section_legend = legend
         content = ctk.CTkFrame(frame, fg_color="transparent")
-        content.pack(fill="both", expand=True)
+        # Inner padding keeps labels off the card border and clear of the
+        # legend that straddles it.
+        content.pack(fill="both", expand=True, padx=14, pady=(26, 18))
         return content
+
+    def _limit_entry(self, var, limit):
+        """Hard-cap an entry's length (platform title limits)."""
+        def _sync(*_args):
+            value = var.get()
+            if len(value) > limit:
+                var.set(value[:limit])
+        var.trace_add("write", _sync)
+
+    def _selected_wechat_collection(self):
+        value = self.wechat_collection_var.get().strip()
+        if not value or value == WECHAT_COLLECTION_AUTO:
+            return None
+        return value
+
+    def _wechat_collections_cache_path(self):
+        """Cache file the uploader (and the ClipCut workbench) maintain."""
+        try:
+            from autosub import WECHAT_BROWSER_DATA_DIR
+            base = os.path.realpath(WECHAT_BROWSER_DATA_DIR)
+        except Exception:
+            base = os.path.realpath(
+                os.path.join(CURRENT_DIR, "wechat-channel-uploader", "assets", "browser_data")
+            )
+        return os.path.join(os.path.dirname(base), "wechat_collections_cache.json")
+
+    def _read_wechat_collections_cache(self):
+        try:
+            with open(self._wechat_collections_cache_path(), "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            return [str(c).strip() for c in (payload.get("collections") or []) if str(c).strip()]
+        except Exception:
+            return []
+
+    def _refresh_wechat_collections(self):
+        """Reuse the uploader's read-only collection listing (same source the
+        ClipCut workbench control uses) to refill the dropdown."""
+        if getattr(self, "_wx_collections_busy", False):
+            return
+        self._wx_collections_busy = True
+        self.wechat_collection_refresh_btn.configure(state="disabled")
+
+        def _work():
+            names = []
+            error = ""
+            try:
+                from autosub import WECHAT_PYTHON, WECHAT_SCRIPT
+                proc = subprocess.run(
+                    [WECHAT_PYTHON, WECHAT_SCRIPT, "--list-collections", "--headless", "--json"],
+                    capture_output=True, text=True, timeout=240,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                for line in (proc.stdout or "").splitlines():
+                    line = line.strip()
+                    marker = "WECHAT_COLLECTIONS_JSON:"
+                    if marker not in line:
+                        continue
+                    try:
+                        payload = json.loads(line.split(marker, 1)[1])
+                    except Exception:
+                        continue
+                    names = [str(c).strip() for c in (payload.get("collections") or []) if str(c).strip()]
+                    error = str(payload.get("error") or "")
+                    if names:
+                        break
+                if proc.returncode != 0 and not names:
+                    error = error or ((proc.stderr or "").strip().splitlines() or [""])[-1]
+            except Exception as e:
+                error = str(e)
+            if not names:
+                names = self._read_wechat_collections_cache()
+
+            def _apply():
+                self._wx_collections_busy = False
+                try:
+                    self.wechat_collection_refresh_btn.configure(state="normal")
+                except Exception:
+                    pass
+                if names:
+                    values = [WECHAT_COLLECTION_AUTO] + names
+                    self.wechat_collection_combo.configure(values=values)
+                    self._retune_combo_width(
+                        self.wechat_collection_combo, values, maximum=UPLOAD_COMBO_WIDTH
+                    )
+                    self.settings["wechat_collections"] = names
+                    if self.wechat_collection_var.get() not in values:
+                        self.wechat_collection_var.set(WECHAT_COLLECTION_AUTO)
+                    self.log(f"💬 [WeChat] 合集列表已刷新：{len(names)} 个")
+                elif error:
+                    self.log(f"⚠️ [WeChat] 读取合集列表失败：{error}")
+                else:
+                    self.log("⚠️ [WeChat] 未读取到合集列表，可直接输入新合集名")
+            self.root.after(0, _apply)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _form_grid(self, frame, action_min=212):
+        """Shared 3-pair column template; the weighted control columns let
+        entries/dropdowns stretch while column 4 keeps the right anchor line.
+        Sections whose action column only holds one 100px button pass a smaller
+        action_min so their entries reach closer to that button."""
+        frame.grid_columnconfigure(0, minsize=70)
+        frame.grid_columnconfigure(1, weight=1)
+        frame.grid_columnconfigure(2, minsize=70)
+        frame.grid_columnconfigure(3, weight=1)
+        frame.grid_columnconfigure(4, minsize=action_min)
+        return frame
 
     def _field_grid(self, frame):
         """Reserve the shared label/control columns used by every task-tab row."""
-        frame.grid_columnconfigure(0, minsize=FIELD_LABEL_MIN)
         frame.grid_columnconfigure(1, minsize=FIELD_CONTROL_MIN)
-        frame.grid_columnconfigure(2, minsize=FIELD_LABEL_MIN, pad=FIELD_PAIR_GAP)
+        frame.grid_columnconfigure(2, pad=FIELD_PAIR_GAP)
         frame.grid_columnconfigure(3, minsize=FIELD_CONTROL_MIN)
         frame.grid_columnconfigure(4, pad=10)
         return frame
@@ -1654,10 +1935,98 @@ class AutoSubGUI:
             "font": self.ui_font,
             "dropdown_font": self.ui_font,
         }
+        if "width" not in kwargs and kwargs.get("values"):
+            kwargs["width"] = self._combo_width(kwargs["values"])
         defaults.update(kwargs)
         combo = ctk.CTkComboBox(parent, **defaults)
         self._bind_text_editing(combo)
         return combo
+
+    def _combo_width(self, values, minimum=76, maximum=430):
+        """Width that fits the longest option plus the dropdown button."""
+        import tkinter.font as tkfont
+        font = tkfont.Font(family=self.ui_font[0], size=self.ui_font[1])
+        widest = max((font.measure(str(v)) for v in values or []), default=40)
+        return int(min(maximum, max(minimum, widest + 44)))
+
+    def _retune_combo_width(self, combo, values, maximum=430):
+        try:
+            combo.configure(width=self._combo_width(values, maximum=maximum))
+        except Exception:
+            pass
+
+    def _text_entry(self, parent, var, width=320, justify="left", **kwargs):
+        """Text entry with a clear (x) button inset at its right end."""
+        wrap = ctk.CTkFrame(parent, fg_color="transparent")
+        entry = self._entry(wrap, textvariable=var, width=width, justify=justify, **kwargs)
+        entry.pack(side="left", fill="x", expand=True)
+        clear = self._button(
+            wrap, "×", lambda: var.set(""), width=22, height=22,
+            fg_color="#FFFFFF", border_width=0,
+            hover_color="#E8E8ED", text_color="#86868B",
+        )
+        clear.place(in_=entry, relx=1.0, x=-6, rely=0.5, anchor="e")
+        wrap.entry = entry
+        wrap.clear = clear
+        return wrap
+
+    def _size_control(self, parent, var, width=56):
+        """Centred size entry with +/-1 spinner arrows and a clear button."""
+        wrap = ctk.CTkFrame(parent, fg_color="transparent")
+        entry = self._entry(wrap, textvariable=var, width=width, justify="center")
+        entry.pack(side="left")
+        spin = ctk.CTkFrame(wrap, fg_color="transparent")
+        spin.pack(side="left", padx=(2, 0))
+        for text, delta in (("▲", 1), ("▼", -1)):
+            self._button(
+                spin, text, lambda d=delta: self._step_size(var, d),
+                width=18, height=14, fg_color="#E9E9EB", border_width=0,
+                hover_color="#D6D6DB", text_color="#1D1D1F",
+                font=(self.ui_font[0], 8),
+            ).pack(side="top")
+        wrap.entry = entry
+        return wrap
+
+    def _step_size(self, var, delta):
+        try:
+            value = float(var.get())
+        except (TypeError, ValueError):
+            value = 0.0
+        var.set(str(int(round(value)) + delta))
+
+    def _slider_control(self, parent, var, from_, to_, step, fmt):
+        """Slider flanked by - / + buttons stepping `step`, with live label."""
+        wrap = ctk.CTkFrame(parent, fg_color="transparent")
+        minus = self._button(
+            wrap, "−", lambda: self._step_var(var, -step, from_, to_),
+            width=26, fg_color="#E9E9EB", border_width=0, hover_color="#D6D6DB",
+        )
+        minus.pack(side="left")
+        slider = ctk.CTkSlider(wrap, from_=from_, to=to_, width=110, variable=var)
+        slider.pack(side="left", padx=(4, 4))
+        plus = self._button(
+            wrap, "+", lambda: self._step_var(var, step, from_, to_),
+            width=26, fg_color="#E9E9EB", border_width=0, hover_color="#D6D6DB",
+        )
+        plus.pack(side="left")
+        value = ctk.CTkLabel(wrap, text="", width=64, text_color="#86868B")
+        value.pack(side="left", padx=(6, 0))
+
+        def _sync(*_args):
+            value.configure(text=fmt(var.get()))
+
+        var.trace_add("write", _sync)
+        _sync()
+        wrap.slider = slider
+        wrap.value = value
+        return wrap
+
+    def _step_var(self, var, delta, lo, hi):
+        try:
+            value = float(var.get())
+        except (TypeError, ValueError):
+            value = lo
+        var.set(round(min(hi, max(lo, value + delta)), 4))
 
     def _bind_text_editing(self, widget):
         """Give native Tk entry/text widgets standard editing shortcuts."""
@@ -1790,31 +2159,32 @@ class AutoSubGUI:
         return ctk.CTkButton(parent, text=text, command=command, **defaults)
 
     def create_entry_row(self, p, l, v, r, c):
-        ctk.CTkLabel(p, text=l).grid(row=r, column=0, sticky="w", pady=2)
+        ctk.CTkLabel(p, text=l).grid(row=r, column=0, sticky="e", pady=2)
         var = tk.StringVar(value=str(self.settings.get(v.replace("_var", ""), "")))
         setattr(self, v, var)
-        entry = self._entry(p, textvariable=var, width=420)
+        wrap = self._text_entry(p, var)
+        entry = wrap.entry
         setattr(self, v.replace("_var", "_entry"), entry)
-        entry.grid(row=r, column=1, padx=5)
-        self._button(p, "选择...", c).grid(row=r, column=2)
+        wrap.grid(row=r, column=1, columnspan=3, sticky="ew", padx=(6, 6), pady=2)
+        self._button(p, "选择...", c, width=100).grid(row=r, column=4, sticky="e", pady=2)
 
-    def create_style_row(self, p, l1, v1, val1, l2, v2, val2, r, w1=240, w2=240, m1=None, m2=None):
+    def create_style_row(self, p, l1, v1, val1, l2, v2, val2, r, w1=None, w2=None, m1=None, m2=None):
         """One label/control pair on each half of a subtitle-style row."""
-        ctk.CTkLabel(p, text=l1).grid(row=r, column=0, sticky="w", pady=STYLE_ROW_PADY)
+        ctk.CTkLabel(p, text=l1).grid(row=r, column=0, sticky="e", pady=STYLE_ROW_PADY)
         var1 = self._stored_choice_var(v1, val1, m1)
-        if val1: self._combo(p, variable=var1, values=val1, width=w1).grid(row=r, column=1, sticky="w", padx=5, pady=STYLE_ROW_PADY)
-        else: self._entry(p, textvariable=var1, width=w1).grid(row=r, column=1, sticky="w", padx=5, pady=STYLE_ROW_PADY)
-        ctk.CTkLabel(p, text=l2).grid(row=r, column=2, sticky="w", padx=10, pady=STYLE_ROW_PADY)
+        if val1: self._combo(p, variable=var1, values=val1, **({} if w1 is None else {"width": w1})).grid(row=r, column=1, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
+        else: self._entry(p, textvariable=var1, width=w1 or 120).grid(row=r, column=1, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
+        ctk.CTkLabel(p, text=l2).grid(row=r, column=2, sticky="e", padx=10, pady=STYLE_ROW_PADY)
         var2 = self._stored_choice_var(v2, val2, m2)
-        if val2: self._combo(p, variable=var2, values=val2, width=w2).grid(row=r, column=3, sticky="w", padx=5, pady=STYLE_ROW_PADY)
-        else: self._entry(p, textvariable=var2, width=w2).grid(row=r, column=3, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        if val2: self._combo(p, variable=var2, values=val2, **({} if w2 is None else {"width": w2})).grid(row=r, column=3, sticky="w", padx=0, pady=STYLE_ROW_PADY)
+        else: self._entry(p, textvariable=var2, width=w2 or 120).grid(row=r, column=3, sticky="w", padx=0, pady=STYLE_ROW_PADY)
 
     def _style_track_row(self, frame, row, label, prefix, font_choices, font_map,
-                         color_choices, color_map):
+                         color_choices, color_map, font_width=None, color_width=None):
         """One matrix row: font, size, type, text colour and stroke colour."""
-        ctk.CTkLabel(frame, text=label, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).grid(row=row, column=0, sticky="w", pady=STYLE_ROW_PADY)
+        ctk.CTkLabel(frame, text=label, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).grid(row=row, column=0, sticky="e", pady=STYLE_ROW_PADY)
         self._stored_choice_var(prefix + "_font_var", font_choices, font_map)
-        self._combo(frame, variable=getattr(self, prefix + "_font_var"), values=font_choices, width=STYLE_MATRIX_WIDTHS[0]).grid(row=row, column=1, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        self._combo(frame, variable=getattr(self, prefix + "_font_var"), values=font_choices, width=font_width).grid(row=row, column=1, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
         stored_size = str(self.settings.get(prefix + "_size", "")).strip()
         if not stored_size and prefix == "note":
             # Show the size the burner would derive instead of an empty box.
@@ -1825,27 +2195,27 @@ class AutoSubGUI:
             stored_size = str(max(16, int(cn_size * 0.52)))
         size_var = tk.StringVar(value=stored_size)
         setattr(self, prefix + "_size_var", size_var)
-        self._entry(frame, textvariable=size_var, width=STYLE_MATRIX_WIDTHS[1]).grid(row=row, column=2, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        self._size_control(frame, size_var).grid(row=row, column=2, sticky="w", padx=0, pady=STYLE_ROW_PADY)
         type_var = tk.StringVar(value=self._normalized_type(prefix))
         setattr(self, prefix + "_type_var", type_var)
         type_wrap = ctk.CTkFrame(frame, fg_color="transparent")
-        type_wrap.grid(row=row, column=3, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        type_wrap.grid(row=row, column=3, sticky="w", padx=0, pady=STYLE_ROW_PADY)
         type_checks = {}
         for key in SUBTITLE_TYPE_VALUES:
             var = tk.BooleanVar(value=key in type_var.get().split("+"))
             type_checks[key] = var
             self._checkbox_sized(
                 type_wrap, TYPE_LABELS[key], var,
-                checkbox_width=16, checkbox_height=16,
+                width=52, checkbox_width=14, checkbox_height=14,
                 font=(self.ui_font[0], self.ui_font[1] - 1),
                 command=lambda changed=key: _recompute_type(changed),
-            ).pack(side="left", padx=(0, 5))
+            ).pack(side="left")
         setattr(self, prefix + "_type_checks", type_checks)
         self._stored_choice_var(prefix + "_color_var", color_choices, color_map)
-        self._combo(frame, variable=getattr(self, prefix + "_color_var"), values=color_choices, state="readonly", width=STYLE_MATRIX_WIDTHS[3]).grid(row=row, column=4, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        self._combo(frame, variable=getattr(self, prefix + "_color_var"), values=color_choices, state="readonly", width=color_width, justify="center").grid(row=row, column=4, sticky="w", padx=0, pady=STYLE_ROW_PADY)
         self._stored_choice_var(prefix + "_outline_color_var", color_choices, color_map)
-        outline_combo = self._combo(frame, variable=getattr(self, prefix + "_outline_color_var"), values=color_choices, state="readonly", width=STYLE_MATRIX_WIDTHS[4])
-        outline_combo.grid(row=row, column=5, sticky="w", padx=5, pady=STYLE_ROW_PADY)
+        outline_combo = self._combo(frame, variable=getattr(self, prefix + "_outline_color_var"), values=color_choices, state="readonly", width=color_width, justify="center")
+        outline_combo.grid(row=row, column=5, sticky="w", padx=0, pady=STYLE_ROW_PADY)
 
         def _recompute_type(changed=None):
             """正常 is exclusive with 斜体/加粗; 描边 combines with any of them."""
@@ -1866,69 +2236,61 @@ class AutoSubGUI:
 
     def _style_box_row(self, frame, row, label, box_var, opacity_key, opacity_default,
                        color_key, box_map, margin_key=None, margin_suffix="",
-                       margin_range=(0, 100), margin_clamp=None, margin_default=0.0):
+                       margin_range=(0, 100), margin_clamp=None, margin_default=0.0,
+                       border_key=None, border_choices=None, border_map=None):
         """One row for a background box: a bare checkbox followed closely by
         opacity, colour and the vertical offset of the band it belongs to.
         The controls stay visible (showing their defaults) but are only
         editable while the checkbox is ticked."""
-        ctk.CTkLabel(frame, text=label, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).grid(row=row, column=0, sticky="w", pady=STYLE_ROW_PADY)
+        ctk.CTkLabel(frame, text=label, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).grid(row=row, column=0, sticky="e", pady=STYLE_ROW_PADY)
         strip = ctk.CTkFrame(frame, fg_color="transparent")
-        strip.grid(row=row, column=1, columnspan=5, sticky="w", pady=STYLE_ROW_PADY)
+        strip.grid(row=row, column=1, columnspan=5, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
         for col, width in enumerate(BOX_GROUP_WIDTHS):
             strip.grid_columnconfigure(col, minsize=width)
 
-        self._checkbox_sized(strip, "", box_var, width=BOX_GROUP_WIDTHS[0]).grid(row=0, column=0, sticky="w")
+        self._checkbox_sized(strip, "", box_var, width=BOX_GROUP_WIDTHS[0] - 6).grid(row=0, column=0, sticky="w")
 
         opacity_var = tk.DoubleVar(value=float(self.settings.get(opacity_key, opacity_default)))
         setattr(self, opacity_key + "_var", opacity_var)
-        wrap = ctk.CTkFrame(strip, fg_color="transparent")
-        wrap.grid(row=0, column=1, sticky="w", padx=(6, 0))
-        slider = ctk.CTkSlider(wrap, from_=0, to=100, width=140, variable=opacity_var)
-        slider.pack(side="left")
-        setattr(self, opacity_key + "_slider", slider)
-        value = ctk.CTkLabel(wrap, text="", width=44, text_color="#86868B")
-        value.pack(side="left", padx=(6, 0))
-        setattr(self, opacity_key + "_value", value)
-
-        def _sync(*_args):
-            value.configure(text=f"{int(round(opacity_var.get()))}%")
-
-        opacity_var.trace_add("write", _sync)
-        _sync()
+        opacity_wrap = self._slider_control(
+            strip, opacity_var, 0, 100, 0.1, lambda v: f"{v:.1f}%",
+        )
+        opacity_wrap.grid(row=0, column=1, sticky="w", padx=0)
+        setattr(self, opacity_key + "_slider", opacity_wrap.slider)
+        setattr(self, opacity_key + "_value", opacity_wrap.value)
 
         self._stored_choice_var(color_key + "_var", list(box_map), box_map)
         if self._choice_value(color_key + "_var") not in ass_box_color_map():
             getattr(self, color_key + "_var").set(box_map.get("Black", "Black"))
         color_combo = self._combo(
             strip, variable=getattr(self, color_key + "_var"), values=list(box_map),
-            state="readonly", width=92,
+            state="readonly", justify="center",
         )
-        color_combo.grid(row=0, column=2, sticky="w", padx=(6, 0))
+        color_combo.grid(row=0, column=2, sticky="w")
 
-        editable = [slider, color_combo]
+        editable = [opacity_wrap.slider, color_combo]
+        if border_key:
+            self._stored_choice_var(border_key + "_var", border_choices, border_map)
+            border_combo = self._combo(
+                strip, variable=getattr(self, border_key + "_var"),
+                values=border_choices, state="readonly", justify="center",
+            )
+            # No padx here: the column minsize already spaces it from the fill
+            # colour, and the header label above must stay left-aligned.
+            border_combo.grid(row=0, column=3, sticky="w")
+            editable.append(border_combo)
         if margin_key:
             clamp = margin_clamp or (lambda v: float(v))
             margin_var = tk.DoubleVar(value=clamp(self.settings.get(margin_key, margin_default)))
             setattr(self, margin_key + "_var", margin_var)
-            mwrap = ctk.CTkFrame(strip, fg_color="transparent")
-            mwrap.grid(row=0, column=3, sticky="w", padx=(6, 0))
-            margin_slider = ctk.CTkSlider(
-                mwrap, from_=margin_range[0], to=margin_range[1], width=110, variable=margin_var,
+            margin_wrap = self._slider_control(
+                strip, margin_var, margin_range[0], margin_range[1], 0.1,
+                lambda v: f"{clamp(v):.1f}%{margin_suffix}",
             )
-            margin_slider.pack(side="left")
-            setattr(self, margin_key + "_slider", margin_slider)
-            margin_value = ctk.CTkLabel(mwrap, text="", width=92, text_color="#86868B")
-            margin_value.pack(side="left", padx=(6, 0))
-            setattr(self, margin_key + "_value", margin_value)
-
-            def _sync_margin(*_args):
-                clamped = clamp(margin_var.get())
-                margin_var.set(clamped)
-                margin_value.configure(text=f"{clamped:.1f}%{margin_suffix}")
-
-            margin_var.trace_add("write", _sync_margin)
-            _sync_margin()
-            editable.append(margin_slider)
+            margin_wrap.grid(row=0, column=4, sticky="w")
+            setattr(self, margin_key + "_slider", margin_wrap.slider)
+            setattr(self, margin_key + "_value", margin_wrap.value)
+            editable.append(margin_wrap.slider)
 
         def _sync_enabled(*_args):
             state = "normal" if box_var.get() else "disabled"
@@ -2019,12 +2381,46 @@ class AutoSubGUI:
             "note_box": self.note_box_var.get(),
             "note_box_opacity": self.note_box_opacity_var.get(),
             "note_box_color": self._choice_value("note_box_color_var"),
+            "note_border_color": self._choice_value("note_border_color_var"),
+            "sub_border_color": self._choice_value("sub_border_color_var"),
             "note_top": self.note_top_var.get(),
         }
 
     def _font_family(self, var_name):
         """Canonical family behind a font dropdown's current label."""
         return self._choice_value(var_name)
+
+    def _sync_scrollbar_visibility(self, body):
+        try:
+            low, high = body._parent_canvas.yview()
+        except Exception:
+            return
+        scrollbar = body._scrollbar
+        needed = (high - low) < 0.999
+        if needed and not scrollbar.winfo_ismapped():
+            scrollbar.grid()
+        elif not needed and scrollbar.winfo_ismapped():
+            scrollbar.grid_remove()
+
+    def _watch_scrollbars(self):
+        for body in (self.tab1_body, self.tab2_body):
+            for widget in (body._parent_canvas, body._parent_frame):
+                widget.bind(
+                    "<Configure>",
+                    lambda _event, b=body: self.root.after_idle(self._sync_scrollbar_visibility, b),
+                    add=True,
+                )
+            body.bind(
+                "<Configure>",
+                lambda _event, b=body: self.root.after_idle(self._sync_scrollbar_visibility, b),
+                add=True,
+            )
+        self.root.after(150, self._resync_scrollbars)
+        self.root.bind("<ButtonRelease-1>", lambda _e: self.root.after_idle(self._resync_scrollbars), add=True)
+
+    def _resync_scrollbars(self):
+        for body in (self.tab1_body, self.tab2_body):
+            self._sync_scrollbar_visibility(body)
 
     def _watch_style_preview(self):
         self._preview_refresh_pending = False
@@ -2036,6 +2432,7 @@ class AutoSubGUI:
                      "note_font_var", "note_size_var", "note_type_var",
                      "note_color_var", "note_outline_color_var",
                      "note_box_var", "note_box_opacity_var", "note_box_color_var",
+                     "sub_border_color_var", "note_border_color_var",
                      "note_top_var", "jp_type_var", "jp_color_var",
                      "jp_outline_color_var"):
             getattr(self, name).trace_add("write", self._on_style_setting_change)
@@ -2188,6 +2585,10 @@ class AutoSubGUI:
                     left, top, right, bottom, width=0,
                     fill=rgb_to_hex(mix_colors(backdrop, color, opacity)),
                 )
+            for rect, color, ring in self._preview_borders(plan):
+                canvas.create_rectangle(
+                    *rect, outline=rgb_to_hex(color), width=ring, fill=""
+                )
             return
 
         frame = base.convert("RGBA")
@@ -2198,6 +2599,13 @@ class AutoSubGUI:
                 fill=(*color, int(round(opacity * 255))),
             )
             frame = Image.alpha_composite(frame, overlay)
+        borders = self._preview_borders(plan)
+        if borders:
+            edge = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+            edge_draw = ImageDraw.Draw(edge)
+            for rect, color, ring in borders:
+                edge_draw.rectangle(rect, outline=(*color, 255), width=ring)
+            frame = Image.alpha_composite(frame, edge)
         # Kept alive on self: Tk drops the image once the reference goes away.
         self._preview_photo = ImageTk.PhotoImage(frame.convert("RGB"), master=canvas)
         canvas.create_image(0, 0, anchor="nw", image=self._preview_photo)
@@ -2220,6 +2628,23 @@ class AutoSubGUI:
                 plan.get("note_box_opacity", 0.62),
             ))
         return boxes
+
+    def _preview_borders(self, plan):
+        """(rect, rgb, width) for every box the preview should ring."""
+        if not plan:
+            return []
+        ring = max(1, int(plan.get("border_width") or 2))
+        inset = ring / 2.0
+        borders = []
+        for rect_key, color_key in (("box", "box_border"), ("note_box", "note_box_border")):
+            rect, color = plan.get(rect_key), plan.get(color_key)
+            if rect and color:
+                borders.append((
+                    (rect[0] + inset, rect[1] + inset, rect[2] - inset, rect[3] - inset),
+                    color,
+                    ring,
+                ))
+        return borders
 
     def _preview_backdrop_image(self, mode):
         cache = getattr(self, "_preview_backdrop_cache", None)
@@ -2308,6 +2733,149 @@ class AutoSubGUI:
         else:
             self._persist_input_value(str(input_video))
 
+    def _render_history_header(self):
+        for col, (_key, text, _width) in enumerate(self.history_columns):
+            ctk.CTkLabel(
+                self.history_body,
+                text=text,
+                text_color="#86868B",
+                font=(self.ui_font[0], self.ui_font[1] - 1, "bold"),
+                anchor="w",
+            ).grid(row=0, column=col * 2, sticky="ew", padx=(6, 8), pady=(8, 6))
+            if col:
+                # Native frame: a CTkFrame would request 200px of height and
+                # stretch every row. Doubles as the column resize handle.
+                rule = tk.Frame(
+                    self.history_body, width=1, bg="#E5E5EA",
+                    highlightthickness=0, bd=0, cursor="sb_h_double_arrow",
+                )
+                rule.grid(row=0, column=col * 2 - 1, sticky="ns")
+                self._bind_history_rule(rule, col)
+        ctk.CTkFrame(
+            self.history_body, height=1, corner_radius=0, fg_color="#E5E5EA",
+        ).grid(row=1, column=0, columnspan=len(self.history_columns) * 2, sticky="ew")
+
+    def _bind_history_rule(self, rule, col):
+        rule.bind("<Button-1>", lambda event, c=col: self._history_resize_start(event, c))
+        rule.bind("<B1-Motion>", self._history_resize_motion)
+        rule.bind("<ButtonRelease-1>", self._history_resize_stop)
+
+    def _history_resize_start(self, event, col):
+        # The rule left of column `col` resizes the column on its left, the
+        # way spreadsheet and table borders behave.
+        self._history_resize_col = max(0, col - 1)
+        self._history_resize_x = event.x_root
+        configured = self.history_body.grid_columnconfigure(self._history_resize_col * 2)["minsize"]
+        self._history_resize_base = int(
+            configured or self._history_col_widths.get(self._history_resize_col, 120)
+        )
+        # Grab so motion keeps arriving even once the pointer leaves the 1px
+        # rule; released on ButtonRelease.
+        try:
+            event.widget.grab_set()
+        except Exception:
+            pass
+
+    def _history_resize_motion(self, event):
+        col = getattr(self, "_history_resize_col", None)
+        if col is None:
+            return
+        delta = event.x_root - self._history_resize_x
+        width = max(70, self._history_resize_base + delta)
+        self.history_body.grid_columnconfigure(col * 2, minsize=width)
+        self._history_col_widths[col] = width
+        for label in self._history_cells.get(col, ()):
+            label.configure(wraplength=max(60, width - 14))
+
+    def _history_resize_stop(self, event):
+        self._history_resize_col = None
+        try:
+            event.widget.grab_release()
+        except Exception:
+            pass
+
+    def _render_history_row(self, row, record):
+        values = (
+            record["updated_at"],
+            record["name"],
+            record["source"] or record["workdir"],
+            "、".join(record["completed"]) or "无",
+            "、".join(record["missing"]) or "无",
+        )
+        self._history_row_texts[row] = values
+        cells = []
+        for col, value in enumerate(values):
+            label = ctk.CTkLabel(
+                self.history_body,
+                text=str(value),
+                text_color="#1D1D1F",
+                font=self.ui_font,
+                anchor="nw",
+                justify="left",
+                wraplength=max(60, self._history_col_widths.get(col, 120) - 14),
+            )
+            label.grid(row=row, column=col * 2, sticky="ew", padx=(6, 8), pady=5)
+            cells.append(label)
+            self._history_cells.setdefault(col, []).append(label)
+            if col:
+                rule = tk.Frame(
+                    self.history_body, width=1, bg="#EFEFF2",
+                    highlightthickness=0, bd=0, cursor="sb_h_double_arrow",
+                )
+                rule.grid(row=row, column=col * 2 - 1, sticky="ns")
+                self._bind_history_rule(rule, col)
+        for col, cell in enumerate(cells):
+            text = str(values[col])
+            cell.bind("<Button-1>", lambda _e, r=row, t=text: self._select_history_row(r, t))
+            cell.bind("<Button-3>", lambda e, r=row, t=text: self._history_right_click(e, r, t))
+            cell.bind("<Control-c>", lambda _e, t=text: self._copy_to_clipboard(t))
+            cell.bind("<Command-c>", lambda _e, t=text: self._copy_to_clipboard(t))
+        self._history_rows.append((row, cells))
+
+    def _build_history_menu(self, row, text):
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="复制单元格", command=lambda: self._copy_to_clipboard(text))
+        menu.add_command(
+            label="复制整行",
+            command=lambda: self._copy_to_clipboard(" | ".join(self._history_row_texts.get(row, ()))),
+        )
+        menu.add_command(label="载入选中输入", command=self.load_selected_history_input)
+        return menu
+
+    def _history_right_click(self, event, row, text):
+        self._select_history_row(row, text)
+        menu = self._build_history_menu(row, text)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _copy_to_clipboard(self, text):
+        value = str(text)
+        self._history_clip = value
+        self.root.clipboard_clear()
+        self.root.clipboard_append(value)
+
+    def _history_copy_shortcut(self, _event=None):
+        focus = self.root.focus_get()
+        if focus is not None and focus.__class__.__name__ in ("Entry", "Text", "CTkEntry", "CTkComboBox"):
+            return None
+        if self.notebook.get() != "历史":
+            return None
+        if getattr(self, "_history_clip", None):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self._history_clip)
+        return "break"
+
+    def _select_history_row(self, row, text=None):
+        self._history_selected = row - 2
+        if text is not None:
+            self._history_clip = str(text)
+        for target, cells in self._history_rows:
+            fill = "#E8F0FF" if target == row else "#FFFFFF"
+            for cell in cells:
+                cell.configure(fg_color=fill)
+
     def refresh_history(self):
         base_dirs = [
             BASE_OUTPUT_DIR,
@@ -2333,27 +2901,43 @@ class AutoSubGUI:
         )[:300]
         save_history_index(self.task_history)
 
-        self.history_tree.delete(*self.history_tree.get_children())
-        for record in self.task_history:
-            self.history_tree.insert(
-                "",
-                "end",
-                values=(
-                    record["updated_at"],
-                    record["name"],
-                    record["source"] or record["workdir"],
-                    record["status"],
-                    "、".join(record["completed"]) or "无",
-                    "、".join(record["missing"]) or "无",
-                ),
+        for child in self.history_body.winfo_children():
+            child.destroy()
+        self._history_rows = []
+        self._history_row_texts = {}
+        self._history_cells = {}
+        self._history_selected = None
+        for col, width in self._history_col_widths.items():
+            self.history_body.grid_columnconfigure(col * 2, minsize=width)
+        self._render_history_header()
+        # Rendering is widget-per-cell, so cap the visible rows; the full
+        # record list stays available for selection and export.
+        visible = self.task_history[:HISTORY_VISIBLE_ROWS]
+        for index, record in enumerate(visible):
+            self._render_history_row(index + 2, record)
+        if not visible:
+            ctk.CTkLabel(
+                self.history_body,
+                text="暂无历史记录",
+                text_color="#86868B",
+                font=self.ui_font,
+                anchor="w",
+            ).grid(row=2, column=0, columnspan=len(self.history_columns) * 2, sticky="w", padx=10, pady=18)
+        if len(self.task_history) > len(visible):
+            ctk.CTkLabel(
+                self.history_body,
+                text=f"仅显示最近 {len(visible)} 条，共 {len(self.task_history)} 条记录",
+                text_color="#86868B",
+                font=(self.ui_font[0], self.ui_font[1] - 1),
+                anchor="w",
+            ).grid(
+                row=len(visible) + 2, column=0,
+                columnspan=len(self.history_columns) * 2, sticky="w", padx=10, pady=6,
             )
 
     def load_selected_history_input(self):
-        selection = self.history_tree.selection()
-        if not selection:
-            return
-        index = self.history_tree.index(selection[0])
-        if index >= len(self.task_history):
+        index = self._history_selected
+        if index is None or index >= len(self.task_history):
             return
         record = self.task_history[index]
         value = record["source"] or record["workdir"]
@@ -2362,7 +2946,18 @@ class AutoSubGUI:
         self.notebook.select(self.tab1)
 
     def browse_video(self): f = filedialog.askopenfilename(); self.input_var.set(f) if f else None
-    def browse_cookies(self): f = filedialog.askopenfilename(); self.cookies_var.set(f) if f else None
+    def _sync_cookies_path_state(self):
+        local = self._choice_value("cookies_var") == "local"
+        state = "normal" if local else "disabled"
+        self.cookies_path_entry.entry.configure(state=state)
+        self.cookies_path_entry.clear.configure(state=state)
+
+    def _on_cookies_mode_change(self, *_args):
+        if self._choice_value("cookies_var") == "local" and not self.cookies_path_var.get():
+            path = filedialog.askopenfilename(title="选择 cookies.txt")
+            if path:
+                self.cookies_path_var.set(path)
+        self._sync_cookies_path_state()
     def browse_folder(self): f = filedialog.askdirectory(); self.output_dir_var.set(f) if f else None
 
     def get_project_env_path(self):
@@ -2412,7 +3007,7 @@ class AutoSubGUI:
     def update_key_editor(self, vendor_name, env_key):
         self.key_editor_vendor = vendor_name
         self.key_editor_env_key = env_key
-        self.api_key_label.configure(text=f"API Key ({vendor_name}):")
+        self.api_key_label.configure(text="API Key")
         self.update_api_key_ui()
 
     def save_api_key(self):
@@ -2511,7 +3106,15 @@ class AutoSubGUI:
                         "⚠️ 未读取到B站合集列表，合集栏可手动输入名称"))
                     return
                 values = [BILI_SEASON_AUTO] + names
-                self.root.after(0, lambda: self.bili_season_combo.configure(values=values))
+                self.root.after(
+                    0,
+                    lambda: (
+                        self.bili_season_combo.configure(values=values),
+                        self._retune_combo_width(
+                            self.bili_season_combo, values, maximum=UPLOAD_COMBO_WIDTH
+                        ),
+                    ),
+                )
                 if self.bili_season_var.get().strip() not in values:
                     self.root.after(0, lambda: self.bili_season_var.set(BILI_SEASON_AUTO))
             except Exception as exc:
@@ -2693,7 +3296,7 @@ class AutoSubGUI:
         self.notebook.set("日志")
 
         # Reset UI state
-        self.start_btn.configure(state="disabled"); self.stop_btn.configure(state="normal")
+        self._set_run_state("running")
         self._reset_progress()
         self.status_label.configure(text="🚀 正在启动任务...")
         self.log_text.configure(state="normal"); self.log_text.delete(1.0, tk.END); self.log_text.configure(state="disabled")
@@ -2770,8 +3373,12 @@ class AutoSubGUI:
             "--note-outline-color", self._choice_value("note_outline_color_var"),
             "--note-box-color", self._choice_value("note_box_color_var"),
             "--note-box-opacity", str(int(round(self.note_box_opacity_var.get()))),
+            "--sub-border-color", self._choice_value("sub_border_color_var"),
+            "--note-border-color", self._choice_value("note_border_color_var"),
         ])
         c_val = self._choice_value("cookies_var").strip()
+        if c_val == "local":
+            c_val = self.cookies_path_var.get().strip()
         if c_val:
             cmd.extend(["--cookies", c_val])
         if self.output_dir_var.get(): cmd.extend(["--output-dir", self.output_dir_var.get()])
@@ -2780,39 +3387,6 @@ class AutoSubGUI:
         gdrive_folder = self.sync_gdrive_var.get().strip() if self.gdrive_enabled_var.get() else ""
 
         print(f"🚀 [GUI] Launching: {' '.join(cmd)}")
-        self._persist_input_value(v)
-        threading.Thread(target=self.run_worker, args=(cmd, v, self.output_dir_var.get(), gdrive_folder, py_exe), daemon=True).start()
-
-    def start_upload_only(self):
-        """Upload-only mode: skip the pipeline and just upload existing hardsub video."""
-        v = self.input_var.get().strip()
-        if not v: return messagebox.showwarning("警告", "请输入视频 URL 或文件路径（用于定位项目目录）")
-
-        self.notebook.set("日志")
-
-        self.start_btn.configure(state="disabled")
-        self.upload_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
-        self._reset_progress(stage="upload")
-        self.status_label.configure(text="📤 正在准备上传...")
-        self.log_text.configure(state="normal"); self.log_text.delete(1.0, tk.END); self.log_text.configure(state="disabled")
-        self._upload_abort.clear()
-
-        py_exe = sys.executable
-        venv_py = os.path.join(CURRENT_DIR, ".venv", "bin", "python" if sys.platform != "win32" else "python.exe")
-        if os.path.exists(venv_py):
-            py_exe = venv_py
-
-        cmd = [py_exe, AUTOSUB_SCRIPT, v, "--headless", "--upload-only"]
-        v_id_str = self.vendor_map.get(self.vendor_var.get(), "")
-        if v_id_str:
-            cmd.extend(["--llm-provider", v_id_str])
-        cmd.extend(["--llm-model", self.llm_model_var.get()])
-        # Platform uploads stay in run_worker so upload-only follows the same
-        # order as a full run: cut ads first, then GD(full)/BI/WX(ad-cut).
-        gdrive_folder = self.sync_gdrive_var.get().strip() if self.gdrive_enabled_var.get() else ""
-
-        print(f"📤 [GUI] Upload-only: {' '.join(cmd)}")
         self._persist_input_value(v)
         threading.Thread(target=self.run_worker, args=(cmd, v, self.output_dir_var.get(), gdrive_folder, py_exe), daemon=True).start()
 
@@ -2843,7 +3417,7 @@ class AutoSubGUI:
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', bufsize=1)
             self._register_process(proc)
-            self.root.after(0, lambda: self.pause_btn.configure(state="normal"))
+            self.root.after(0, lambda: self._set_run_state("running"))
             if proc.stdout:
                 for line in proc.stdout: self.root.after(0, self.log, line.strip())
             ret_code = proc.wait()
@@ -3010,6 +3584,16 @@ class AutoSubGUI:
                                 on_process_start=register_upload_process,
                                 on_process_end=self._unregister_process,
                             )
+                        elif marker == ".xhs_uploaded":
+                            from autosub import run_xhs_cmd
+                            upload_ok = run_xhs_cmd(
+                                ucmd,
+                                on_progress=on_progress,
+                                on_log=on_log,
+                                abort_flag=self._upload_abort.is_set,
+                                on_process_start=register_upload_process,
+                                on_process_end=self._unregister_process,
+                            )
                         else:
                             proc = subprocess.Popen(
                                 ucmd,
@@ -3073,9 +3657,13 @@ class AutoSubGUI:
                 wechat_pending = upload_enabled and self.wechat_enabled_var.get() and not (
                     sync_dir and os.path.exists(os.path.join(sync_dir, ".wechat_uploaded"))
                 )
+                xhs_pending = upload_enabled and self.xhs_enabled_var.get() and not (
+                    sync_dir and os.path.exists(os.path.join(sync_dir, ".xhs_uploaded"))
+                )
                 if not ad_removal_ok:
                     bili_pending = False
                     wechat_pending = False
+                    xhs_pending = False
                 login_failures = []
                 metadata_failures = []
                 if bili_pending:
@@ -3114,6 +3702,15 @@ class AutoSubGUI:
                         login_failures.append("💬 [WeChat]")
                     else:
                         _persist("💬 [WeChat] 已找到持久化浏览器配置，登录态将在上传时验证")
+                if xhs_pending:
+                    from autosub import XHS_COOKIES, get_xhs_login_command
+                    if not os.path.isfile(XHS_COOKIES):
+                        _persist(f"📕 [XHS] 上传跳过：未找到小红书登录凭证 {XHS_COOKIES}")
+                        _persist(f"📕 [XHS] 请先执行: {get_xhs_login_command()}")
+                        xhs_pending = False
+                        login_failures.append("📕 [XHS]")
+                    else:
+                        _persist("📕 [XHS] 已找到登录凭证，登录态将在上传时验证")
                 bili_metadata = None
                 if sync_dir and bili_pending:
                     from autosub import prepare_bili_upload_metadata
@@ -3180,9 +3777,10 @@ class AutoSubGUI:
                             category_name=bili_category,
                             tags=self.bili_tags_var.get().strip() or None,
                             season=self._selected_bili_season(),
-                            title=bili_metadata["title"],
+                            title=self.bili_form_title_var.get().strip() or bili_metadata["title"],
                             desc=bili_metadata["desc"],
-                            cover_title=bili_metadata["cover_title"],
+                            cover_title=self.bili_cover_title_var.get().strip() or bili_metadata["cover_title"],
+                            public=self.bili_public_var.get(),
                             llm_model=self.llm_model_var.get(),
                             llm_provider=self.vendor_map.get(self.vendor_var.get(), ""),
                             require_complete_metadata=True,
@@ -3233,9 +3831,11 @@ class AutoSubGUI:
                             wechat_cmd = build_wechat_cmd(
                                 sync_dir,
                                 public=self.wechat_public_var.get(),
-                                title=wechat_metadata["wechat_title"],
+                                title=self.wechat_form_title_var.get().strip() or wechat_metadata["wechat_title"],
                                 desc=wechat_metadata["desc"],
-                                cover_title=wechat_metadata["cover_title"],
+                                cover_title=self.wechat_cover_title_var.get().strip() or wechat_metadata["cover_title"],
+                                tags=self.wechat_tags_var.get().strip() or None,
+                                collection=self._selected_wechat_collection(),
                                 llm_model=self.llm_model_var.get(),
                                 llm_provider=self.vendor_map.get(self.vendor_var.get(), ""),
                                 require_complete_metadata=True,
@@ -3251,6 +3851,39 @@ class AutoSubGUI:
                                 _persist("⚠️ 微信视频号上传命令构建失败。")
                             else:
                                 _persist("⚠️ 未找到生成的 hardsub 视频文件，跳过微信视频号上传。")
+                # 4) Xiaohongshu upload (default: draft; public needs the checkbox)
+                if upload_enabled and self.xhs_enabled_var.get():
+                    if sync_dir and os.path.exists(os.path.join(sync_dir, ".xhs_uploaded")):
+                        _persist("📕 [XHS] 已上传过 (跳过)")
+                    elif not xhs_pending:
+                        pass
+                    elif sync_dir:
+                        from autosub import build_xhs_cmd, get_xhs_upload_skip_reason
+                        skip_reason = get_xhs_upload_skip_reason(sync_dir)
+                        if skip_reason:
+                            _persist(f"⚠️ 小红书上传跳过: {skip_reason}")
+                        else:
+                            # Reuse whichever platform metadata this run already
+                            # generated; the note title falls back to the filename.
+                            meta = wechat_metadata or bili_metadata or {}
+                            xhs_cmd = build_xhs_cmd(
+                                sync_dir,
+                                title=(
+                                    self.xhs_form_title_var.get().strip()
+                                    or meta.get("wechat_title")
+                                    or meta.get("title")
+                                ),
+                                desc=meta.get("desc") or meta.get("description"),
+                                tags=self.xhs_tags_var.get().strip() or None,
+                                public=self.xhs_public_var.get(),
+                            )
+                            if xhs_cmd:
+                                _persist(f"📕 找到上传视频: {os.path.basename(xhs_cmd[3])}")
+                                start_upload_job("📕 [XHS]", xhs_cmd, ".xhs_uploaded")
+                            elif newest_video:
+                                _persist("⚠️ 小红书上传命令构建失败。")
+                            else:
+                                _persist("⚠️ 未找到生成的 hardsub 视频文件，跳过小红书上传。")
                 if not upload_enabled:
                     _persist("⏭️ 上传阶段已关闭")
                 elif upload_threads:
@@ -3275,14 +3908,36 @@ class AutoSubGUI:
                 try: _log_file.close()
                 except: pass
             self._prune_finished_processes()
-            self.root.after(0, lambda: self.start_btn.configure(state="normal"))
-            self.root.after(0, lambda: self.upload_btn.configure(state="normal"))
-            self.root.after(0, lambda: self.stop_btn.configure(state="disabled"))
-            self.root.after(0, lambda: self.pause_btn.configure(state="disabled", text="暂停"))
+            self.root.after(0, lambda: self._set_run_state("idle"))
             self.root.after(0, self.refresh_history)
             self.root.after(0, lambda: self._update_input_after_run(input_video))
             self._upload_abort.clear()
             self.is_paused = False
+
+    def _set_run_state(self, state):
+        """One footer button drives start/pause/resume; 中止 follows the state."""
+        self._run_state = state
+        if state == "idle":
+            self.start_btn.configure(
+                state="normal", text="开始", fg_color="#FFFFFF", hover_color="#E8E8ED",
+                text_color="#1D1D1F", border_width=1, border_color="#D2D2D7",
+            )
+            self.stop_btn.configure(state="disabled")
+        else:
+            # Running/paused: the filled accent marks the active state clearly.
+            self.start_btn.configure(
+                state="normal",
+                text="继续" if state == "paused" else "暂停",
+                fg_color="#007AFF", hover_color="#0066D6",
+                text_color="#FFFFFF", border_width=0,
+            )
+            self.stop_btn.configure(state="normal")
+
+    def _run_or_pause(self):
+        if getattr(self, "_run_state", "idle") == "idle":
+            self.start_process()
+        else:
+            self.toggle_pause()
 
     def toggle_pause(self):
         processes = self._running_processes()
@@ -3295,7 +3950,7 @@ class AutoSubGUI:
             ]
             if resumed:
                 self.is_paused = False
-                self.root.after(0, lambda: self.pause_btn.configure(text="暂停"))
+                self.root.after(0, lambda: self._set_run_state("running"))
                 self.root.after(
                     0,
                     lambda count=len(resumed): self.log(f"▶️ 已继续 {count} 个进程"),
@@ -3308,7 +3963,7 @@ class AutoSubGUI:
             ]
             if suspended:
                 self.is_paused = True
-                self.root.after(0, lambda: self.pause_btn.configure(text="继续"))
+                self.root.after(0, lambda: self._set_run_state("paused"))
                 self.root.after(
                     0,
                     lambda count=len(suspended): self.log(f"⏸️ 已暂停 {count} 个进程"),
@@ -3332,10 +3987,7 @@ class AutoSubGUI:
                 lambda count=len(processes): self.log(f"⛔ 已停止 {count} 个进程"),
             )
         self.root.after(0, lambda: self.status_label.configure(text="已停止"))
-        self.root.after(0, lambda: self.start_btn.configure(state="normal"))
-        self.root.after(0, lambda: self.upload_btn.configure(state="normal"))
-        self.root.after(0, lambda: self.stop_btn.configure(state="disabled"))
-        self.root.after(0, lambda: self.pause_btn.configure(state="disabled", text="暂停"))
+        self.root.after(0, lambda: self._set_run_state("idle"))
         self.is_paused = False
 
 
@@ -3490,10 +4142,10 @@ class AutoSubGUI:
 
         self._checkbox(top, "广告", want_ads).pack(side="left", padx=(10, 8), pady=8)
         self._checkbox(top, "政治敏感", want_sens).pack(side="left", padx=8, pady=8)
-        ctk.CTkLabel(top, text="标准:").pack(side="left", padx=(10, 4))
-        self._combo(top, variable=sens_lvl, values=list(self.font_family_maps.get("sensitive_level_var", {})) or ["严格", "平衡", "宽松"], state="readonly", width=105).pack(side="left", padx=4)
-        ctk.CTkLabel(top, text="剪切:").pack(side="left", padx=(10, 4))
-        self._combo(top, variable=cut_mode, values=list(self.font_family_maps.get("ad_cut_mode_var", {})) or ["自动", "精确剪切", "重编码", "旧版"], state="readonly", width=110).pack(side="left", padx=4)
+        ctk.CTkLabel(top, text="标准").pack(side="left", padx=(10, 4))
+        self._combo(top, variable=sens_lvl, values=list(self.font_family_maps.get("sensitive_level_var", {})) or ["严格", "平衡", "宽松"], state="readonly").pack(side="left", padx=4)
+        ctk.CTkLabel(top, text="剪切").pack(side="left", padx=(10, 4))
+        self._combo(top, variable=cut_mode, values=list(self.font_family_maps.get("ad_cut_mode_var", {})) or ["自动", "精确剪切", "重编码", "旧版"], state="readonly").pack(side="left", padx=4)
 
         summary_var = tk.StringVar(value="")
         row_bindings = []
@@ -3547,12 +4199,12 @@ class AutoSubGUI:
                 head = ctk.CTkFrame(card, fg_color="transparent")
                 head.pack(fill="x", padx=8, pady=(6, 2))
                 self._checkbox(head, "", en_var).pack(side="left", padx=(0, 4))
-                self._combo(head, variable=kind_var, values=["ad", "political_sensitive"], state="readonly", width=135).pack(side="left", padx=4)
-                ctk.CTkLabel(head, text="起:", text_color="#6E6E73").pack(side="left", padx=(6, 2))
+                self._combo(head, variable=kind_var, values=["ad", "political_sensitive"], state="readonly").pack(side="left", padx=4)
+                ctk.CTkLabel(head, text="起", text_color="#6E6E73").pack(side="left", padx=(6, 2))
                 s_entry = self._entry(head, textvariable=s_var, width=84)
                 s_entry.pack(side="left", padx=2)
                 s_entry.bind("<FocusOut>", lambda _e: _update_summary())
-                ctk.CTkLabel(head, text="止:", text_color="#6E6E73").pack(side="left", padx=(6, 2))
+                ctk.CTkLabel(head, text="止", text_color="#6E6E73").pack(side="left", padx=(6, 2))
                 e_entry = self._entry(head, textvariable=e_var, width=84)
                 e_entry.pack(side="left", padx=2)
                 e_entry.bind("<FocusOut>", lambda _e: _update_summary())
@@ -3716,8 +4368,7 @@ class AutoSubGUI:
             segments_json=segments_json,
         )
         print(f"📺 [GUI] Launching remove_ads: {' '.join(cmd)}")
-        self.start_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
+        self._set_run_state("running")
         threading.Thread(target=self._remove_ads_worker, args=(cmd,), daemon=True).start()
 
     def _remove_ads_worker(self, cmd):
@@ -3725,7 +4376,7 @@ class AutoSubGUI:
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', bufsize=1)
             self._register_process(proc)
-            self.root.after(0, lambda: self.pause_btn.configure(state="normal"))
+            self.root.after(0, lambda: self._set_run_state("running"))
             if proc.stdout:
                 for line in proc.stdout:
                     self.root.after(0, self.log, line.strip())
@@ -3740,9 +4391,7 @@ class AutoSubGUI:
             if proc is not None:
                 self._unregister_process(proc)
             self._prune_finished_processes()
-            self.root.after(0, lambda: self.start_btn.configure(state="normal"))
-            self.root.after(0, lambda: self.stop_btn.configure(state="disabled"))
-            self.root.after(0, lambda: self.pause_btn.configure(state="disabled", text="暂停"))
+            self.root.after(0, lambda: self._set_run_state("idle"))
 
     def save_settings(self):
         data = {
@@ -3785,6 +4434,8 @@ class AutoSubGUI:
             "en_type": self._choice_value("en_type_var"),
             "sub_bottom": float(f"{_clamp_sub_bottom(self.sub_bottom_var.get()):g}"),
             "note_box_opacity": int(round(self.note_box_opacity_var.get())),
+            "cookies": self._choice_value("cookies_var"),
+            "cookies_path": self.cookies_path_var.get(),
             "note_box_color": self._choice_value("note_box_color_var"),
             "note_color": self._choice_value("note_color_var"),
             "note_outline_color": self._choice_value("note_outline_color_var"),
@@ -3801,6 +4452,13 @@ class AutoSubGUI:
             "upload_enabled": self.upload_enabled_var.get(),
             "wechat_enabled": self.wechat_enabled_var.get(),
             "wechat_public": self.wechat_public_var.get(),
+            "bili_public": self.bili_public_var.get(),
+            "xhs_enabled": self.xhs_enabled_var.get(),
+            "xhs_public": self.xhs_public_var.get(),
+            "sub_border_color": self._choice_value("sub_border_color_var"),
+            "note_border_color": self._choice_value("note_border_color_var"),
+            "wechat_collection": self._selected_wechat_collection() or "",
+            "wechat_collections": [str(c) for c in self.settings.get("wechat_collections", [])],
             "vendor_default_models": self.vendor_default_models
         }
         try:

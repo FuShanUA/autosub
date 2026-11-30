@@ -344,6 +344,10 @@ class TkinterConfig:
         self.note_outline_color = "&H00000000"
         self.note_box_color = "Black"
         self.note_box_opacity = 62
+        # Optional ring drawn around a box fill. Empty means no border, which
+        # keeps the flat look every existing project already has.
+        self.note_border_color = ""
+        self.sub_border_color = ""
         # Type styles per track: normal / italic / bold / outline.
         self.cn_type = DEFAULT_SUBTITLE_TYPE
         self.en_type = DEFAULT_SUBTITLE_TYPE
@@ -554,6 +558,76 @@ class TkinterConfig:
              else: wrap_final = min(wrap_final, int(80 * 0.60)) # ~48 visual units (approx 80 English chars)
 
         return s_final, wrap_final
+
+
+BOX_BORDER_NONE = ("", "none", "null", "无")
+
+
+def _box_hex(config, value, fallback="101010"):
+    """ASS &HBBGGRR body for a box colour name or literal.
+
+    Unusable or empty values resolve to fallback, so a border becomes "" (no
+    ring) while a fill still gets a paintable colour.
+    """
+    raw = str(value or "").strip()
+    if raw.lower() in BOX_BORDER_NONE:
+        return fallback
+    mapped = config.box_color_map.get(raw) or config.color_map.get(raw) or raw
+    digits = str(mapped).replace("&H", "").replace("&", "").strip()
+    if len(digits) == 8 and digits[:2].upper() == "00":
+        digits = digits[2:]
+    if len(digits) != 6:
+        return fallback
+    try:
+        int(digits, 16)
+    except ValueError:
+        return fallback
+    return digits
+
+
+def _border_width(height):
+    """Border ring thickness, scaled from the 1080p design resolution."""
+    return max(2, int(round(float(height) * 3.0 / 1080.0)))
+
+
+def _rect_path(x_l, y_t, x_r, y_b):
+    return f"m {x_l} {y_t} l {x_r} {y_t} l {x_r} {y_b} l {x_l} {y_b}"
+
+
+def _drawing_code(hex_color, alpha, path):
+    return (
+        f"{{\\an7\\pos(0,0)\\p1\\c&H{hex_color}&\\3c&H{hex_color}&"
+        f"\\alpha&H{alpha:02X}&}}{path} {{\\p0}}"
+    )
+
+
+def _box_drawings(x_l, y_t, x_r, y_b, fill_hex, border_hex="", border_w=0):
+    """(colour, path) pairs painting one box: an optional ring plus the fill.
+
+    The ring is four edge quads hugging the box outline rather than a full
+    rectangle under the fill, so the two colours never overlap and each keeps
+    the opacity the user picked.
+    """
+    inner_ok = (
+        border_hex
+        and border_w > 0
+        and (x_r - x_l) > 2 * border_w
+        and (y_b - y_t) > 2 * border_w
+    )
+    if not inner_ok:
+        return [(fill_hex, _rect_path(x_l, y_t, x_r, y_b))]
+    ix_l, iy_t = x_l + border_w, y_t + border_w
+    ix_r, iy_b = x_r - border_w, y_b - border_w
+    ring = " ".join((
+        _rect_path(x_l, y_t, x_r, iy_t),
+        _rect_path(x_l, iy_b, x_r, y_b),
+        _rect_path(x_l, iy_t, ix_l, iy_b),
+        _rect_path(ix_r, iy_t, x_r, iy_b),
+    ))
+    return [
+        (border_hex, ring),
+        (fill_hex, _rect_path(ix_l, iy_t, ix_r, iy_b)),
+    ]
 
 
 def generate_ass(parsed, output_path, config):
@@ -828,12 +902,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             # Use \an7\pos(0,0) to set origin to Top-Left of screen.
             bg_alpha = 255 - round(config.bg_opacity * 255 / 100)
-            box_hex = config.box_color_map.get(config.bg_color, config.bg_color)
-            box_hex = box_hex.replace("&H", "").replace("&", "") or "101010"
-            drawing_code = f"{{\\an7\\pos(0,0)\\p1\\c&H{box_hex}&\\3c&H{box_hex}&\\alpha&H{bg_alpha:02X}&}}m {abs_x_l} {abs_y_t} l {abs_x_r} {abs_y_t} l {abs_x_r} {abs_y_b} l {abs_x_l} {abs_y_b} {{\\p0}}"
-
             if config.bg_box:
-                f.write(f"Dialogue: 0,{p['s']},{p['e']},BoxBase,,0,0,0,,{drawing_code}\n")
+                for hex_color, path in _box_drawings(
+                    abs_x_l, abs_y_t, abs_x_r, abs_y_b,
+                    _box_hex(config, config.bg_color),
+                    _box_hex(config, config.sub_border_color, ""),
+                    _border_width(config.height),
+                ):
+                    drawing_code = _drawing_code(hex_color, bg_alpha, path)
+                    f.write(f"Dialogue: 0,{p['s']},{p['e']},BoxBase,,0,0,0,,{drawing_code}\n")
             f.write(f"Dialogue: 1,{p['s']},{p['e']},{text_style},,0,0,0,,{final_content}\n")
 
         if config.annotations:
@@ -854,8 +931,9 @@ def _write_note_events(f, config, note_font, fs_note, note_top_margin):
     band_limit = config.height * 0.42
     wrap_units = max(18, int((config.width * 0.86) / fs_note))
     bg_alpha = 255 - round(config.note_box_opacity * 255 / 100)
-    box_hex = config.box_color_map.get(config.note_box_color, config.note_box_color)
-    box_hex = box_hex.replace("&H", "").replace("&", "") or "101010"
+    box_hex = _box_hex(config, config.note_box_color)
+    border_hex = _box_hex(config, config.note_border_color, "")
+    border_w = _border_width(config.height)
     lanes = []
     drawn = 0
     for note in config.annotations:
@@ -895,12 +973,9 @@ def _write_note_events(f, config, note_font, fs_note, note_top_margin):
         s_ts = _seconds_to_ass(start)
         e_ts = _seconds_to_ass(end)
         if config.note_box:
-            drawing = (
-                f"{{\\an7\\pos(0,0)\\p1\\c&H{box_hex}&\\3c&H{box_hex}&"
-                f"\\alpha&H{bg_alpha:02X}&}}m {x_l} {y_top} l {x_r} {y_top} "
-                f"l {x_r} {y_b} l {x_l} {y_b} {{\\p0}}"
-            )
-            f.write(f"Dialogue: 2,{s_ts},{e_ts},NoteBox,,0,0,0,,{drawing}\n")
+            for hex_color, path in _box_drawings(x_l, y_top, x_r, y_b, box_hex, border_hex, border_w):
+                drawing = _drawing_code(hex_color, bg_alpha, path)
+                f.write(f"Dialogue: 2,{s_ts},{e_ts},NoteBox,,0,0,0,,{drawing}\n")
         text = "\\N".join(lines)
         f.write(
             f"Dialogue: 3,{s_ts},{e_ts},NoteText,,0,0,0,,"
@@ -948,6 +1023,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-bg-box", action="store_true", help="Disable background box")
     parser.add_argument("--bg-opacity", type=int, default=81, help="Background opacity percentage (0-100)")
     parser.add_argument("--bg-color", default="Black", help="Background box colour name or ASS &HBBGGRR literal")
+    parser.add_argument("--sub-border-color", default="", help="Subtitle box border colour; empty draws no border")
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--annotations", help="Glossary overlay: .notes.srt or .annotations.json")
@@ -967,6 +1043,7 @@ if __name__ == "__main__":
     parser.add_argument("--en-outline-color", help="Stroke colour for the foreign track")
     parser.add_argument("--note-outline-color", help="Stroke colour for glossary notes")
     parser.add_argument("--note-box-color", help="Glossary note background box colour")
+    parser.add_argument("--note-border-color", default="", help="Glossary note box border colour; empty draws no border")
     parser.add_argument("--note-box-opacity", type=int, default=62, help="Glossary note background opacity percentage (0-100)")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing ASS file instead of versioning")
 
@@ -991,6 +1068,7 @@ if __name__ == "__main__":
     if args.no_bg_box: config.bg_box = False
     config.bg_opacity = max(0, min(100, args.bg_opacity))
     if args.bg_color: config.bg_color = args.bg_color
+    config.sub_border_color = args.sub_border_color or ""
 
     config.width = args.width
     config.height = args.height
@@ -1018,6 +1096,7 @@ if __name__ == "__main__":
         config.note_outline_color = config.color_map.get(args.note_outline_color, args.note_outline_color)
     if args.note_box_color:
         config.note_box_color = args.note_box_color
+    config.note_border_color = args.note_border_color or ""
     config.note_box_opacity = max(0, min(100, args.note_box_opacity))
 
     style_provided = any([args.layout, args.cn_font, args.en_font, args.cn_size, args.cn_color])

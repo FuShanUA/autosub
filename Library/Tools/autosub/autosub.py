@@ -309,6 +309,25 @@ _wechat_venv_python = os.path.join(
 )
 WECHAT_PYTHON = _wechat_venv_python if os.path.exists(_wechat_venv_python) else sys.executable
 
+# --- Xiaohongshu (skill script; no vendored copy in this repo yet) ---
+XHS_SCRIPT_CANDIDATES = (
+    os.path.join(CURRENT_DIR, "xiaohongshu-uploader", "scripts", "upload_xhs.py"),
+    os.path.expanduser("~/.codex/skills/xiaohongshu-uploader/scripts/upload_xhs.py"),
+    os.path.expanduser("~/cc/.agents/skills/xiaohongshu-uploader/scripts/upload_xhs.py"),
+)
+XHS_SCRIPT = next(
+    (path for path in XHS_SCRIPT_CANDIDATES if os.path.exists(path)),
+    XHS_SCRIPT_CANDIDATES[0],
+)
+XHS_LOGIN_SCRIPT = os.path.join(os.path.dirname(XHS_SCRIPT), "login_xhs.py")
+XHS_COOKIES = os.path.join(
+    os.path.dirname(os.path.dirname(XHS_SCRIPT)), "assets", "cookies_xhs.json"
+)
+# The skill has no venv of its own; Playwright is already installed in the
+# WeChat uploader venv, so both browser uploads share one interpreter.
+XHS_PYTHON = WECHAT_PYTHON
+XHS_TITLE_MAX_CHARS = 20
+
 def get_bili_login_command():
     """Return the visible Bilibili QR-login command shown to the user."""
     return f"{BILI_PYTHON} -u {BILI_LOGIN_SCRIPT}"
@@ -418,6 +437,11 @@ def get_upload_login_failure_hint(label, output):
         for marker in ("登录态不可用", "登录态已失效", "需要扫码登录", "请先执行一次可见登录命令")
     ):
         return f"{label} 登录态失效，请先执行: {get_wechat_login_command()}"
+    if "XHS" in label and any(
+        marker in text
+        for marker in ("登录状态已失效", "未找到 cookies_xhs.json", "请先运行 login_xhs.py")
+    ):
+        return f"{label} 登录态失效，请先执行: {get_xhs_login_command()}"
     return None
 
 def find_hardsub_video(workdir):
@@ -5756,6 +5780,7 @@ def build_wechat_cmd(
     tags=None,
     public=False,
     cover_title=None,
+    collection=None,
     llm_model=None,
     llm_provider=None,
     require_complete_metadata=False,
@@ -5784,7 +5809,10 @@ def build_wechat_cmd(
         cmd.extend(["--tags", str(tags)])
     if cover_title is not None and str(cover_title).strip():
         cmd.extend(["--cover-title", str(cover_title).strip()])
-    if _pre_generated:
+    if collection is not None and str(collection).strip():
+        cmd.extend(["--collection", str(collection).strip()])
+    # An explicit form title must survive the uploader's subtitle titling.
+    if _pre_generated or (title is not None and str(title).strip()):
         cmd.append("--no_auto_title")
     if llm_model:
         cmd.extend(["--llm-model", str(llm_model)])
@@ -5822,6 +5850,7 @@ def trigger_wechat_upload(
     tags=None,
     public=False,
     cover_title=None,
+    collection=None,
     llm_model=None,
     llm_provider=None,
     on_progress=None,
@@ -5841,6 +5870,7 @@ def trigger_wechat_upload(
         tags=tags,
         public=public,
         cover_title=cover_title,
+        collection=collection,
         llm_model=llm_model,
         llm_provider=llm_provider,
     )
@@ -5850,6 +5880,138 @@ def trigger_wechat_upload(
     _log(f"📹 Starting WeChat Channels upload: {os.path.basename(cmd[2])}")
     ok = run_wechat_cmd(cmd, on_progress=on_progress, on_log=_log, abort_flag=abort_flag)
     _log(f"📹 {'✅ Success' if ok else '❌ Failed'}")
+    return ok
+
+
+# --- Xiaohongshu Upload (GUI and CLI reuse this) ---
+def get_xhs_login_command():
+    """Visible Xiaohongshu QR-login command; cookies are reused afterwards."""
+    return f"{XHS_PYTHON} -u {XHS_LOGIN_SCRIPT}"
+
+
+def get_xhs_upload_skip_reason(workdir):
+    """Return a user-facing reason when the Xiaohongshu upload cannot start."""
+    if not os.path.exists(XHS_SCRIPT):
+        return f"Xiaohongshu upload script not found: {XHS_SCRIPT}"
+    if not os.path.exists(XHS_PYTHON):
+        return f"Xiaohongshu upload Python not found: {XHS_PYTHON}"
+    if not os.path.isfile(XHS_COOKIES):
+        return f"Xiaohongshu cookies not found: {XHS_COOKIES}"
+    if not find_upload_hardsub_video(workdir):
+        return "hardsub video not found"
+    return None
+
+
+def sanitize_xhs_title(title, max_chars=XHS_TITLE_MAX_CHARS):
+    """Xiaohongshu note title: WeChat punctuation rules with a 20-char cap."""
+    return sanitize_wechat_title(title, max_chars)
+
+
+def build_xhs_title(hardsub_path):
+    """Derive a Xiaohongshu note title from the hardsub filename."""
+    return sanitize_xhs_title(build_bili_title(hardsub_path))
+
+
+def build_xhs_description(desc=None, tags=None):
+    """Note body: the generated description followed by #hashtags from tags."""
+    parts = []
+    if str(desc or "").strip():
+        parts.append(str(desc).strip())
+    joined = " ".join(parts)
+    for tag in re.split(r"[,，、;；\s]+", str(tags or "").strip()):
+        tag = tag.strip().lstrip("#").strip()
+        if tag and f"#{tag}" not in joined:
+            parts.append(f"#{tag}")
+            joined = " ".join(parts)
+    return " ".join(parts)
+
+
+def build_xhs_cmd(
+    workdir,
+    title=None,
+    desc=None,
+    tags=None,
+    public=False,
+    collection=None,
+    original=False,
+):
+    """Build the Xiaohongshu upload command for the hardsub video in workdir.
+
+    upload_xhs.py takes positional arguments:
+    video, title, description, is_publish, is_original, collection.
+    The default saves a draft; publishing publicly needs an explicit flag.
+    """
+    skip_reason = get_xhs_upload_skip_reason(workdir)
+    if skip_reason:
+        return None
+    hardsub_path = find_upload_hardsub_video(workdir)
+    note_title = (
+        sanitize_xhs_title(title) if str(title or "").strip()
+        else build_xhs_title(hardsub_path)
+    )
+    body = build_xhs_description(desc, tags) or note_title
+    cmd = [
+        XHS_PYTHON, "-u", XHS_SCRIPT, hardsub_path,
+        note_title, body,
+        "1" if public else "0",
+        "1" if original else "0",
+    ]
+    if str(collection or "").strip():
+        cmd.append(str(collection).strip())
+    return cmd
+
+
+def run_xhs_cmd(cmd, on_progress=None, on_log=None, abort_flag=None,
+                on_process_start=None, on_process_end=None,
+                stall_timeout=None,
+                silence_timeout=UPLOAD_SILENCE_TIMEOUT):
+    """Run a pre-built Xiaohongshu upload command. Returns True on success.
+
+    The skill script prints status lines but no percentage, so the
+    percentage-based stall watchdog stays off and only the silence watchdog
+    guards a wedged browser.
+    """
+    return _run_upload_cmd(
+        cmd,
+        "Xiaohongshu",
+        r'(?:Progress|上传进度)[:：]\s*([\d.]+)%',
+        on_progress=on_progress,
+        on_log=on_log,
+        abort_flag=abort_flag,
+        on_process_start=on_process_start,
+        on_process_end=on_process_end,
+        stall_timeout=stall_timeout,
+        silence_timeout=silence_timeout,
+    )
+
+
+def trigger_xhs_upload(
+    workdir,
+    title=None,
+    desc=None,
+    tags=None,
+    public=False,
+    collection=None,
+    on_progress=None,
+    on_log=None,
+    abort_flag=None,
+):
+    """Upload the hardsub video to Xiaohongshu (draft unless public=True)."""
+    _log = on_log or (lambda message: print(message, flush=True))
+    cmd = build_xhs_cmd(
+        workdir,
+        title=title,
+        desc=desc,
+        tags=tags,
+        public=public,
+        collection=collection,
+    )
+    if not cmd:
+        _log(f"⚠️ Xiaohongshu upload skipped: {get_xhs_upload_skip_reason(workdir)}")
+        return False
+    _log(f"📕 Starting Xiaohongshu upload: {os.path.basename(cmd[3])}")
+    ok = run_xhs_cmd(cmd, on_progress=on_progress, on_log=_log, abort_flag=abort_flag)
+    _log(f"📕 {'✅ Success' if ok else '❌ Failed'}")
     return ok
 
 
@@ -5870,18 +6032,30 @@ def run_post_processing_uploads(
     bili_cover_title=None,
     wechat_cover_title=None,
     wechat_public=False,
+    bili_public=False,
+    bili_form_title=None,
+    wechat_form_title=None,
+    wechat_tags=None,
+    wechat_collection=None,
+    xhs_upload=False,
+    xhs_public=False,
+    xhs_form_title=None,
+    xhs_tags=None,
+    xhs_collection=None,
     llm_model=None,
     llm_provider=None,
 ):
-    """Run GD/BI/WX uploads with platform-specific metadata preflight."""
+    """Run GD/BI/WX/XHS uploads with platform-specific metadata preflight."""
     need_sync = bool(sync_gdrive) and not os.path.exists(os.path.join(workdir, ".synced"))
     need_bili = bool(bili_upload) and not os.path.exists(os.path.join(workdir, ".bili_uploaded"))
     need_wechat = bool(wechat_upload) and not os.path.exists(os.path.join(workdir, ".wechat_uploaded"))
-    if not any((need_sync, need_bili, need_wechat)):
+    need_xhs = bool(xhs_upload) and not os.path.exists(os.path.join(workdir, ".xhs_uploaded"))
+    if not any((need_sync, need_bili, need_wechat, need_xhs)):
         return
 
     bili_kwargs = {}
     wechat_kwargs = {"public": wechat_public}
+    bili_kwargs["public"] = bool(bili_public)
     if llm_model:
         bili_kwargs["llm_model"] = llm_model
         wechat_kwargs["llm_model"] = llm_model
@@ -5893,6 +6067,7 @@ def run_post_processing_uploads(
     sync_result = [False]
     bili_result = [False]
     wechat_result = [False]
+    xhs_result = [False]
     threads = []
 
     if need_sync:
@@ -5917,6 +6092,8 @@ def run_post_processing_uploads(
                 "desc": bili_metadata["desc"],
                 "cover_title": bili_metadata["cover_title"],
             })
+            if str(bili_form_title or "").strip():
+                bili_kwargs["title"] = str(bili_form_title).strip()
 
             def _run_bili():
                 bili_result[0] = trigger_bili_upload(workdir, **bili_kwargs)
@@ -5940,6 +6117,12 @@ def run_post_processing_uploads(
                 "desc": wechat_metadata["desc"],
                 "cover_title": wechat_metadata["cover_title"],
             })
+            if str(wechat_form_title or "").strip():
+                wechat_kwargs["title"] = str(wechat_form_title).strip()
+            if str(wechat_tags or "").strip():
+                wechat_kwargs["tags"] = str(wechat_tags).strip()
+            if str(wechat_collection or "").strip():
+                wechat_kwargs["collection"] = str(wechat_collection).strip()
 
             def _run_wechat():
                 wechat_result[0] = trigger_wechat_upload(workdir, **wechat_kwargs)
@@ -5947,6 +6130,25 @@ def run_post_processing_uploads(
             wechat_thread = threading.Thread(target=_run_wechat, daemon=True)
             threads.append(wechat_thread)
             wechat_thread.start()
+
+    if need_xhs:
+        # Reuse metadata another platform already generated instead of paying
+        # for a second LLM round; the filename title is the fallback.
+        meta = _load_upload_metadata(workdir) or {}
+        xhs_kwargs = {
+            "title": str(xhs_form_title or "").strip() or meta.get("wechat_title") or None,
+            "desc": str(meta.get("description") or "").strip() or None,
+            "tags": str(xhs_tags or "").strip() or None,
+            "collection": str(xhs_collection or "").strip() or None,
+            "public": bool(xhs_public),
+        }
+
+        def _run_xhs():
+            xhs_result[0] = trigger_xhs_upload(workdir, **xhs_kwargs)
+
+        xhs_thread = threading.Thread(target=_run_xhs, daemon=True)
+        threads.append(xhs_thread)
+        xhs_thread.start()
 
     for thread in threads:
         thread.join()
@@ -5957,6 +6159,8 @@ def run_post_processing_uploads(
         _write_upload_marker(workdir, ".bili_uploaded")
     if wechat_result[0]:
         _write_upload_marker(workdir, ".wechat_uploaded")
+    if xhs_result[0]:
+        _write_upload_marker(workdir, ".xhs_uploaded")
 
 
 def resolve_upload_targets(args):
@@ -5979,6 +6183,8 @@ def resolve_upload_targets(args):
         targets.add("bilibili")
     if getattr(args, "wechat_upload", False):
         targets.add("wechat")
+    if getattr(args, "xhs_upload", False):
+        targets.add("xiaohongshu")
     return targets
 
 
@@ -6876,6 +7082,7 @@ def main():
     parser.add_argument("--no-bg-box", action="store_true")
     parser.add_argument("--bg-opacity", type=int, default=DEFAULTS.get("bg_opacity", 81), help="Subtitle background opacity percentage (0-100)")
     parser.add_argument("--bg-color", default=DEFAULTS.get("bg_color", "Black"), help="Subtitle background box colour")
+    parser.add_argument("--sub-border-color", default=DEFAULTS.get("sub_border_color", ""), help="Subtitle background box border colour (empty: no border)")
     parser.add_argument("--headless", action="store_true", help="Run in headless mode")
     parser.add_argument("--output-dir", help="Project root directory for output files")
     parser.add_argument("--project-name", help="Dummy argument to prevent crashes")
@@ -6884,7 +7091,17 @@ def main():
     parser.add_argument("--bili-cover-title", help="Text rendered on Bilibili cover images (default: subtitle-grounded form title)")
     parser.add_argument("--wechat-upload", action="store_true", help="Upload the hardsub video to WeChat Channels as a draft (use --wechat-public to publish)")
     parser.add_argument("--wechat-public", action="store_true", help="Publish the WeChat Channels upload publicly instead of saving a draft")
+    parser.add_argument("--bili-public", action="store_true", help="Publish the Bilibili upload publicly; without it the upload stays private (仅自己可见), the long-standing default")
+    parser.add_argument("--bili-form-title", help="Explicit Bilibili form title (default: auto-generated)")
+    parser.add_argument("--wechat-form-title", help="Explicit WeChat Channels form title, max 16 chars (default: auto-generated)")
+    parser.add_argument("--wechat-tags", help="WeChat Channels tags (comma separated)")
+    parser.add_argument("--wechat-collection", help="WeChat Channels collection name (created if missing)")
     parser.add_argument("--wechat-cover-title", help="Text rendered on WeChat cover images (default: subtitle-grounded form title)")
+    parser.add_argument("--xhs-upload", action="store_true", help="Upload the hardsub video to Xiaohongshu as a draft (use --xhs-public to publish)")
+    parser.add_argument("--xhs-public", action="store_true", help="Publish the Xiaohongshu note publicly instead of saving a draft")
+    parser.add_argument("--xhs-form-title", help="Explicit Xiaohongshu note title, max 20 chars (default: derived from the video)")
+    parser.add_argument("--xhs-tags", help="Xiaohongshu tags (comma separated); rendered as #hashtags in the note body")
+    parser.add_argument("--xhs-collection", help="Xiaohongshu collection name (created if missing)")
     parser.add_argument(
         "--quick",
         action="store_true",
@@ -6901,7 +7118,7 @@ def main():
     parser.add_argument(
         "--upload-targets",
         nargs="+",
-        choices=["gdrive", "bilibili", "wechat"],
+        choices=["gdrive", "bilibili", "wechat", "xiaohongshu"],
         help="Upload destinations; overrides the individual upload flags",
     )
     parser.add_argument("--multilang", action="store_true", help="Enable per-segment language detection for mixed-language videos")
@@ -6955,6 +7172,7 @@ def main():
     parser.add_argument("--note-outline-color", default=DEFAULTS.get("note_outline_color", "Black"), help="Stroke colour for glossary notes")
     parser.add_argument("--note-box-color", default=DEFAULTS.get("note_box_color", "Black"), help="Glossary note background box colour")
     parser.add_argument("--note-box-opacity", type=int, default=DEFAULTS.get("note_box_opacity", 62), help="Glossary note background opacity percentage")
+    parser.add_argument("--note-border-color", default=DEFAULTS.get("note_border_color", ""), help="Glossary note box border colour (empty: no border)")
     args = parser.parse_args()
 
     upload_targets = resolve_upload_targets(args)
@@ -7092,10 +7310,15 @@ def main():
             sync_gdrive=sync_gdrive_target if "gdrive" in upload_targets else None,
             bili_upload="bilibili" in upload_targets,
             wechat_upload="wechat" in upload_targets,
+            xhs_upload="xiaohongshu" in upload_targets,
             headless=args.headless,
             bili_cover_title=getattr(args, 'bili_cover_title', None),
             wechat_cover_title=getattr(args, 'wechat_cover_title', None),
             wechat_public=getattr(args, 'wechat_public', False),
+            xhs_public=getattr(args, 'xhs_public', False),
+            xhs_form_title=getattr(args, 'xhs_form_title', None),
+            xhs_tags=getattr(args, 'xhs_tags', None),
+            xhs_collection=getattr(args, 'xhs_collection', None),
             llm_model=getattr(args, 'llm_model', None),
             llm_provider=getattr(args, 'llm_provider', None),
         )
@@ -7400,6 +7623,11 @@ def main():
         "--note-box-color", str(args.note_box_color),
         "--note-box-opacity", str(max(0, min(100, int(args.note_box_opacity)))),
     ]
+    # Border colours are optional; an empty value keeps the flat box look.
+    if str(getattr(args, "sub_border_color", "") or "").strip():
+        ass_extra += ["--sub-border-color", str(args.sub_border_color).strip()]
+    if str(getattr(args, "note_border_color", "") or "").strip():
+        ass_extra += ["--note-border-color", str(args.note_border_color).strip()]
 
     video_base = os.path.splitext(os.path.basename(video_path))[0]
     marker_file = os.path.join(workdir, ".burn_complete")
@@ -7430,10 +7658,20 @@ def main():
         sync_gdrive=sync_gdrive_target if "gdrive" in upload_targets else None,
         bili_upload="bilibili" in upload_targets,
         wechat_upload="wechat" in upload_targets,
+        xhs_upload="xiaohongshu" in upload_targets,
         headless=args.headless,
         bili_cover_title=getattr(args, 'bili_cover_title', None),
         wechat_cover_title=getattr(args, 'wechat_cover_title', None),
         wechat_public=getattr(args, 'wechat_public', False),
+        bili_public=getattr(args, 'bili_public', False),
+        bili_form_title=getattr(args, 'bili_form_title', None),
+        wechat_form_title=getattr(args, 'wechat_form_title', None),
+        wechat_tags=getattr(args, 'wechat_tags', None),
+        wechat_collection=getattr(args, 'wechat_collection', None),
+        xhs_public=getattr(args, 'xhs_public', False),
+        xhs_form_title=getattr(args, 'xhs_form_title', None),
+        xhs_tags=getattr(args, 'xhs_tags', None),
+        xhs_collection=getattr(args, 'xhs_collection', None),
         llm_model=getattr(args, 'llm_model', None),
         llm_provider=getattr(args, 'llm_provider', None),
     )

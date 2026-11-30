@@ -289,17 +289,17 @@ class StyleSectionLayoutTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertEqual(self.cell_pady(row, 0), autosub_gui.STYLE_ROW_PADY)
 
-    def test_size_language_and_color_controls_are_narrow(self):
-        self.assertEqual(self.cell_width(2, 1), autosub_gui.STYLE_MATRIX_WIDTHS[0])
-        self.assertEqual(self.cell_width(2, 2), autosub_gui.STYLE_MATRIX_WIDTHS[1])
-        self.assertEqual(
-            int(self.content.grid_columnconfigure(3)["minsize"]),
-            autosub_gui.STYLE_MATRIX_WIDTHS[2],
-        )
+    def test_matrix_font_column_shares_one_width(self):
+        widths = {row: self.cell_width(row, 1) for row in (2, 3, 4, 5)}
+        self.assertEqual(len(set(widths.values())), 1)
+        # Auto-sized to the longest font family label in any track row.
+        self.assertGreaterEqual(widths[2], 200)
         # The type cell holds the four multi-select checkboxes.
         type_wrap = self.content.grid_slaves(row=2, column=3)[0]
         self.assertEqual(len(type_wrap.winfo_children()), 4)
-        self.assertEqual(self.cell_width(0, 3), 110)
+        self.assertEqual(
+            self.cell_width(0, 3), self.gui._combo_width(["中文", "英文"])
+        )
 
     def test_color_dropdowns_offer_the_full_palette(self):
         combo = self.content.grid_slaves(row=2, column=4)[0]
@@ -334,7 +334,7 @@ class StyleSectionLayoutTests(unittest.TestCase):
             str(w.cget("text")) for w in header.winfo_children()
             if isinstance(w, ctk.CTkLabel)
         ]
-        self.assertEqual(labels, ["启用", "不透明度", "颜色", "垂直位置"])
+        self.assertEqual(labels, ["启用", "不透明度", "背景颜色", "边框颜色", "垂直位置"])
         # Header labels must sit exactly above their controls.
         strip = self.content.grid_slaves(row=7, column=1)[0]
         controls = strip.winfo_children()
@@ -346,8 +346,8 @@ class StyleSectionLayoutTests(unittest.TestCase):
         for row in (7, 8):
             with self.subTest(row=row):
                 strip = self.content.grid_slaves(row=row, column=1)[0]
-                # checkbox, opacity group, colour combo, offset group
-                self.assertGreaterEqual(len(strip.winfo_children()), 4)
+                # checkbox, opacity, fill colour, border colour, offset group
+                self.assertGreaterEqual(len(strip.winfo_children()), 5)
 
     def test_box_controls_only_editable_when_enabled(self):
         self.gui.bg_box_var.set(False)
