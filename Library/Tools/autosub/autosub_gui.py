@@ -1168,6 +1168,9 @@ class AutoSubGUI:
         f1 = self._section_frame(self.tab1_wrap, "输入源")
         f1.master.grid(row=0, column=0, sticky="new", pady=(0, 36))
         self._form_grid(f1, action_min=112)
+        # The browse buttons hug the card's right border, so the entry columns
+        # take the leftover width instead of the action column.
+        f1.grid_columnconfigure(3, weight=1)
         self.create_entry_row(f1, "视频/URL", "input_var", 0, self.browse_video)
         self.create_entry_row(f1, "项目根目录", "output_dir_var", 1, self.browse_folder)
 
@@ -1175,7 +1178,7 @@ class AutoSubGUI:
         # the anchor line of the browse buttons.
         ctk.CTkLabel(f1, text="Cookies").grid(row=2, column=0, sticky="e", pady=FIELD_ROW_PADY)
         cookies_wrap = ctk.CTkFrame(f1, fg_color="transparent")
-        cookies_wrap.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=FIELD_ROW_PADY)
+        cookies_wrap.grid(row=2, column=1, columnspan=4, sticky="ew", padx=(6, 0), pady=FIELD_ROW_PADY)
         self.cookies_combo = self._choice_combo(
             cookies_wrap,
             "cookies",
@@ -1184,6 +1187,9 @@ class AutoSubGUI:
         self.cookies_combo.pack(side="left")
         self.cookies_path_var = tk.StringVar(value=str(self.settings.get("cookies_path", "")))
         self.cookies_path_entry = self._text_entry(cookies_wrap, self.cookies_path_var)
+        # _text_entry returns an unmanaged wrapper; pack it so the path box
+        # fills the rest of the row and ends on the action column's right edge.
+        self.cookies_path_entry.pack(side="left", fill="x", expand=True, padx=(6, 0))
         self._sync_cookies_path_state()
         self.cookies_var.trace_add("write", self._on_cookies_mode_change)
 
@@ -1239,7 +1245,7 @@ class AutoSubGUI:
         self.llm_combo.grid(row=0, column=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
         self.llm_combo.bind("<<ComboboxSelected>>", self.on_model_select)
         default_wrap = ctk.CTkFrame(fm, fg_color="transparent")
-        default_wrap.grid(row=0, column=4, sticky="w", pady=FIELD_ROW_PADY)
+        default_wrap.grid(row=0, column=4, sticky="e", pady=FIELD_ROW_PADY)
         default_wrap.grid_columnconfigure(0, minsize=KEY_GROUP_WIDTH - 100)
         self._button(default_wrap, "设为默认", self.set_llm_model_default, width=100).grid(
             row=0, column=1, sticky="e"
@@ -1253,7 +1259,7 @@ class AutoSubGUI:
         api_wrap.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
         self.api_key_entry.bind("<FocusOut>", lambda e: self.on_vendor_change(None))
         key_btns = ctk.CTkFrame(fm, fg_color="transparent")
-        key_btns.grid(row=1, column=4, sticky="w", pady=FIELD_ROW_PADY)
+        key_btns.grid(row=1, column=4, sticky="e", pady=FIELD_ROW_PADY)
         self._button(key_btns, "保存密钥", self.save_api_key, width=100).pack(side="left")
         self._button(key_btns, "测试连接", self.test_connection, width=100).pack(side="left", padx=(6, 0))
 
@@ -1286,7 +1292,7 @@ class AutoSubGUI:
         ctk.CTkLabel(fm, text="内容语气").grid(row=3, column=2, sticky="e", pady=FIELD_ROW_PADY)
         self._choice_combo(fm, "style", ["auto", "casual", "formal", "edgy"], width=FORM_CONTROL_WIDTH).grid(row=3, column=3, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
         notes_wrap = ctk.CTkFrame(fm, fg_color="transparent")
-        notes_wrap.grid(row=3, column=4, sticky="w", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
+        notes_wrap.grid(row=3, column=4, sticky="e", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
         ctk.CTkLabel(notes_wrap, text="术语注释").pack(side="left", padx=(0, 6))
         self._choice_combo(notes_wrap, "notes_level", NOTES_LEVELS, width=150).pack(side="left")
 
@@ -1303,7 +1309,7 @@ class AutoSubGUI:
         ctk.CTkLabel(fp, text="政审标准").grid(row=1, column=2, sticky="e", pady=FIELD_ROW_PADY)
         self._choice_combo(fp, "sensitive_level", ["strict", "balanced", "loose"], width=FORM_CONTROL_WIDTH).grid(row=1, column=3, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
         cut_wrap = ctk.CTkFrame(fp, fg_color="transparent")
-        cut_wrap.grid(row=1, column=4, sticky="w", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
+        cut_wrap.grid(row=1, column=4, sticky="e", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
         ctk.CTkLabel(cut_wrap, text="剪切方式").pack(side="left", padx=(0, 6))
         self._choice_combo(cut_wrap, "ad_cut_mode", ["auto", "precise", "reencode", "legacy"], width=150).pack(side="left")
 
@@ -1615,10 +1621,10 @@ class AutoSubGUI:
 
         self.history_columns = (
             ("time", "最近更新", 125),
-            ("name", "视频名称", 300),
-            ("source", "视频URL/输入", 330),
-            ("completed", "已完成", 220),
-            ("missing", "未完成", 180),
+            ("name", "视频名称", 340),
+            ("source", "视频URL/输入", 300),
+            ("completed", "已完成", 200),
+            ("missing", "未完成", 200),
         )
         self._history_col_widths = {col: width for col, (_k, _t, width) in enumerate(self.history_columns)}
         self.history_table = ctk.CTkScrollableFrame(
@@ -1655,6 +1661,13 @@ class AutoSubGUI:
         self._history_clip = ""
         self.root.bind("<Control-c>", self._history_copy_shortcut, add=True)
         self.root.bind("<Command-c>", self._history_copy_shortcut, add=True)
+        # Column widths move with drags and window resizes; re-wrap the cells
+        # to the width they actually got so wide columns stay on one line.
+        self.history_body.bind(
+            "<Configure>",
+            lambda _e: self.root.after_idle(self._sync_history_wraplengths),
+            add=True,
+        )
         self._render_history_header()
         self.refresh_history()
 
@@ -2189,7 +2202,7 @@ class AutoSubGUI:
         entry = wrap.entry
         setattr(self, v.replace("_var", "_entry"), entry)
         wrap.grid(row=r, column=1, columnspan=3, sticky="ew", padx=(6, 6), pady=2)
-        self._button(p, "选择...", c, width=100).grid(row=r, column=4, sticky="w", pady=2)
+        self._button(p, "选择...", c, width=100).grid(row=r, column=4, sticky="e", pady=2)
 
     def create_style_row(self, p, l1, v1, val1, l2, v2, val2, r, w1=None, w2=None, m1=None, m2=None):
         """One label/control pair on each half of a subtitle-style row."""
@@ -2808,8 +2821,24 @@ class AutoSubGUI:
         width = min(width, self._history_max_width(col))
         self.history_body.grid_columnconfigure(col * 2, minsize=width)
         self._history_col_widths[col] = width
-        for label in self._history_cells.get(col, ()):
-            label.configure(wraplength=max(60, width - 14))
+        self.root.after_idle(self._sync_history_wraplengths)
+
+    def _sync_history_wraplengths(self):
+        """Wrap each cell to its column's real width: one line while the
+        column is wide enough, wrapping only once the text no longer fits."""
+        for col, cells in self._history_cells.items():
+            if not cells:
+                continue
+            try:
+                width = cells[0].winfo_width()
+            except Exception:
+                continue
+            if width <= 1:
+                continue
+            wrap = max(60, width - 14)
+            for cell in cells:
+                if int(cell.cget("wraplength")) != wrap:
+                    cell.configure(wraplength=wrap)
 
     def _history_max_width(self, col):
         """Cap a dragged column so the stretchy last column keeps its minimum
@@ -2985,6 +3014,7 @@ class AutoSubGUI:
                 row=2 + 2 * len(visible), column=0,
                 columnspan=len(self.history_columns) * 2, sticky="w", padx=10, pady=6,
             )
+        self.root.after_idle(self._sync_history_wraplengths)
 
     def load_selected_history_input(self):
         index = self._history_selected
