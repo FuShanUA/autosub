@@ -235,6 +235,11 @@ class TestAutoSubGUIEditing(unittest.TestCase):
 
     def test_history_column_rule_drag_resizes_the_column(self):
         body = self.gui.history_body
+        # The drag is clamped to the visible table width, so lay it out first.
+        self.root.geometry("1720x948+4000+4000")
+        self.root.deiconify()
+        self.gui.notebook.set("历史")
+        self.root.update_idletasks()
         before = int(body.grid_columnconfigure(0)["minsize"])
         press = SimpleNamespace(x_root=500, widget=body)
         drag = SimpleNamespace(x_root=560, widget=body)
