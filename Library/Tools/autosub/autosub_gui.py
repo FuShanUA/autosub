@@ -905,15 +905,6 @@ class VideoRangeSelector:
             canvas.create_line(
                 x_start, y, x_end, y, fill="#007AFF", width=8, capstyle="round",
             )
-            for x, label in ((x_start, "起"), (x_end, "终")):
-                canvas.create_oval(
-                    x - 12, y - 12, x + 12, y + 12,
-                    fill="#FFFFFF", outline="#007AFF", width=3,
-                )
-                canvas.create_text(
-                    x, y, text=label, fill="#1D1D1F",
-                    font=("Helvetica", 11, "bold"),
-                )
             x_pos = self._x_for(self.position)
             canvas.create_oval(
                 x_pos - 9, y - 9, x_pos + 9, y + 9,
@@ -932,6 +923,16 @@ class VideoRangeSelector:
                     x_pos - 3, y + 5,
                     x_pos + 5, y,
                     fill="#FFFFFF", outline="",
+                )
+            # Handles last so their labels stay readable over the playhead.
+            for x, label in ((x_start, "起"), (x_end, "终")):
+                canvas.create_oval(
+                    x - 12, y - 12, x + 12, y + 12,
+                    fill="#FFFFFF", outline="#007AFF", width=3,
+                )
+                canvas.create_text(
+                    x, y, text=label, fill="#1D1D1F",
+                    font=("Helvetica", 11, "bold"),
                 )
 
 
@@ -1298,7 +1299,7 @@ class AutoSubGUI:
         self._player_frames = deque()
         self._player_displayed = 0
         self._player_eof = True
-        self._player_fps = 8
+        self._player_fps = 12
         self._player_restart_after = None
         self._preview_frame_busy = False
         self.preview_view_height = VIDEO_PREVIEW_HEIGHT
@@ -1353,7 +1354,7 @@ class AutoSubGUI:
             self._refresh_preview_overlay()
 
     def _build_video_preview_section(self, parent, row=1, column=0, rowspan=1, sticky="new"):
-        section = self._section_frame(parent, "视频预览", content_pady=(12, 6))
+        section = self._section_frame(parent, "视频预览", content_pady=(28, 6))
         section.master.grid(
             row=row,
             column=column,
@@ -1405,20 +1406,11 @@ class AutoSubGUI:
         self.video_range.set_playing(self.preview_playing)
         self._refresh_preview_overlay()
 
-    def _preview_circle_box(self):
-        width = self.preview_image_label.winfo_width() or VIDEO_PREVIEW_WIDTH
-        height = self.preview_image_label.winfo_height() or self.preview_view_height
-        return width // 2, height // 2, 28
-
     def _on_preview_image_click(self, event):
-        cx, cy, radius = self._preview_circle_box()
-        if (event.x - cx) ** 2 + (event.y - cy) ** 2 <= radius ** 2:
-            self.toggle_preview_play()
+        self.toggle_preview_play()
 
     def _on_preview_image_motion(self, event):
-        cx, cy, radius = self._preview_circle_box()
-        inside = (event.x - cx) ** 2 + (event.y - cy) ** 2 <= radius ** 2
-        self.preview_image_label.configure(cursor="hand2" if inside else "")
+        self.preview_image_label.configure(cursor="hand2")
 
     def _status_font(self):
         font = getattr(self, "_preview_status_font", None)
@@ -1857,7 +1849,7 @@ class AutoSubGUI:
         style_wrap = self.style_tab_wrap
         style_wrap.grid_columnconfigure(0, minsize=container_w)
 
-        f3 = self._section_frame(style_wrap, "字幕样式", content_pady=(8, 4))
+        f3 = self._section_frame(style_wrap, "字幕样式", content_pady=(28, 4))
         f3.master.grid(row=0, column=0, sticky="new", pady=(0, 36))
         f3.grid_columnconfigure(0, minsize=84)
         f3.grid_columnconfigure(1, minsize=font_width + 18)
@@ -2311,7 +2303,7 @@ class AutoSubGUI:
             content.master.pack(fill="x", pady=(0, 36))
         return content
 
-    def _section_frame(self, parent, title, content_pady=(26, 18)):
+    def _section_frame(self, parent, title, content_pady=(28, 18)):
         """Section card whose caller decides how the outer frame is placed.
 
         The card keeps one continuous rounded ring; the title is overlaid on
@@ -2336,7 +2328,9 @@ class AutoSubGUI:
             padx=10,
             anchor="w",
         )
-        legend.place(in_=frame, x=SECTION_TITLE_INDENT, y=-10)
+        # Keep the legend inside the card's top edge: straddling the border
+        # made it clip against the scroll viewport on short windows.
+        legend.place(in_=frame, x=SECTION_TITLE_INDENT, y=4)
         frame.section_legend = legend
         content = ctk.CTkFrame(frame, fg_color="transparent")
         # Inner padding keeps labels off the card border and clear of the
