@@ -16,6 +16,7 @@ if CURRENT_DIR not in sys.path:
 import tkinter as tk
 import customtkinter as ctk
 from autosub_terminal_gui import TerminalGUI
+import autosub_gui
 from autosub_gui import AutoSubGUI
 
 class DummyEvent:
@@ -112,6 +113,177 @@ class TestAutoSubGUIEditing(unittest.TestCase):
 
     def tearDown(self):
         self.root.destroy()
+
+    def test_download_time_fields_build_cli_args(self):
+        self.gui.download_start_var.set("00:01:30")
+        self.gui.download_end_var.set("00:03:00")
+
+        self.assertEqual(
+            self.gui._download_time_args(),
+            ["--start", "00:01:30", "--end", "00:03:00"],
+        )
+
+        self.gui.download_start_var.set("")
+        self.gui.download_end_var.set("180")
+        self.assertEqual(self.gui._download_time_args(), ["--end", "180"])
+
+    def test_model_configuration_has_its_own_tab(self):
+        def ancestors(widget):
+            while widget is not None:
+                yield widget
+                widget = widget.master
+
+        model_ancestors = list(ancestors(self.gui.vendor_combo))
+        self.assertIn(self.gui.model_tab, model_ancestors)
+        self.assertNotIn(self.gui.tab1, model_ancestors)
+
+    def test_video_range_updates_download_times(self):
+        self.gui.video_range.set_duration(600, start=60, end=180)
+        self.gui._on_preview_range(30, 90)
+
+        self.assertEqual(self.gui.download_start_var.get(), "00:00:30")
+        self.assertEqual(self.gui.download_end_var.get(), "00:01:30")
+
+    def test_video_range_selector_separates_position_and_range(self):
+        positions = []
+        ranges = []
+        selector = autosub_gui.VideoRangeSelector(
+            self.root,
+            on_position=positions.append,
+            on_range=lambda start, end: ranges.append((start, end)),
+        )
+        selector.set_duration(600, start=60, end=180)
+
+        selector._on_press(
+            SimpleNamespace(x=selector._x_for(300))
+        )
+        selector._on_drag(
+            SimpleNamespace(x=selector._x_for(360))
+        )
+        selector._on_release(SimpleNamespace(x=selector._x_for(360)))
+
+        self.assertIn(360.0, positions)
+        self.assertEqual((selector.start, selector.end), (60.0, 180.0))
+
+    def test_video_range_selector_prioritizes_end_handle(self):
+        ranges = []
+        selector = autosub_gui.VideoRangeSelector(
+            self.root,
+            on_position=lambda _seconds: None,
+            on_range=lambda start, end: ranges.append((start, end)),
+        )
+        selector.set_duration(600, start=540, end=570)
+
+        selector._on_press(
+            SimpleNamespace(x=selector._x_for(570))
+        )
+        selector._on_drag(
+            SimpleNamespace(x=selector._x_for(580))
+        )
+        selector._on_release(SimpleNamespace(x=selector._x_for(580)))
+
+        self.assertEqual(selector.drag_target, None)
+        self.assertEqual((selector.start, selector.end), (540.0, 580.0))
+        self.assertIn((540.0, 580.0), ranges)
+
+    def test_preview_source_load_initializes_timeline(self):
+        with patch.object(self.gui, "_queue_preview_frame") as mock_queue:
+            self.gui._preview_source_loaded(
+                "/tmp/video.mp4", None, 600, self.gui.preview_generation
+            )
+
+        self.assertEqual(self.gui.preview_duration, 600.0)
+        self.assertEqual(self.gui.preview_duration_var.get(), "00:10:00")
+        self.assertEqual(self.gui.video_range.start, 0.0)
+        self.assertEqual(self.gui.video_range.end, 600.0)
+        mock_queue.assert_called_once()
+
+    def test_manual_time_inputs_update_timeline(self):
+        with patch.object(self.gui, "_queue_preview_frame"):
+            self.gui._preview_source_loaded(
+                "/tmp/video.mp4", None, 600, self.gui.preview_generation
+            )
+        self.gui.download_start_var.set("00:01:00")
+        self.gui.download_end_var.set("00:02:30")
+
+        self.assertEqual(self.gui.video_range.start, 60.0)
+        self.assertEqual(self.gui.video_range.end, 150.0)
+
+    def test_preview_play_pause_state_machine(self):
+        with patch.object(self.gui, "_queue_preview_frame"):
+            self.gui._preview_source_loaded(
+                "/tmp/video.mp4", None, 600, self.gui.preview_generation
+            )
+
+        self.gui._start_preview_playback()
+        self.assertTrue(self.gui.preview_playing)
+        self.assertTrue(self.gui.video_range.playing)
+        self.assertIsNotNone(self.gui.preview_play_timer)
+
+        self.gui._pause_preview_playback()
+        self.assertFalse(self.gui.preview_playing)
+        self.assertFalse(self.gui.video_range.playing)
+        self.assertIsNone(self.gui.preview_play_timer)
+
+    def test_timeline_click_toggles_and_double_click_clears(self):
+        toggles = []
+        clears = []
+        selector = autosub_gui.VideoRangeSelector(
+            self.root,
+            on_position=lambda _seconds: None,
+            on_range=lambda _start, _end: None,
+            on_toggle=lambda: toggles.append(True),
+            on_clear=lambda: clears.append(True),
+        )
+        selector.set_duration(600, start=60, end=180)
+
+        selector._on_press(SimpleNamespace(x=selector._x_for(300)))
+        selector._on_release(SimpleNamespace(x=selector._x_for(300)))
+        self.assertEqual(len(toggles), 1)
+
+        selector._on_press(SimpleNamespace(x=selector._x_for(300)))
+        selector._on_drag(SimpleNamespace(x=selector._x_for(360)))
+        selector._on_release(SimpleNamespace(x=selector._x_for(360)))
+        self.assertEqual(len(toggles), 1)
+
+        selector._on_double(SimpleNamespace(x=selector._x_for(120)))
+        self.assertEqual(len(clears), 1)
+        selector._on_double(SimpleNamespace(x=selector._x_for(30)))
+        self.assertEqual(len(clears), 1)
+
+    def test_output_and_style_tabs_are_separate(self):
+        def ancestors(widget):
+            while widget is not None:
+                yield widget
+                widget = widget.master
+
+        style_ancestors = list(ancestors(self.gui.style_preview_canvas))
+        output_ancestors = list(ancestors(self.gui.output_dir_entry))
+
+        self.assertIn(self.gui.style_tab, style_ancestors)
+        self.assertNotIn(self.gui.tab2, style_ancestors)
+        self.assertIn(self.gui.tab2, output_ancestors)
+        self.assertNotIn(self.gui.tab1, output_ancestors)
+
+    def test_first_sections_share_one_top_offset(self):
+        self.root.update_idletasks()
+
+        def first_card(body):
+            cards = [
+                c
+                for c in body.winfo_children()
+                if c.winfo_manager() == "pack" and c.winfo_height() > 40
+            ]
+            return cards[0]
+
+        style = first_card(self.gui.style_tab_body)
+        model = first_card(self.gui.model_tab_body)
+        task = first_card(self.gui.tab1_body)
+        output = first_card(self.gui.tab2_body)
+
+        self.assertEqual(style.winfo_y(), model.winfo_y())
+        self.assertEqual(style.winfo_y(), task.winfo_y())
+        self.assertEqual(style.winfo_y(), output.winfo_y())
 
     def test_log_area_has_only_the_internal_scrollbar(self):
         self.assertFalse(hasattr(self.gui, "log_scrollbar"))

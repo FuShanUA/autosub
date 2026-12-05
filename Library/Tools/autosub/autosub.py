@@ -11,6 +11,7 @@ import argparse
 import io
 import signal
 import inspect
+import math
 
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CAFFEINATE_CMD = (
@@ -6416,21 +6417,24 @@ def parse_time_to_seconds(value):
         return 0.0
     text = str(value).strip()
     try:
-        return max(0.0, float(text))
+        seconds = float(text)
+        if seconds < 0 or not math.isfinite(seconds):
+            raise ValueError("time cannot be negative")
+        return seconds
     except ValueError:
         pass
     parts = text.replace(",", ".").split(":")
     if len(parts) == 2:
         parts = ["0"] + parts
     if len(parts) != 3:
-        return 0.0
+        raise ValueError(f"invalid time: {text}")
     try:
-        return max(
-            0.0,
-            int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]),
-        )
+        hours, minutes, seconds = (int(parts[0]), int(parts[1]), float(parts[2]))
+        if min(hours, minutes, seconds) < 0 or not math.isfinite(seconds):
+            raise ValueError
+        return hours * 3600 + minutes * 60 + seconds
     except ValueError:
-        return 0.0
+        raise ValueError(f"invalid time: {text}")
 
 def has_source_subtitle(workdir):
     if not workdir or not os.path.isdir(workdir):
@@ -6541,8 +6545,15 @@ def download_video(
         # --- Robustness Check with Transparency ---
         # _hardsub outputs are excluded — they are burn results, not sources.
         video_files = [f for f in os.listdir(workdir) if f.endswith(('.mp4', '.mkv', '.webm', '.mov', '.ts')) and not f.endswith('.part') and '_hardsub' not in f]
-        if video_files:
+        if start_time or end_time:
+            # A project can contain the full source and several downloaded
+            # sections. Size-based selection would usually restore the full
+            # source, so prefer the newest section file for this run.
+            video_files = [f for f in video_files if "[section" in f]
+            video_files.sort(key=lambda x: os.path.getmtime(os.path.join(workdir, x)), reverse=True)
+        else:
             video_files.sort(key=lambda x: os.path.getsize(os.path.join(workdir, x)), reverse=True)
+        if video_files:
             candidate = os.path.join(workdir, video_files[0])
             if os.path.getsize(candidate) > 1024 * 1024:
                 if (quick or source_subs) and not has_source_subtitle(workdir):
@@ -7188,9 +7199,19 @@ def main():
     # --- Intelligent Time Parsing ---
     if args.start and "-" in args.start and not args.end:
         parts = args.start.split("-")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            parser.error("invalid time range")
         args.start = parts[0].strip()
         args.end = parts[1].strip()
         print(f"✂️  Parsed time range: {args.start} to {args.end}")
+
+    try:
+        start_seconds = parse_time_to_seconds(args.start) if args.start else None
+        end_seconds = parse_time_to_seconds(args.end) if args.end else None
+    except ValueError as exc:
+        parser.error(str(exc))
+    if start_seconds is not None and end_seconds is not None and start_seconds > end_seconds:
+        parser.error("end time must be later than start time")
 
     # Cookie verification step for CLI
     confirm_cookies(args)
@@ -7330,7 +7351,8 @@ def main():
     print(f"📦 Found FFmpeg at: {FFMPEG_EXE}")
 
     if args.input.startswith("http"):
-        # Always download full video first (more robust/fast than --download-sections for live streams)
+        # For URL input, ask yt-dlp for the section directly instead of
+        # downloading the full source and cutting it locally.
         download_error = []
         video_path = download_video(
             args.input,
@@ -7340,6 +7362,8 @@ def main():
             source_subs=is_source_subtitle_model(args.model),
             title=title,
             error_out=download_error,
+            start_time=args.start,
+            end_time=args.end,
         )
         
         # Dynamic project folder renaming if title was not pre-fetched (temp fallback case)
@@ -7350,6 +7374,10 @@ def main():
             name_without_ext = os.path.splitext(actual_filename)[0]
             # Keep the ID but strip only the last bracketed section (e.g. resolution "[1080p]")
             nice_title = re.sub(r'\s*\[[^\]]+\]\s*$', '', name_without_ext)
+            if args.input.startswith("http") and (args.start or args.end):
+                # Section filenames carry both resolution and section labels;
+                # keep the stable "title [id]" project-folder form.
+                nice_title = re.sub(r'\s*\[[^\]]+\]\s*$', '', nice_title)
             nice_title = sanitize_filename(nice_title)
             
             if nice_title and not nice_title.startswith("temp_"):
@@ -7376,7 +7404,8 @@ def main():
             video_path = src_path
 
     # Post-acquisition / Clipping
-    if (args.start or args.end) and video_path and os.path.exists(video_path):
+    clipped = args.input.startswith("http") and bool(args.start or args.end)
+    if (args.start or args.end) and not clipped and video_path and os.path.exists(video_path):
         src_path = video_path
         ext = os.path.splitext(src_path)[1]
         s_clean = sanitize_filename(args.start or "0")
@@ -7387,6 +7416,7 @@ def main():
         if os.path.exists(clip_path) and os.path.getsize(clip_path) > 1024*1024:
             print(f"ℹ️  Clipped segment already exists, reusing: {os.path.basename(clip_path)}")
             video_path = clip_path
+            clipped = True
         else:
             print(f"✂️  Clipping segment: {args.start or '0'} -> {args.end or 'end'}")
             time.sleep(1) # Small delay to avoid file lock issues on Windows
@@ -7396,6 +7426,7 @@ def main():
             try:
                 subprocess.run(cmd, check=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
                 video_path = clip_path
+                clipped = True
                 print(f"✅ Segment clipped: {os.path.basename(clip_path)}")
             except Exception as e:
                 print(f"⚠️  Clipping failed: {e}. Using full file instead.")
@@ -7465,7 +7496,7 @@ def main():
                 multilang=args.multilang,
                 llm_model=args.llm_model,
                 llm_provider=args.llm_provider,
-                clip_start=parse_time_to_seconds(args.start),
+                clip_start=0.0 if clipped else parse_time_to_seconds(args.start),
             )
     
     if not src_srt:

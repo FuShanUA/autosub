@@ -9,9 +9,13 @@ import json
 import re
 import shutil
 import locale
+import tempfile
 import psutil
+import time
+import io
+from collections import deque
 from datetime import datetime
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 import customtkinter as ctk
 from ttkbootstrap.style import Style
 
@@ -59,8 +63,11 @@ if COMMON_DIR not in sys.path:
     sys.path.append(COMMON_DIR)
 
 AUTOSUB_SCRIPT = os.path.join(CURRENT_DIR, "autosub.py")
+VDOWN_SCRIPT = os.path.join(os.path.dirname(CURRENT_DIR), "vdown", "download.py")
 SETTINGS_FILE = os.path.join(CURRENT_DIR, "settings.json")
 DEFAULTS_FILE = os.path.join(CURRENT_DIR, "defaults.json")
+FFMPEG_EXE = shutil.which("ffmpeg") or "ffmpeg"
+FFPROBE_EXE = shutil.which("ffprobe") or "ffprobe"
 # Shown in the B站 合集 dropdown when the uploader should pick the season itself.
 BILI_SEASON_AUTO = "智能识别 (Auto)"
 # Shown in the WeChat collection dropdown when the uploader should pick the
@@ -599,6 +606,10 @@ UPLOAD_COMBO_WIDTH = 170
 # API key field derive their width from the same columns.
 FORM_CONTROL_WIDTH = 150
 FORM_PAIR_GAP = 20
+VIDEO_PREVIEW_WIDTH = 640
+VIDEO_PREVIEW_HEIGHT = 360
+VIDEO_TIMELINE_WIDTH = 640
+VIDEO_TIMELINE_HEIGHT = 52
 # Label for "no border colour" in the box border dropdowns.
 BOX_NONE_LABEL = "无"
 # Gap between the style matrix and the preview panel.
@@ -680,6 +691,248 @@ def _clamp_sub_bottom(value):
     except (TypeError, ValueError):
         return float(SUB_BOTTOM_DEFAULT)
     return float(min(SUB_BOTTOM_MAX, max(SUB_BOTTOM_MIN, parsed)))
+
+
+def format_preview_time(seconds):
+    """Format a timeline position as HH:MM:SS for CLI-compatible inputs."""
+    seconds = max(0.0, float(seconds or 0))
+    whole = int(seconds)
+    return f"{whole // 3600:02d}:{whole % 3600 // 60:02d}:{whole % 60:02d}"
+
+
+def parse_preview_time(value):
+    """Parse the GUI's HH:MM:SS values without importing the pipeline module."""
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    parts = text.replace(",", ".").split(":")
+    if len(parts) == 2:
+        parts = ["0"] + parts
+    if len(parts) != 3:
+        try:
+            return max(0.0, float(text))
+        except ValueError:
+            return 0.0
+    try:
+        return max(
+            0.0,
+            int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]),
+        )
+    except ValueError:
+        return 0.0
+
+
+class VideoRangeSelector:
+    """Horizontal timeline with independent playhead and start/end handles."""
+
+    def __init__(self, master, on_position, on_range, on_toggle=None, on_clear=None,
+                 width=VIDEO_TIMELINE_WIDTH):
+        self.master = master
+        self.on_position = on_position
+        self.on_range = on_range
+        self.on_toggle = on_toggle
+        self.on_clear = on_clear
+        self.playing = False
+        self._press_x = None
+        self._moved = False
+        self.duration = 0.0
+        self.start = 0.0
+        self.end = 0.0
+        self.position = 0.0
+        self.drag_target = None
+        self.canvas = tk.Canvas(
+            master,
+            width=width,
+            height=VIDEO_TIMELINE_HEIGHT,
+            bg="#FFFFFF",
+            highlightthickness=1,
+            highlightbackground="#D9D9DE",
+            highlightcolor="#D6E4FF",
+        )
+        self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Double-Button-1>", self._on_double)
+        self.canvas.bind("<Motion>", self._on_hover)
+        self.canvas.bind("<Leave>", lambda _event: self.canvas.configure(cursor="arrow"))
+        self._draw()
+
+    def set_playing(self, playing):
+        self.playing = bool(playing)
+        self._draw()
+
+    @property
+    def left(self):
+        return 16
+
+    @property
+    def right(self):
+        return int(self.canvas.cget("width")) - 16
+
+    @property
+    def min_range(self):
+        return max(0.1, self.duration * 0.002) if self.duration > 0 else 0.1
+
+    def set_duration(self, duration, start=None, end=None):
+        self.duration = max(0.0, float(duration or 0))
+        if self.duration <= 0:
+            self.start = self.end = self.position = 0.0
+            self._draw()
+            return
+        requested_start = self._coerce(start, 0.0)
+        requested_end = self._coerce(end, self.duration)
+        self.start = min(requested_start, max(0.0, self.duration - self.min_range))
+        self.end = min(self.duration, max(self.start + self.min_range, requested_end))
+        self.position = min(self.position, self.duration)
+        self._draw()
+
+    def set_position(self, seconds):
+        if self.duration <= 0:
+            return
+        self.position = self._coerce(seconds, self.position)
+        self._draw()
+
+    def set_range(self, start, end):
+        if self.duration <= 0:
+            return
+        self.start = self._coerce(start, self.start)
+        self.end = self._coerce(end, self.end)
+        if self.end < self.start + self.min_range:
+            self.end = min(self.duration, self.start + self.min_range)
+        self.start = min(self.start, max(0.0, self.end - self.min_range))
+        self._draw()
+
+    def _coerce(self, value, fallback):
+        try:
+            return min(self.duration, max(0.0, float(value)))
+        except (TypeError, ValueError):
+            return fallback
+
+    def _x_for(self, seconds):
+        if self.duration <= 0:
+            return self.left
+        fraction = min(1.0, max(0.0, seconds / self.duration))
+        return self.left + fraction * (self.right - self.left)
+
+    def _seconds_for(self, x):
+        if self.right <= self.left:
+            return 0.0
+        fraction = (x - self.left) / (self.right - self.left)
+        return min(self.duration, max(0.0, fraction * self.duration))
+
+    def _target_at(self, x):
+        hit_radius = 28
+        for target, seconds in (
+            ("start", self.start),
+            ("end", self.end),
+            ("position", self.position),
+        ):
+            if abs(self._x_for(seconds) - x) <= hit_radius:
+                return target
+        return "position"
+
+    def _on_press(self, event):
+        if self.duration <= 0:
+            return
+        self._press_x = event.x
+        self._moved = False
+        self.drag_target = self._target_at(event.x)
+        self._apply_drag(event.x)
+
+    def _on_drag(self, event):
+        if self.drag_target:
+            if self._press_x is not None and abs(event.x - self._press_x) > 3:
+                self._moved = True
+            self._apply_drag(event.x)
+
+    def _on_release(self, event):
+        if self.drag_target == "position" and not self._moved and self.on_toggle:
+            self.on_toggle()
+        elif self.drag_target == "position":
+            self.on_position(self.position)
+        elif self.drag_target in ("start", "end"):
+            self.on_range(self.start, self.end)
+        self.drag_target = None
+        self._press_x = None
+
+    def _on_double(self, event):
+        if self.duration <= 0 or not self.on_clear:
+            return
+        if self._x_for(self.start) <= event.x <= self._x_for(self.end):
+            self.on_clear()
+
+    def _on_hover(self, event):
+        if self.duration <= 0:
+            self.canvas.configure(cursor="arrow")
+            return
+        target = self._target_at(event.x)
+        self.canvas.configure(cursor="hand2" if target in ("start", "end") else "arrow")
+
+    def _apply_drag(self, x):
+        seconds = self._seconds_for(x)
+        if self.drag_target == "start":
+            self.start = min(seconds, self.end - self.min_range)
+            self.start = max(0.0, self.start)
+            self.on_range(self.start, self.end)
+        elif self.drag_target == "end":
+            self.end = max(seconds, self.start + self.min_range)
+            self.end = min(self.duration, self.end)
+            self.on_range(self.start, self.end)
+        elif self.drag_target == "position":
+            self.position = seconds
+            self.on_position(self.position)
+        self._draw()
+
+    def _draw(self):
+        canvas = self.canvas
+        canvas.delete("all")
+        y = 34
+        canvas.create_text(
+            self.left, 12, anchor="w", text=format_preview_time(self.position),
+            fill="#1D1D1F", font=("Helvetica", 10, "bold"),
+        )
+        canvas.create_text(
+            self.right, 12, anchor="e", text=format_preview_time(self.duration),
+            fill="#86868B", font=("Helvetica", 10),
+        )
+        canvas.create_line(
+            self.left, y, self.right, y, fill="#D9D9DE", width=8,
+            capstyle="round",
+        )
+        if self.duration > 0:
+            x_start = self._x_for(self.start)
+            x_end = self._x_for(self.end)
+            canvas.create_line(
+                x_start, y, x_end, y, fill="#007AFF", width=8, capstyle="round",
+            )
+            for x, label in ((x_start, "起"), (x_end, "终")):
+                canvas.create_oval(
+                    x - 12, y - 12, x + 12, y + 12,
+                    fill="#FFFFFF", outline="#007AFF", width=3,
+                )
+                canvas.create_text(
+                    x, y, text=label, fill="#1D1D1F",
+                    font=("Helvetica", 11, "bold"),
+                )
+            x_pos = self._x_for(self.position)
+            canvas.create_oval(
+                x_pos - 9, y - 9, x_pos + 9, y + 9,
+                fill="#34C759", outline="#248A3D", width=2,
+            )
+            if self.playing:
+                canvas.create_rectangle(
+                    x_pos - 4, y - 5, x_pos - 1, y + 5, fill="#FFFFFF", outline="",
+                )
+                canvas.create_rectangle(
+                    x_pos + 1, y - 5, x_pos + 4, y + 5, fill="#FFFFFF", outline="",
+                )
+            else:
+                canvas.create_polygon(
+                    x_pos - 3, y - 5,
+                    x_pos - 3, y + 5,
+                    x_pos + 5, y,
+                    fill="#FFFFFF", outline="",
+                )
 
 
 _SRT_TO_ASS = None
@@ -967,8 +1220,7 @@ class AutoSubGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("AutoSub Pro - 自动视频字幕生成工具")
-        self.root.geometry("1720x1020")
-        self.root.minsize(1600, 940)
+        self.root.geometry("1720x900")
         ctk.set_appearance_mode("light")
         ctk.set_default_color_theme("blue")
 
@@ -1029,9 +1281,32 @@ class AutoSubGUI:
         self.progress_stage = None
         self.progress_stage_start = 0.0
         self.progress_stage_end = 1.0
+        self.preview_source = None
+        self.preview_direct_url = None
+        self.preview_duration = 0.0
+        self.preview_generation = 0
+        self.preview_frame_after = None
+        self.preview_photo = None
+        self.preview_player_proc = None
+        self.preview_playing = False
+        self.preview_browser = None
+        self.preview_pw = None
+        self.preview_play_timer = None
+        self.preview_play_base = 0.0
+        self.preview_play_started = 0.0
+        self._player_proc = None
+        self._player_frames = deque()
+        self._player_displayed = 0
+        self._player_eof = True
+        self._player_fps = 8
+        self._player_restart_after = None
+        self._preview_frame_busy = False
+        self.preview_view_height = VIDEO_PREVIEW_HEIGHT
+        self._preview_load_after = None
 
         self.setup_ui()
         self.restore_pending_input()
+        self._fit_window_to_content()
 
         if sys.platform == "darwin":
             self.root.update_idletasks()
@@ -1041,10 +1316,178 @@ class AutoSubGUI:
         # Initial async load
         self.root.after(1000, lambda: self.on_vendor_change(None))
 
+    def _fit_window_to_content(self):
+        """Size the window so its bottom edge closes on the task tab's last
+        control instead of leaving a dead band under the cards."""
+        self.root.update_idletasks()
+        self.root.minsize(1200, 560)
+        self._align_preview_timeline()
+        self.root.update_idletasks()
+        content = 12 + self.output_tab_wrap.winfo_height()
+        # The scrollable body's own height is its content height; the canvas
+        # is the real viewport whose chrome offset we need.
+        available = self.tab1_body._parent_canvas.winfo_height()
+        if available <= 1:
+            return
+        chrome = self.root.winfo_height() - available
+        height = int(chrome + content + 4)
+        width = self.root.winfo_width()
+        self.root.geometry(f"{width}x{height}")
+
+    def _align_preview_timeline(self):
+        """Size the preview frame so the preview card's bottom border closes
+        on the video-processing card's bottom border in the left column."""
+        content = getattr(self, "video_processing_content", None)
+        if content is None:
+            return
+        left_card = content.master
+        right_card = self.preview_image_label.master.master
+        delta = (
+            left_card.winfo_rooty() + left_card.winfo_height()
+        ) - (right_card.winfo_rooty() + right_card.winfo_height())
+        new_height = int(self.preview_view_height + delta)
+        if 200 <= new_height <= 460 and new_height != self.preview_view_height:
+            self.preview_view_height = new_height
+            self.preview_image_label.configure(height=new_height)
+            self._preview_base_image = None
+            self._refresh_preview_overlay()
+
+    def _build_video_preview_section(self, parent, row=1, column=0, rowspan=1, sticky="new"):
+        section = self._section_frame(parent, "视频预览", content_pady=(12, 6))
+        section.master.grid(
+            row=row,
+            column=column,
+            rowspan=rowspan,
+            sticky=sticky,
+            pady=(0, 8),
+        )
+        section.grid_columnconfigure(0, minsize=VIDEO_PREVIEW_WIDTH)
+
+        self.preview_image_label = ctk.CTkLabel(
+            section,
+            text="",
+            width=VIDEO_PREVIEW_WIDTH,
+            height=VIDEO_PREVIEW_HEIGHT,
+            corner_radius=8,
+            fg_color="#14161C",
+        )
+        self.preview_image_label.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+
+        self.preview_status_var = tk.StringVar(value="")
+        self.preview_status_var.trace_add(
+            "write", lambda *_a: self._refresh_preview_overlay()
+        )
+        self._preview_base_image = None
+        self.preview_image_label.bind("<Button-1>", self._on_preview_image_click)
+        self.preview_image_label.bind("<Motion>", self._on_preview_image_motion)
+
+        self.preview_position_var = tk.StringVar(value="00:00:00")
+        self.preview_duration_var = tk.StringVar(value="00:00:00")
+        self.video_range = VideoRangeSelector(
+            section,
+            on_position=self._on_preview_position,
+            on_range=self._on_preview_range,
+            on_toggle=self.toggle_preview_play,
+            on_clear=self.clear_preview_range,
+        )
+        self.video_range.canvas.grid(row=1, column=0, sticky="ew")
+        self.input_var.trace_add("write", self._queue_preview_load)
+        # Programmatic restores (startup pending input) must not trigger a
+        # network/browser preview load; wait for real user interaction.
+        self.input_entry.bind(
+            "<FocusIn>",
+            lambda _event: setattr(self, "_input_interacted", True),
+            add="+",
+        )
+
+    def _set_play_state(self, playing):
+        self.preview_playing = bool(playing)
+        self.video_range.set_playing(self.preview_playing)
+        self._refresh_preview_overlay()
+
+    def _preview_circle_box(self):
+        width = self.preview_image_label.winfo_width() or VIDEO_PREVIEW_WIDTH
+        height = self.preview_image_label.winfo_height() or self.preview_view_height
+        return width // 2, height // 2, 28
+
+    def _on_preview_image_click(self, event):
+        cx, cy, radius = self._preview_circle_box()
+        if (event.x - cx) ** 2 + (event.y - cy) ** 2 <= radius ** 2:
+            self.toggle_preview_play()
+
+    def _on_preview_image_motion(self, event):
+        cx, cy, radius = self._preview_circle_box()
+        inside = (event.x - cx) ** 2 + (event.y - cy) ** 2 <= radius ** 2
+        self.preview_image_label.configure(cursor="hand2" if inside else "")
+
+    def _status_font(self):
+        font = getattr(self, "_preview_status_font", None)
+        if font is not None:
+            return font
+        try:
+            path = "/System/Library/Fonts/PingFang.ttc"
+            if not os.path.exists(path):
+                path = "C:/Windows/Fonts/msyh.ttc"
+            font = ImageFont.truetype(path, 14)
+        except Exception:
+            font = ImageFont.load_default()
+        self._preview_status_font = font
+        return font
+
+    def _refresh_preview_overlay(self):
+        """Composite the play/pause disc and status text onto the frame."""
+        size = (VIDEO_PREVIEW_WIDTH, int(self.preview_view_height))
+        base = self._preview_base_image
+        if base is None or base.size != size:
+            base = Image.new("RGB", size, (20, 22, 28))
+        frame = base.convert("RGBA")
+        overlay = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        cx, cy = frame.width // 2, frame.height // 2
+        draw.ellipse([cx - 25, cy - 24, cx + 31, cy + 32], fill=(0, 0, 0, 110))
+        draw.ellipse([cx - 28, cy - 28, cx + 28, cy + 28], fill=(142, 142, 147, 255))
+        if self.preview_playing:
+            draw.rectangle([cx - 9, cy - 11, cx - 3, cy + 11], fill=(255, 255, 255, 255))
+            draw.rectangle([cx + 3, cy - 11, cx + 9, cy + 11], fill=(255, 255, 255, 255))
+        else:
+            draw.polygon(
+                [(cx - 8, cy - 12), (cx - 8, cy + 12), (cx + 14, cy)],
+                fill=(255, 255, 255, 255),
+            )
+        status = self.preview_status_var.get()
+        if status:
+            draw.text(
+                (12, 10), status, font=self._status_font(), fill=(232, 232, 237, 255)
+            )
+        composed = Image.alpha_composite(frame, overlay).convert("RGB")
+        self.preview_photo = ctk.CTkImage(
+            light_image=composed, dark_image=composed, size=size
+        )
+        self.preview_image_label.configure(image=self.preview_photo, text="")
+
+    def _queue_preview_load(self, *_args):
+        after_id = getattr(self, "_preview_load_after", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+        self._preview_load_after = self.root.after(800, self._auto_load_preview)
+
+    def _auto_load_preview(self):
+        self._preview_load_after = None
+        if not getattr(self, "_input_interacted", False):
+            return
+        value = self.input_var.get().strip()
+        if not value or value == self.preview_source:
+            return
+        self.load_video_preview()
+
     def load_settings(self):
         # Default fallback values
         defaults = {
             "input": "", "cookies": "chrome", "output_dir": "",
+            "download_start": "", "download_end": "",
             "llm_vendor": "Alibaba (Bailian)",
             "llm_model": DEFAULTS.get("llm_model", "glm-5.2"),
             "api_key": "", "model": "large-v2", "style": "auto",
@@ -1124,14 +1567,42 @@ class AutoSubGUI:
         self.notebook.pack(fill="both", expand=True)
 
         self.notebook.add("任务")
+        self.notebook.add("样式")
         self.notebook.add("输出")
+        self.notebook.add("模型")
         self.notebook.add("日志")
         self.notebook.add("历史")
         self.tab1 = self.notebook.tab("任务")
+        self.model_tab = self.notebook.tab("模型")
+        self.style_tab = self.notebook.tab("样式")
         self.tab2 = self.notebook.tab("输出")
         self.tab3 = self.notebook.tab("日志")
         self.tab4 = self.notebook.tab("历史")
         self.notebook.set("任务")
+
+        self.model_tab_body = ctk.CTkScrollableFrame(
+            self.model_tab,
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color="#C7C7CC",
+            scrollbar_button_hover_color="#AEAEB2",
+        )
+        self.model_tab_body.pack(fill="both", expand=True)
+        ctk.CTkFrame(self.model_tab_body, height=12, corner_radius=0, fg_color="transparent").pack(fill="x")
+        self.model_tab_wrap = ctk.CTkFrame(self.model_tab_body, fg_color="transparent")
+        self.model_tab_wrap.pack(anchor="w")
+
+        self.style_tab_body = ctk.CTkScrollableFrame(
+            self.style_tab,
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color="#C7C7CC",
+            scrollbar_button_hover_color="#AEAEB2",
+        )
+        self.style_tab_body.pack(fill="both", expand=True)
+        ctk.CTkFrame(self.style_tab_body, height=12, corner_radius=0, fg_color="transparent").pack(fill="x")
+        self.style_tab_wrap = ctk.CTkFrame(self.style_tab_body, fg_color="transparent")
+        self.style_tab_wrap.pack(anchor="w")
 
         # Four sections plus the style preview are taller than the minimum
         # window, so this tab scrolls instead of clipping the last section.
@@ -1144,7 +1615,7 @@ class AutoSubGUI:
         )
         self.tab2_body.pack(fill="both", expand=True)
         # Room for section legends that straddle the first card's top border.
-        ctk.CTkFrame(self.tab2_body, height=20, corner_radius=0, fg_color="transparent").pack(fill="x")
+        ctk.CTkFrame(self.tab2_body, height=12, corner_radius=0, fg_color="transparent").pack(fill="x")
 
         # The task tab now carries four sections; at the minimum window height
         # the last one would otherwise be clipped, so it scrolls like the
@@ -1157,28 +1628,63 @@ class AutoSubGUI:
             scrollbar_button_hover_color="#AEAEB2",
         )
         self.tab1_body.pack(fill="both", expand=True)
-        ctk.CTkFrame(self.tab1_body, height=20, corner_radius=0, fg_color="transparent").pack(fill="x")
+        ctk.CTkFrame(self.tab1_body, height=12, corner_radius=0, fg_color="transparent").pack(fill="x")
 
         # 1. Input Section (Parent: tab1)
         # The task tab's cards live in one fixed-width column so the control
         # pairs keep a readable rhythm instead of spreading to the window edge.
         self.tab1_wrap = ctk.CTkFrame(self.tab1_body, fg_color="transparent")
-        self.tab1_wrap.pack(anchor="w")
+        self.tab1_wrap.pack(fill="x")
+        self.tab1_wrap.grid_columnconfigure(0, minsize=800, weight=1)
+        self.tab1_wrap.grid_columnconfigure(1, minsize=24)
+        self.tab1_wrap.grid_columnconfigure(2, minsize=VIDEO_PREVIEW_WIDTH + 30)
+        # Left column stacks its cards vertically so the preview card's
+        # height can align to it without grid rowspan side effects.
+        left_stack = ctk.CTkFrame(self.tab1_wrap, fg_color="transparent")
+        left_stack.grid(row=0, column=0, sticky="new")
 
-        f1 = self._section_frame(self.tab1_wrap, "输入源")
-        f1.master.grid(row=0, column=0, sticky="new", pady=(0, 36))
+        f1 = self._section_frame(self.tab1_wrap, "影片地址")
+        f1 = self._section_frame(left_stack, "影片地址")
+        f1.master.pack(fill="x", pady=(0, 14))
         self._form_grid(f1, action_min=112)
         # The browse buttons hug the card's right border, so the entry columns
         # take the leftover width instead of the action column.
         f1.grid_columnconfigure(3, weight=1)
+        f1.grid_columnconfigure(1, weight=1)
         self.create_entry_row(f1, "视频/URL", "input_var", 0, self.browse_video)
-        self.create_entry_row(f1, "项目根目录", "output_dir_var", 1, self.browse_folder)
+
+        ctk.CTkLabel(f1, text="起止时间").grid(row=1, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        self.download_start_var = tk.StringVar(
+            value=str(self.settings.get("download_start", "")).strip()
+        )
+        self.download_start_entry = self._entry(
+            f1,
+            textvariable=self.download_start_var,
+            width=150,
+            placeholder_text="00:01:30",
+        )
+        self.download_start_entry.grid(row=1, column=1, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(f1, text="至", text_color="#86868B").grid(
+            row=1, column=2, sticky="e", padx=(6, 6), pady=FIELD_ROW_PADY
+        )
+        self.download_end_var = tk.StringVar(
+            value=str(self.settings.get("download_end", "")).strip()
+        )
+        self.download_end_entry = self._entry(
+            f1,
+            textvariable=self.download_end_var,
+            width=150,
+            placeholder_text="00:03:00",
+        )
+        self.download_end_entry.grid(row=1, column=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
+        self.download_start_var.trace_add("write", self._sync_preview_range_from_inputs)
+        self.download_end_var.trace_add("write", self._sync_preview_range_from_inputs)
 
         # Cookies row: mode dropdown plus a path entry whose right edge shares
         # the anchor line of the browse buttons.
         ctk.CTkLabel(f1, text="Cookies").grid(row=2, column=0, sticky="e", pady=FIELD_ROW_PADY)
         cookies_wrap = ctk.CTkFrame(f1, fg_color="transparent")
-        cookies_wrap.grid(row=2, column=1, columnspan=4, sticky="ew", padx=(6, 0), pady=FIELD_ROW_PADY)
+        cookies_wrap.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
         self.cookies_combo = self._choice_combo(
             cookies_wrap,
             "cookies",
@@ -1193,9 +1699,16 @@ class AutoSubGUI:
         self._sync_cookies_path_state()
         self.cookies_var.trace_add("write", self._on_cookies_mode_change)
 
+        self._build_video_preview_section(
+            self.tab1_wrap,
+            row=0,
+            column=2,
+            sticky="ne",
+        )
+
         # 1.5 Execution Stages (Parent: tab1)
-        stage_frame = self._section_frame(self.tab1_wrap, "执行环节")
-        stage_frame.master.grid(row=1, column=0, sticky="new", pady=(0, 36))
+        stage_frame = self._section_frame(left_stack, "执行环节")
+        stage_frame.master.pack(fill="x", pady=(0, 14))
         stage_strip = ctk.CTkFrame(stage_frame, fg_color="transparent")
         stage_strip.pack(fill="x")
         self.transcription_enabled_var = tk.BooleanVar(
@@ -1221,9 +1734,9 @@ class AutoSubGUI:
         )
         self._checkbox(stage_strip, "上传", self.upload_enabled_var).pack(side="left")
 
-        # 2. Model configuration (Parent: tab1)
-        fm = self._section_frame(self.tab1_wrap, "模型配置")
-        fm.master.grid(row=2, column=0, sticky="new", pady=(0, 36))
+        # 2. Model configuration (Parent: model tab)
+        fm = self._section_frame(self.model_tab_wrap, "模型配置")
+        fm.master.grid(row=0, column=0, sticky="new", pady=(0, 36))
         self._form_grid(fm)
 
         ctk.CTkLabel(fm, text="模型厂商").grid(row=0, column=0, sticky="e", pady=FIELD_ROW_PADY)
@@ -1297,8 +1810,9 @@ class AutoSubGUI:
         self._choice_combo(notes_wrap, "notes_level", NOTES_LEVELS, width=150).pack(side="left")
 
         # 2.5 Video processing (Parent: tab1)
-        fp = self._section_frame(self.tab1_wrap, "影片处理")
-        fp.master.grid(row=3, column=0, sticky="new", pady=(0, 36))
+        fp = self._section_frame(left_stack, "影片处理")
+        self.video_processing_content = fp
+        fp.master.pack(fill="x")
         self._form_grid(fp)
 
         ctk.CTkLabel(fp, text="压制画质").grid(row=0, column=0, sticky="e", pady=FIELD_ROW_PADY)
@@ -1338,14 +1852,12 @@ class AutoSubGUI:
         matrix_w = 84 + (font_width + 18) + (76 + 18) + (214 + 18) + (color_width + 18) + color_width
         container_w = 30 + matrix_w + PREVIEW_GAP + PREVIEW_WIDTH
 
-        # One fixed-width column shared by the style card and the upload panels,
-        # so their right edges line up. Grid (not a frozen pack_propagate frame)
-        # keeps the height content-driven; a fixed height clipped the panels.
-        tab2_wrap = ctk.CTkFrame(self.tab2_body, fg_color="transparent")
-        tab2_wrap.pack(anchor="w")
-        tab2_wrap.grid_columnconfigure(0, minsize=container_w)
+        # Reuse the scroll body's content wrapper; an extra empty CTkFrame
+        # would reserve its default 200px height and push the card down.
+        style_wrap = self.style_tab_wrap
+        style_wrap.grid_columnconfigure(0, minsize=container_w)
 
-        f3 = self._section_frame(tab2_wrap, "字幕样式")
+        f3 = self._section_frame(style_wrap, "字幕样式", content_pady=(8, 4))
         f3.master.grid(row=0, column=0, sticky="new", pady=(0, 36))
         f3.grid_columnconfigure(0, minsize=84)
         f3.grid_columnconfigure(1, minsize=font_width + 18)
@@ -1437,13 +1949,40 @@ class AutoSubGUI:
         self._watch_style_preview()
         self._refresh_style_preview()
 
+        # The matrix estimate can undershoot the card's real request by a few
+        # pixels; measure the built card so both tabs share one right edge.
+        self.root.update_idletasks()
+        container_w = max(container_w, f3.master.winfo_reqwidth())
+        style_wrap.grid_columnconfigure(0, minsize=container_w)
+
+        tab2_wrap = ctk.CTkFrame(self.tab2_body, fg_color="transparent")
+        tab2_wrap.pack(anchor="w")
+        tab2_wrap.grid_columnconfigure(0, minsize=container_w)
+        self.output_tab_wrap = tab2_wrap
+
+        output_dir_section = self._section_frame(tab2_wrap, "项目根目录")
+        output_dir_section.master.grid(row=0, column=0, sticky="new", pady=(0, 16))
+        self._form_grid(output_dir_section, action_min=112)
+        self.create_entry_row(
+            output_dir_section,
+            "项目根目录",
+            "output_dir_var",
+            0,
+            self.browse_folder,
+        )
+
         # 4.5 Platform uploads: three equal panels inside the same container.
         upload_row = ctk.CTkFrame(tab2_wrap, fg_color="transparent")
-        upload_row.grid(row=1, column=0, sticky="new", pady=(0, 36))
+        upload_row.grid(row=1, column=0, sticky="new", pady=(0, 14))
         # Three equal panel columns separated by fixed spacer columns: padding
         # on the cards themselves would make the outer two wider than the middle.
         for col in (0, 2, 4):
             upload_row.grid_columnconfigure(col, weight=1, uniform="upload")
+        # Match the style card's requested width so both tabs close on the
+        # same right edge.
+        panel_col = (container_w - 2 * UPLOAD_PANEL_GAP) // 3
+        for col in (0, 2, 4):
+            upload_row.grid_columnconfigure(col, minsize=panel_col)
         for col in (1, 3):
             upload_row.grid_columnconfigure(col, minsize=UPLOAD_PANEL_GAP)
         f4_5 = self._section_frame(upload_row, "Bilibili")
@@ -1572,6 +2111,7 @@ class AutoSubGUI:
 
         # 5. Log Area (Parent: tab3)
         f5 = self._section(self.tab3, "执行状态", expand=True)
+        f5.master.pack_configure(pady=(12, 36))
         f5.pack(fill="both", expand=True)
         self.progress_var = tk.DoubleVar(value=0)
         self.progress_bar = ctk.CTkProgressBar(
@@ -1605,7 +2145,7 @@ class AutoSubGUI:
 
         # 5.5 Task History (Parent: tab4)
         history_frame = ctk.CTkFrame(self.tab4, fg_color="transparent")
-        history_frame.pack(fill="both", expand=True)
+        history_frame.pack(fill="both", expand=True, pady=(12, 0))
         history_toolbar = ctk.CTkFrame(history_frame, fg_color="transparent")
         history_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         self._button(
@@ -1771,7 +2311,7 @@ class AutoSubGUI:
             content.master.pack(fill="x", pady=(0, 36))
         return content
 
-    def _section_frame(self, parent, title):
+    def _section_frame(self, parent, title, content_pady=(26, 18)):
         """Section card whose caller decides how the outer frame is placed.
 
         The card keeps one continuous rounded ring; the title is overlaid on
@@ -1801,7 +2341,7 @@ class AutoSubGUI:
         content = ctk.CTkFrame(frame, fg_color="transparent")
         # Inner padding keeps labels off the card border and clear of the
         # legend that straddles it.
-        content.pack(fill="both", expand=True, padx=14, pady=(26, 18))
+        content.pack(fill="both", expand=True, padx=14, pady=content_pady)
         return content
 
     def _limit_entry(self, var, limit):
@@ -2439,7 +2979,7 @@ class AutoSubGUI:
             scrollbar.grid_remove()
 
     def _watch_scrollbars(self):
-        for body in (self.tab1_body, self.tab2_body):
+        for body in (self.tab1_body, self.model_tab_body, self.style_tab_body, self.tab2_body):
             for widget in (body._parent_canvas, body._parent_frame):
                 widget.bind(
                     "<Configure>",
@@ -3026,7 +3566,644 @@ class AutoSubGUI:
         self._persist_input_value(value)
         self.notebook.select(self.tab1)
 
-    def browse_video(self): f = filedialog.askopenfilename(); self.input_var.set(f) if f else None
+    def browse_video(self):
+        f = filedialog.askopenfilename()
+        if f:
+            self._input_interacted = True
+            self.input_var.set(f)
+            self._queue_preview_load()
+
+    def _download_time_args(self):
+        """Return the persisted start/end values as autosub.py CLI flags."""
+        args = []
+        start = self.download_start_var.get().strip()
+        end = self.download_end_var.get().strip()
+        if start:
+            args.extend(["--start", start])
+        if end:
+            args.extend(["--end", end])
+        return args
+
+    def _on_preview_position(self, seconds):
+        self.preview_position_var.set(format_preview_time(seconds))
+        if self.preview_playing and self._player_proc is not None:
+            self._queue_player_restart(seconds)
+            return
+        if self.preview_playing and self.preview_play_timer is not None:
+            self.preview_play_base = seconds
+        self._queue_preview_frame(seconds)
+
+    def _on_preview_range(self, start, end):
+        self.download_start_var.set(format_preview_time(start))
+        self.download_end_var.set(format_preview_time(end))
+
+    def clear_preview_range(self):
+        self.download_start_var.set("")
+        self.download_end_var.set("")
+        if self.preview_duration > 0:
+            self.video_range.set_range(0.0, self.preview_duration)
+        self.preview_status_var.set("区间已清空")
+
+    def _sync_preview_range_from_inputs(self, *_args):
+        if self.preview_duration <= 0:
+            return
+        start = parse_preview_time(self.download_start_var.get())
+        end = parse_preview_time(self.download_end_var.get())
+        if end <= 0:
+            end = self.preview_duration
+        self.video_range.set_range(start, end)
+
+    def toggle_preview_play(self):
+        if "c-span.org" in (self.preview_source or "").lower():
+            proc = self.preview_player_proc
+            if proc is not None and proc.poll() is None:
+                if self.preview_playing:
+                    if ProcessTree.suspend(proc.pid):
+                        self._set_play_state(False)
+                        self.preview_status_var.set("已暂停")
+                else:
+                    if ProcessTree.resume(proc.pid):
+                        self._set_play_state(True)
+                        self.preview_status_var.set("播放中")
+                return
+            if not self.preview_source:
+                messagebox.showwarning("警告", "请先载入视频预览")
+                return
+            self.preview_status_var.set("启动播放")
+            threading.Thread(
+                target=self._start_cspan_player_worker,
+                daemon=True,
+            ).start()
+            return
+
+        if not self.preview_source or self.preview_duration <= 0:
+            messagebox.showwarning("警告", "请先载入视频预览")
+            return
+        if self.preview_playing:
+            self._pause_preview_playback()
+        else:
+            self._start_preview_playback()
+
+    def _pause_preview_playback(self):
+        if self.preview_play_timer is not None:
+            try:
+                self.root.after_cancel(self.preview_play_timer)
+            except Exception:
+                pass
+        self.preview_play_timer = None
+        self.preview_play_base = self.video_range.position
+        self._player_kill()
+        self._set_play_state(False)
+        self.preview_status_var.set("已暂停")
+
+    def _start_preview_playback(self):
+        base = self.video_range.position
+        if base >= self.preview_duration - 0.2:
+            base = 0.0
+            self.video_range.set_position(base)
+        self.preview_play_base = base
+        self._player_launch(base)
+        self._set_play_state(True)
+        self.preview_status_var.set("播放中")
+
+    def _player_launch(self, position):
+        """One ffmpeg process streaming MJPEG frames keeps playback smooth."""
+        if self.preview_play_timer is not None:
+            try:
+                self.root.after_cancel(self.preview_play_timer)
+            except Exception:
+                pass
+            self.preview_play_timer = None
+        self._player_kill()
+        height = int(self.preview_view_height) // 2 * 2
+        cmd = [
+            FFMPEG_EXE,
+            "-hide_banner",
+            "-loglevel", "error",
+            "-ss", f"{position:.3f}",
+            "-i", self.preview_direct_url or self.preview_source,
+            "-vf", f"scale={VIDEO_PREVIEW_WIDTH}:{height},fps={self._player_fps}",
+            "-f", "image2pipe",
+            "-vcodec", "mjpeg",
+            "-q:v", "4",
+            "-",
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception as exc:
+            self.preview_status_var.set("播放失败")
+            self.log(f"⚠️ 视频播放失败: {exc}")
+            return
+        self._player_proc = proc
+        self._player_frames = deque()
+        self._player_displayed = 0
+        self._player_current = None
+        self.preview_play_started = time.monotonic()
+        self._player_eof = False
+        threading.Thread(
+            target=self._player_reader, args=(proc,), daemon=True
+        ).start()
+        self._schedule_display_tick()
+
+    def _player_reader(self, proc):
+        buffer = b""
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                buffer += chunk
+                while True:
+                    start = buffer.find(b"\xff\xd8")
+                    if start < 0:
+                        buffer = b""
+                        break
+                    end = buffer.find(b"\xff\xd9", start)
+                    if end < 0:
+                        buffer = buffer[start:]
+                        break
+                    self._player_frames.append((self._player_displayed_reader(), buffer[start:end + 2]))
+                    buffer = buffer[end + 2:]
+        except Exception:
+            pass
+        finally:
+            self._player_eof = True
+
+    def _schedule_display_tick(self):
+        self.preview_play_timer = self.root.after(
+            int(1000 / self._player_fps), self._display_tick
+        )
+
+    def _display_tick(self):
+        self.preview_play_timer = None
+        if not self.preview_playing:
+            return
+        elapsed = time.monotonic() - self.preview_play_started
+        position = min(self.preview_duration - 0.05, self.preview_play_base + elapsed)
+        target = int(elapsed * self._player_fps)
+        frames = self._player_frames
+        current = self._player_current
+        while frames and frames[0][0] <= target:
+            current = frames.popleft()
+        if current is not None and current is not self._player_current:
+            self._player_current = current
+            self._show_player_frame(current[1])
+        self.video_range.set_position(position)
+        self.preview_position_var.set(format_preview_time(position))
+        if position >= self.preview_duration - 0.1:
+            self._player_finished()
+            return
+        if self._player_eof and not frames and current is None:
+            self._player_finished()
+            self.preview_status_var.set("播放失败")
+            return
+        self._schedule_display_tick()
+
+    def _player_displayed_reader(self):
+        self._player_displayed += 1
+        return self._player_displayed - 1
+
+    def _show_player_frame(self, data):
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                image = image.convert("RGB")
+                image.load()
+                self._preview_base_image = image
+                self.preview_photo = ctk.CTkImage(
+                    light_image=image,
+                    dark_image=image,
+                    size=image.size,
+                )
+            self.preview_image_label.configure(image=self.preview_photo, text="")
+        except Exception:
+            pass
+
+    def _player_finished(self):
+        self._player_kill()
+        self._set_play_state(False)
+        self.preview_status_var.set("")
+
+    def _player_kill(self):
+        proc = self._player_proc
+        self._player_proc = None
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _queue_player_restart(self, seconds):
+        if self._player_restart_after is not None:
+            try:
+                self.root.after_cancel(self._player_restart_after)
+            except Exception:
+                pass
+        self._player_restart_after = self.root.after(
+            250, lambda: self._restart_player_at(seconds)
+        )
+
+    def _restart_player_at(self, seconds):
+        self._player_restart_after = None
+        if not self.preview_playing:
+            return
+        self.preview_play_base = seconds
+        self._player_launch(seconds)
+
+    def _start_cspan_player_worker(self):
+        """C-SPAN HLS rejects ffmpeg/ffplay, so play it in a Chrome window."""
+        try:
+            from playwright.sync_api import sync_playwright
+
+            pw = sync_playwright().start()
+            browser = pw.chromium.launch(headless=False, channel="chrome")
+            page = browser.new_page()
+            for pattern in (
+                "**redirector.gvt1.com**",
+                "**googleads**",
+                "**doubleclick**",
+            ):
+                page.route(pattern, lambda route: route.abort())
+            page.goto(self.preview_source, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(6000)
+            try:
+                page.get_by_role("button", name="Accept Cookies").click(timeout=5000)
+            except Exception:
+                pass
+            page.wait_for_timeout(2000)
+            page.locator(".jwplayer").first.click()
+            position = max(0.0, min(self.preview_duration, self.video_range.position))
+            if position > 1:
+                try:
+                    page.evaluate(
+                        "(t) => window.jwplayer && jwplayer().seek(t)", position
+                    )
+                except Exception:
+                    pass
+            proc = getattr(browser, "process", None)
+            self.root.after(
+                0,
+                lambda: self._cspan_player_ready(pw, browser, proc),
+            )
+            while browser.is_connected():
+                time.sleep(1)
+            self.root.after(0, lambda: self._cspan_player_closed(browser))
+        except Exception as exc:
+            message = str(exc)
+            self.root.after(0, lambda: self._cspan_player_failed(message))
+
+    def _cspan_player_ready(self, pw, browser, proc):
+        self.preview_pw = pw
+        self.preview_browser = browser
+        self.preview_player_proc = proc
+        if proc is not None:
+            self._register_process(proc)
+        self._set_play_state(True)
+        self.preview_status_var.set("播放中")
+
+    def _cspan_player_closed(self, browser):
+        if getattr(self, "preview_browser", None) is browser:
+            self._stop_preview_player()
+
+    def _cspan_player_failed(self, message):
+        self.preview_status_var.set("播放失败")
+        self.log(f"⚠️ 视频播放失败: {message}")
+
+    def _stop_preview_player(self):
+        if self.preview_play_timer is not None:
+            try:
+                self.root.after_cancel(self.preview_play_timer)
+            except Exception:
+                pass
+        self.preview_play_timer = None
+        self._player_kill()
+        self._player_frames.clear()
+        self._player_eof = True
+        proc = self.preview_player_proc
+        browser = getattr(self, "preview_browser", None)
+        pw = getattr(self, "preview_pw", None)
+        self.preview_player_proc = None
+        self.preview_browser = None
+        self.preview_pw = None
+        self._set_play_state(False)
+        if proc is not None and proc.poll() is None:
+            try:
+                ProcessTree.kill(proc.pid)
+            except Exception:
+                pass
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
+
+    def load_video_preview(self):
+        self._stop_preview_player()
+        source = self.input_var.get().strip()
+        if not source:
+            messagebox.showwarning("警告", "请输入视频 URL 或文件")
+            return
+        self.preview_generation += 1
+        generation = self.preview_generation
+        cookies = self._choice_value("cookies_var").strip()
+        if cookies == "local":
+            cookies = self.cookies_path_var.get().strip()
+        self.preview_status_var.set("载入中")
+        threading.Thread(
+            target=self._load_preview_worker,
+            args=(source, cookies, generation),
+            daemon=True,
+        ).start()
+
+    def _load_preview_worker(self, source, cookies, generation):
+        try:
+            if source.startswith(("http://", "https://")):
+                duration_text = self._vdown_output(source, cookies, "--get-duration")
+                duration = self._parse_duration_text(duration_text)
+                try:
+                    direct_url = self._vdown_output(source, cookies, "--get-preview-url")
+                    if not direct_url.startswith(("http://", "https://")):
+                        direct_url = source
+                except Exception:
+                    direct_url = source
+            else:
+                if not os.path.isfile(source):
+                    raise ValueError("视频文件不存在")
+                duration = self._local_video_duration(source)
+                direct_url = None
+            if duration <= 0:
+                raise ValueError("无法读取视频时长")
+            self.root.after(
+                0,
+                lambda: self._preview_source_loaded(
+                    source, direct_url, duration, generation
+                ),
+            )
+        except Exception as exc:
+            message = str(exc)
+            self.root.after(
+                0,
+                lambda: self._preview_load_failed(message, generation),
+            )
+
+    def _vdown_output(self, source, cookies, flag):
+        cmd = [
+            sys.executable,
+            VDOWN_SCRIPT,
+            source,
+            cookies or "",
+            "",
+            flag,
+        ]
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=55,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if result.returncode != 0 or not lines:
+            error = (result.stderr or result.stdout or "").strip().splitlines()
+            raise ValueError(error[-1] if error else "读取视频信息失败")
+        return lines[-1]
+
+    def _parse_duration_text(self, text):
+        value = str(text or "").strip()
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            parts = value.split(":")
+            if len(parts) in (2, 3):
+                if len(parts) == 2:
+                    parts = ["0"] + parts
+                try:
+                    return max(
+                        0.0,
+                        int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]),
+                    )
+                except ValueError:
+                    pass
+        return 0.0
+
+    def _local_video_duration(self, path):
+        result = subprocess.run(
+            [
+                FFPROBE_EXE,
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if result.returncode != 0:
+            return 0.0
+        try:
+            return max(0.0, float(result.stdout.strip()))
+        except ValueError:
+            return 0.0
+
+    def _preview_source_loaded(self, source, direct_url, duration, generation):
+        if generation != self.preview_generation:
+            return
+        self.preview_source = source
+        self.preview_direct_url = direct_url
+        self.preview_duration = duration
+        start = parse_preview_time(self.download_start_var.get())
+        end = parse_preview_time(self.download_end_var.get()) or duration
+        self.video_range.set_duration(duration, start=start, end=end)
+        self.preview_position_var.set(format_preview_time(self.video_range.position))
+        self.preview_duration_var.set(format_preview_time(duration))
+        self.preview_status_var.set("")
+        self._queue_preview_frame(self.video_range.position)
+
+    def _preview_load_failed(self, message, generation):
+        if generation != self.preview_generation:
+            return
+        self.preview_status_var.set("载入失败")
+        self.log(f"⚠️ 视频预览载入失败: {message}")
+
+    def _queue_preview_frame(self, seconds):
+        if self.preview_frame_after is not None:
+            try:
+                self.root.after_cancel(self.preview_frame_after)
+            except Exception:
+                pass
+        self.preview_frame_after = self.root.after(
+            180,
+            lambda: self._render_preview_frame(seconds),
+        )
+
+    def _render_preview_frame(self, seconds):
+        if not self.preview_source or self.preview_duration <= 0:
+            return
+        if self._preview_frame_busy:
+            return
+        self._preview_frame_busy = True
+        position = min(self.preview_duration - 0.05, max(0.0, float(seconds)))
+        source = self.preview_direct_url or self.preview_source
+        self.preview_generation += 1
+        generation = self.preview_generation
+        if "c-span.org" in self.preview_source.lower():
+            threading.Thread(
+                target=self._render_cspan_preview_frame_worker,
+                args=(position, generation),
+                daemon=True,
+            ).start()
+            return
+        threading.Thread(
+            target=self._render_preview_frame_worker,
+            args=(source, position, generation),
+            daemon=True,
+        ).start()
+
+    def _render_cspan_preview_frame_worker(self, position, generation):
+        frame_path = None
+        try:
+            from playwright.sync_api import sync_playwright
+
+            fd, frame_path = tempfile.mkstemp(prefix="autosub_preview_", suffix=".jpg")
+            os.close(fd)
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=False, channel="chrome")
+                page = browser.new_page(viewport={"width": 640, "height": 360})
+                for pattern in (
+                    "**redirector.gvt1.com**",
+                    "**googleads**",
+                    "**doubleclick**",
+                ):
+                    page.route(pattern, lambda route: route.abort())
+                page.goto(self.preview_source, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(8000)
+                try:
+                    page.get_by_role("button", name="Accept Cookies").click(timeout=5000)
+                except Exception:
+                    pass
+                page.wait_for_timeout(3000)
+                player = page.locator(".jwplayer").first
+                player.click()
+                page.wait_for_timeout(8000)
+                player.screenshot(path=frame_path)
+                browser.close()
+            if not os.path.getsize(frame_path):
+                raise ValueError("C-SPAN screenshot is empty")
+            self.root.after(
+                0,
+                lambda: self._display_preview_frame(frame_path, generation),
+            )
+        except Exception as exc:
+            message = str(exc)
+            if frame_path and os.path.exists(frame_path):
+                try:
+                    os.remove(frame_path)
+                except OSError:
+                    pass
+            self.root.after(
+                0,
+                lambda: self._preview_frame_failed(message, generation),
+            )
+
+    def _render_preview_frame_worker(self, source, position, generation):
+        frame_path = None
+        try:
+            fd, frame_path = tempfile.mkstemp(prefix="autosub_preview_", suffix=".jpg")
+            os.close(fd)
+            cmd = [
+                FFMPEG_EXE,
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-ss", f"{position:.3f}",
+                "-i", source,
+                "-frames:v", "1",
+                "-vf", f"scale={VIDEO_PREVIEW_WIDTH}:-2",
+                "-q:v", "2",
+                "-update", "1",
+                frame_path,
+            ]
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=35,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if result.returncode != 0 or not os.path.getsize(frame_path):
+                raise ValueError("抽帧失败")
+            self.root.after(
+                0,
+                lambda: self._display_preview_frame(frame_path, generation),
+            )
+        except Exception as exc:
+            message = str(exc)
+            self._preview_frame_busy = False
+            if frame_path and os.path.exists(frame_path):
+                try:
+                    os.remove(frame_path)
+                except OSError:
+                    pass
+            self.root.after(
+                0,
+                lambda: self._preview_frame_failed(message, generation),
+            )
+            return
+        self._preview_frame_busy = False
+
+    def _display_preview_frame(self, frame_path, generation):
+        if generation != self.preview_generation:
+            self._remove_preview_frame(frame_path)
+            return
+        try:
+            with Image.open(frame_path) as image:
+                image = ImageOps.exif_transpose(image).convert("RGB")
+                image = ImageOps.contain(image, (VIDEO_PREVIEW_WIDTH, self.preview_view_height))
+                image = ImageOps.pad(
+                    image,
+                    (VIDEO_PREVIEW_WIDTH, self.preview_view_height),
+                    color=(20, 22, 28),
+                )
+                image.load()
+                self._preview_base_image = image
+            self._refresh_preview_overlay()
+            self.preview_status_var.set("")
+        except Exception as exc:
+            self.preview_status_var.set("画面失败")
+            self.log(f"⚠️ 视频画面显示失败: {exc}")
+        finally:
+            self._remove_preview_frame(frame_path)
+
+    def _remove_preview_frame(self, frame_path):
+        if frame_path and os.path.exists(frame_path):
+            try:
+                os.remove(frame_path)
+            except OSError:
+                pass
+
+    def _preview_frame_failed(self, message, generation):
+        if generation != self.preview_generation:
+            return
+        self.preview_status_var.set("画面失败")
+        self.log(f"⚠️ 视频画面读取失败: {message}")
+
     def _sync_cookies_path_state(self):
         local = self._choice_value("cookies_var") == "local"
         state = "normal" if local else "disabled"
@@ -3463,6 +4640,7 @@ class AutoSubGUI:
         if c_val:
             cmd.extend(["--cookies", c_val])
         if self.output_dir_var.get(): cmd.extend(["--output-dir", self.output_dir_var.get()])
+        cmd.extend(self._download_time_args())
         # GDrive sync runs in parallel with Bilibili upload after the pipeline
         # finishes (see run_worker), so we no longer pass --sync-gdrive here.
         gdrive_folder = self.sync_gdrive_var.get().strip() if self.gdrive_enabled_var.get() else ""
@@ -4478,6 +5656,8 @@ class AutoSubGUI:
         data = {
             "input": self.input_var.get(),
             "output_dir": self.output_dir_var.get(),
+            "download_start": self.download_start_var.get().strip(),
+            "download_end": self.download_end_var.get().strip(),
             "vendor": self.vendor_var.get(),
             "llm_vendor": self.vendor_var.get(),
             "llm_model": self.llm_model_var.get(),

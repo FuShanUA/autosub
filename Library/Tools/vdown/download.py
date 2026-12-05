@@ -11,6 +11,8 @@ from datetime import datetime
 from contextlib import contextmanager
 import tempfile
 from pathlib import Path
+import urllib.request
+import urllib.error
 
 # --- Global Window Suppression Patch for Windows ---
 if sys.platform == "win32":
@@ -199,6 +201,89 @@ def get_youtube_args(url):
         args.extend(["--js-runtime", "node"])
     return args
 
+def _cspan_info(url):
+    """Extract C-SPAN metadata from its public JSON API."""
+    match = re.search(r'https?://(?:www\.)?c-span\.org/(program|event)/(?:[^/?#]+/)+(\d+)', url)
+    legacy = re.search(r'https?://(?:www\.)?c-span\.org/video/\?(\d+)', url)
+    if match:
+        kind, video_id = match.groups()
+    elif legacy:
+        kind, video_id = "program", legacy.group(1)
+    else:
+        return None
+
+    api_kind = "programs" if kind in ("program", "video") else "events"
+    api_url = f"https://www.c-span.org/api/{api_kind}/{video_id}/"
+    request = urllib.request.Request(
+        api_url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json",
+            "Referer": url,
+        },
+    )
+    data = None
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        data = None
+
+    video_url = (data or {}).get("videoFile") or (data or {}).get("videoLink") or ""
+    if not video_url:
+        video_url = _cspan_info_from_browser(url)
+        if not video_url:
+            return None
+        return video_url
+
+    title = data.get("title") or ""
+    duration = data.get("videoDuration") or 0
+    return {
+        "title": title,
+        "duration": duration,
+        "video_url": video_url,
+    }
+
+
+def _cspan_info_from_browser(url):
+    """Load a C-SPAN page with Chrome and extract its HLS URL."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=False, channel="chrome")
+            page = browser.new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(8000)
+            html = page.content()
+            title = page.title()
+            browser.close()
+    except Exception:
+        return None
+
+    match = re.search(r'https?://[^"\']+\.m3u8[^"\']*', html)
+    if not match:
+        return None
+    duration_match = re.search(r'"duration"\s*:\s*"([^",}]+)', html)
+    duration = _parse_iso_duration(duration_match.group(1)) if duration_match else 0
+    return {
+        "title": title,
+        "duration": duration,
+        "video_url": match.group(0),
+    }
+
+
+def _parse_iso_duration(value):
+    match = re.fullmatch(r'PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?', value or '')
+    if not match:
+        return 0
+    hours, minutes, seconds = match.groups()
+    return int(hours or 0) * 3600 + int(minutes or 0) * 60 + int(seconds or 0)
+
+
 def get_title(url, cookies=None):
     resolved_cookies = find_cookies(cookies)
     cmd = [
@@ -368,6 +453,15 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
     # Build Command
     # YouTube handles cookies best with 'web' or 'mweb' clients.
     # Over-specifying clients or user-agents can trigger bot detection.
+    output_template = "%(title)s [%(id)s] [%(height)sp].%(ext)s"
+    if start_time or end_time:
+        section_start = start_time or "0"
+        section_end = end_time or "inf"
+        output_template = (
+            f"%(title)s [%(id)s] [%(height)sp] "
+            f"[section {section_start}-{section_end}].%(ext)s"
+        )
+
     cmd = [
         YTDLP_EXE,
         "--no-playlist",
@@ -380,7 +474,7 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
         "--geo-bypass",
         "--merge-output-format", "mp4",
         "--write-info-json",
-        "-o", os.path.join(target_dir, "%(title)s [%(id)s] [%(height)sp].%(ext)s")
+        "-o", os.path.join(target_dir, output_template)
     ]
     if sys.platform == "win32":
         cmd.append("--windows-filenames")
@@ -586,7 +680,7 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: python download.py <URL> [cookies_file] [out_dir] [--title \"Video Title\"] [--write-subs]")
+        print("Usage: python download.py <URL> [cookies_file] [out_dir] [--title \"Video Title\"] [--write-subs] [--start 00:01:30] [--end 00:03:00]")
         sys.exit(1)
 
     video_url = sys.argv[1]
@@ -638,7 +732,12 @@ if __name__ == "__main__":
             del sys.argv[idx:idx+2]
         except: pass
 
+    cspan_info = _cspan_info(video_url) if "c-span.org" in video_url.lower() else None
+
     if "--get-title" in sys.argv:
+        if cspan_info and cspan_info.get("title"):
+            print(cspan_info["title"])
+            sys.exit(0)
         title = get_title(video_url, cookies_arg)
         if title:
             # Only print the title, no logging
@@ -659,6 +758,9 @@ if __name__ == "__main__":
             sys.exit(1)
 
     if "--get-duration" in sys.argv:
+        if cspan_info and cspan_info.get("duration"):
+            print(cspan_info["duration"])
+            sys.exit(0)
         cmd = [
             YTDLP_EXE,
             "--get-duration",
@@ -686,6 +788,49 @@ if __name__ == "__main__":
                     sys.exit(0)
             except Exception: pass
             print("未知")
+            sys.exit(1)
+
+    if "--get-preview-url" in sys.argv:
+        if cspan_info and cspan_info.get("video_url"):
+            print(cspan_info["video_url"])
+            sys.exit(0)
+        cmd = [
+            YTDLP_EXE,
+            "--get-url",
+            "--no-playlist",
+            "--socket-timeout", "30",
+            "--quiet",
+            "--no-warnings",
+            "-f", "best[height<=480]/best",
+        ]
+        cmd.extend(get_youtube_args(video_url))
+
+        resolved_cookies = find_cookies(cookies_arg)
+        if resolved_cookies and resolved_cookies.startswith("browser:"):
+            cmd.extend(["--cookies-from-browser", resolved_cookies.split(":")[1]])
+            resolved_cookies = None
+
+        with use_temp_cookies(resolved_cookies) as temp_cookies:
+            if temp_cookies:
+                cmd.extend(["--cookies", temp_cookies])
+            cmd.append(video_url)
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0,
+                )
+                lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+                if result.returncode == 0 and lines:
+                    print(lines[0])
+                    sys.exit(0)
+            except Exception:
+                pass
+            print("Error: Could not fetch preview URL")
             sys.exit(1)
 
 
