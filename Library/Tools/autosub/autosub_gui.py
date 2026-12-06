@@ -12,6 +12,7 @@ import locale
 import tempfile
 import psutil
 import time
+import argparse
 import io
 from collections import deque
 from datetime import datetime
@@ -111,9 +112,108 @@ BASE_OUTPUT_DIR = os.path.join(PROJECT_ROOT, "Projects")
 # Video extensions that hardsub files can have (matches download_video in autosub.py)
 VIDEO_EXTS = ('.mp4', '.mkv', '.webm', '.mov', '.ts')
 SOURCE_SUBTITLE_MODEL_LABEL = "源字幕（如有）"
+UI_MODES = ("classic", "studio")
+STUDIO_THEMES = ("light", "dark")
+
+
+def normalize_ui_mode(value):
+    """Normalize persisted or CLI UI mode to 'classic' or 'studio'."""
+    return "studio" if str(value or "").strip().lower() == "studio" else "classic"
+
+
+def normalize_studio_theme(value):
+    """Normalize Studio appearance theme to 'light' or 'dark'."""
+    return "dark" if str(value or "").strip().lower() == "dark" else "light"
+
+
+def read_saved_ui_mode(settings_path=None):
+    """Read the persisted ui_mode from settings.json, defaulting to 'classic'."""
+    path = settings_path or SETTINGS_FILE
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            return normalize_ui_mode(data.get("ui_mode"))
+        except Exception:
+            pass
+    return "classic"
+
+
+def resolve_ui_mode(argv=None, settings_path=None):
+    """Resolve UI mode from --ui CLI flag first, falling back to settings.json."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--ui", dest="ui", default=None)
+    args, _unknown = parser.parse_known_args(list(argv) if argv is not None else [])
+    if args.ui is not None:
+        return normalize_ui_mode(args.ui)
+    return read_saved_ui_mode(settings_path)
+
+
+def strip_ui_cli_args(argv):
+    """Remove --ui / --ui=... from argv so relaunch reads the saved mode."""
+    cleaned = []
+    skip_next = False
+    for token in list(argv or ()):
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--ui":
+            skip_next = True
+            continue
+        if str(token).startswith("--ui="):
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
+def create_gui(root, ui_mode=None):
+    """Instantiate Classic AutoSubGUI or Studio AutoSubStudioGUI for root."""
+    mode = normalize_ui_mode(ui_mode if ui_mode is not None else read_saved_ui_mode())
+    if mode == "studio":
+        from autosub_gui_studio import AutoSubStudioGUI
+
+        return AutoSubStudioGUI(root)
+    return AutoSubGUI(root)
 TRANSCRIPTION_MODEL_LABELS = {
     SOURCE_SUBTITLE_MODEL_LABEL: "source-subs",
+    "MLX large-v3-turbo (Apple Silicon)": "mlx-community/whisper-large-v3-turbo",
+    "MLX large-v3 (Apple Silicon)": "mlx-community/whisper-large-v3-mlx",
+    "MLX large-v2 (Apple Silicon)": "mlx-community/whisper-large-v2-mlx",
+    "云端 OpenAI whisper-1": "openai:whisper-1",
+    "云端 OpenAI gpt-4o-transcribe": "openai:gpt-4o-transcribe",
+    "云端 OpenAI gpt-4o-mini-transcribe": "openai:gpt-4o-mini-transcribe",
 }
+LOCAL_FASTER_WHISPER_MODELS = [
+    "large-v2",
+    "large-v3",
+    "medium",
+    "small",
+    "base",
+    "tiny",
+]
+LOCAL_MLX_MODELS = [
+    "MLX large-v3-turbo (Apple Silicon)",
+    "MLX large-v3 (Apple Silicon)",
+    "MLX large-v2 (Apple Silicon)",
+]
+LOCAL_TRANSCRIPTION_MODEL_CHOICES = LOCAL_FASTER_WHISPER_MODELS + LOCAL_MLX_MODELS
+CLOUD_TRANSCRIPTION_MODEL_CHOICES = [
+    "云端 OpenAI whisper-1",
+    "云端 OpenAI gpt-4o-transcribe",
+    "云端 OpenAI gpt-4o-mini-transcribe",
+]
+TRANSCRIPTION_MODEL_CHOICES = [
+    SOURCE_SUBTITLE_MODEL_LABEL,
+    *CLOUD_TRANSCRIPTION_MODEL_CHOICES,
+    *LOCAL_TRANSCRIPTION_MODEL_CHOICES,
+]
+ASR_CATEGORY_LABELS = {
+    "local": "本地模型",
+    "cloud": "云端模型",
+    "source": "源字幕",
+    "local_srt": "本地字幕",
+}
+ASR_LABEL_TO_CATEGORY = {v: k for k, v in ASR_CATEGORY_LABELS.items()}
 
 
 def transcription_model_value(label):
@@ -126,6 +226,71 @@ def transcription_model_label(value):
         if value == model:
             return label
     return value
+
+
+def discover_cached_local_models():
+    """Scan local faster-whisper / HF / AutoSub model directories."""
+    found = set()
+    fw_cache = os.path.join(os.path.expanduser("~"), ".cache", "faster-whisper")
+    hf_cache = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+    custom_dirs = [
+        os.path.abspath(os.path.join(CURRENT_DIR, "..", "transcriber", "models")),
+        os.path.join(os.path.expanduser("~"), "Documents", "AutoSub", "Models"),
+    ]
+    for root in (fw_cache, hf_cache):
+        if not os.path.isdir(root):
+            continue
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            full = os.path.join(root, entry)
+            if not os.path.isdir(full):
+                continue
+            if entry.startswith("models--Systran--faster-whisper-"):
+                found.add(entry.split("models--Systran--faster-whisper-", 1)[1])
+            elif entry.startswith("models--mlx-community--"):
+                repo = entry.split("models--mlx-community--", 1)[1]
+                found.add(f"mlx-community/{repo}")
+    for root in custom_dirs:
+        if not os.path.isdir(root):
+            continue
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            full = os.path.join(root, entry)
+            if os.path.isdir(full) and (
+                os.path.exists(os.path.join(full, "model.bin"))
+                or os.path.exists(os.path.join(full, "config.json"))
+            ):
+                found.add(full)
+    return found
+
+
+def infer_asr_category(model_value, saved_category=None, local_subtitle_path=""):
+    if saved_category in ASR_CATEGORY_LABELS:
+        return saved_category
+    canon = transcription_model_value(model_value).strip()
+    lower = canon.lower()
+    if lower.startswith("openai:"):
+        return "cloud"
+    if lower in ("source-subs", "source-subtitles", "source_subtitle"):
+        return "source"
+    if str(local_subtitle_path or "").strip() and not canon:
+        return "local_srt"
+    return "local"
+
+
+def format_cloud_model_value(raw_text):
+    canon = transcription_model_value(str(raw_text or "").strip()).strip()
+    if not canon:
+        return "openai:whisper-1"
+    if canon.lower().startswith("openai:"):
+        return f"openai:{canon.split(':', 1)[1].strip() or 'whisper-1'}"
+    return f"openai:{canon}"
 
 
 def _read_history_source(workdir):
@@ -1181,6 +1346,7 @@ def subtitle_preview_plan(width, height, options):
 
 
 class AutoSubGUI:
+    ui_mode = "classic"
     input_var: tk.StringVar
     output_dir_var: tk.StringVar
     layout_var: tk.StringVar
@@ -1270,6 +1436,11 @@ class AutoSubGUI:
         self.vendor_env_keys["自定义 (OpenAI 兼容)"] = "CUSTOM_API_KEY"
 
         self.settings = self.load_settings()
+        self.studio_theme = normalize_studio_theme(
+            self.settings.get("studio_theme", "light")
+        )
+        self.style_preview_width = PREVIEW_WIDTH
+        self.style_preview_height = PREVIEW_HEIGHT
         self.vendor_default_models = self.settings.get("vendor_default_models", {})
         self.key_editor_vendor = self.settings.get(
             "llm_vendor", self.settings.get("vendor", "Google Vertex AI")
@@ -1298,7 +1469,17 @@ class AutoSubGUI:
         self.preview_play_base = 0.0
         self.preview_play_started = 0.0
         self._player_proc = None
+        self._audio_proc = None
+        self._audio_restart_after = None
         self._player_frames = deque()
+        try:
+            init_vol = max(0.0, min(100.0, float(self.settings.get("preview_volume", 80))))
+        except (TypeError, ValueError):
+            init_vol = 80.0
+        self.preview_volume_var = tk.DoubleVar(value=init_vol)
+        self.preview_muted_var = tk.BooleanVar(
+            value=bool(self.settings.get("preview_muted", False))
+        )
         self._player_displayed = 0
         self._player_eof = True
         self._player_fps = 12
@@ -1394,6 +1575,28 @@ class AutoSubGUI:
             on_clear=self.clear_preview_range,
         )
         self.video_range.canvas.grid(row=1, column=0, sticky="ew")
+
+        vol_bar = ctk.CTkFrame(section, fg_color="transparent")
+        vol_bar.grid(row=2, column=0, sticky="e", pady=(4, 0))
+        self.preview_mute_btn = self._button(
+            vol_bar, "声音", self._toggle_preview_mute, width=48, height=24
+        )
+        self.preview_mute_btn.pack(side="left", padx=(0, 6))
+        self.preview_volume_slider = ctk.CTkSlider(
+            vol_bar,
+            from_=0,
+            to=100,
+            width=90,
+            variable=self.preview_volume_var,
+            command=self._on_preview_volume_change,
+        )
+        self.preview_volume_slider.pack(side="left")
+        self.preview_volume_label = ctk.CTkLabel(
+            vol_bar, text="80%", width=36, anchor="e", text_color="#86868B"
+        )
+        self.preview_volume_label.pack(side="left", padx=(4, 0))
+        self._sync_preview_volume_ui()
+
         self.input_var.trace_add("write", self._queue_preview_load)
         # Programmatic restores (startup pending input) must not trigger a
         # network/browser preview load; wait for real user interaction.
@@ -1418,12 +1621,25 @@ class AutoSubGUI:
         font = getattr(self, "_preview_status_font", None)
         if font is not None:
             return font
-        try:
-            path = "/System/Library/Fonts/PingFang.ttc"
-            if not os.path.exists(path):
-                path = "C:/Windows/Fonts/msyh.ttc"
-            font = ImageFont.truetype(path, 14)
-        except Exception:
+        candidates = [
+            self._font_file_path("PingFang SC"),
+            self._font_file_path("Hiragino Sans GB"),
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "C:/Windows/Fonts/msyh.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ]
+        for path in candidates:
+            if not path or not os.path.exists(path):
+                continue
+            try:
+                font = ImageFont.truetype(path, 13)
+                break
+            except Exception:
+                continue
+        if font is None:
             font = ImageFont.load_default()
         self._preview_status_font = font
         return font
@@ -1432,22 +1648,28 @@ class AutoSubGUI:
         """Composite the play/pause disc and status text onto the frame."""
         size = (VIDEO_PREVIEW_WIDTH, int(self.preview_view_height))
         base = self._preview_base_image
+        has_video = bool(
+            base is not None
+            or getattr(self, "_preview_raw_image", None) is not None
+            or self.preview_source
+        )
         if base is None or base.size != size:
             base = Image.new("RGB", size, (20, 22, 28))
         frame = base.convert("RGBA")
         overlay = Image.new("RGBA", frame.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
-        cx, cy = frame.width // 2, frame.height // 2
-        draw.ellipse([cx - 25, cy - 24, cx + 31, cy + 32], fill=(0, 0, 0, 110))
-        draw.ellipse([cx - 28, cy - 28, cx + 28, cy + 28], fill=(142, 142, 147, 255))
-        if self.preview_playing:
-            draw.rectangle([cx - 9, cy - 11, cx - 3, cy + 11], fill=(255, 255, 255, 255))
-            draw.rectangle([cx + 3, cy - 11, cx + 9, cy + 11], fill=(255, 255, 255, 255))
-        else:
-            draw.polygon(
-                [(cx - 8, cy - 12), (cx - 8, cy + 12), (cx + 14, cy)],
-                fill=(255, 255, 255, 255),
-            )
+        if has_video:
+            cx, cy = frame.width // 2, frame.height // 2
+            draw.ellipse([cx - 25, cy - 24, cx + 31, cy + 32], fill=(0, 0, 0, 110))
+            draw.ellipse([cx - 28, cy - 28, cx + 28, cy + 28], fill=(142, 142, 147, 255))
+            if self.preview_playing:
+                draw.rectangle([cx - 9, cy - 11, cx - 3, cy + 11], fill=(255, 255, 255, 255))
+                draw.rectangle([cx + 3, cy - 11, cx + 9, cy + 11], fill=(255, 255, 255, 255))
+            else:
+                draw.polygon(
+                    [(cx - 8, cy - 12), (cx - 8, cy + 12), (cx + 14, cy)],
+                    fill=(255, 255, 255, 255),
+                )
         status = self.preview_status_var.get()
         if status:
             draw.text(
@@ -1459,6 +1681,21 @@ class AutoSubGUI:
         )
         self.preview_image_label.configure(image=self.preview_photo, text="")
 
+    def _reset_preview_to_black(self):
+        self._stop_preview_player()
+        self.preview_generation += 1
+        self.preview_source = ""
+        self.preview_direct_url = None
+        self.preview_duration = 0.0
+        self._preview_base_image = None
+        self._preview_raw_image = None
+        self._preview_frame_busy = False
+        self.video_range.set_duration(0.0)
+        self.preview_position_var.set("00:00:00")
+        self.preview_duration_var.set("00:00:00")
+        self.preview_status_var.set("")
+        self._refresh_preview_overlay()
+
     def _queue_preview_load(self, *_args):
         after_id = getattr(self, "_preview_load_after", None)
         if after_id is not None:
@@ -1466,14 +1703,40 @@ class AutoSubGUI:
                 self.root.after_cancel(after_id)
             except Exception:
                 pass
+            self._preview_load_after = None
+        if not self.input_var.get().strip():
+            self._reset_preview_to_black()
+            return
         self._preview_load_after = self.root.after(800, self._auto_load_preview)
+
+    def _load_startup_preview(self):
+        self._preview_load_after = None
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        value = self.input_var.get().strip()
+        if not value:
+            self._reset_preview_to_black()
+            return
+        if value != self.preview_source:
+            self.load_video_preview()
 
     def _auto_load_preview(self):
         self._preview_load_after = None
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
         if not getattr(self, "_input_interacted", False):
             return
         value = self.input_var.get().strip()
-        if not value or value == self.preview_source:
+        if not value:
+            self._reset_preview_to_black()
+            return
+        if value == self.preview_source:
             return
         self.load_video_preview()
 
@@ -1507,6 +1770,10 @@ class AutoSubGUI:
             "translation_enabled": True,
             "burn_enabled": True,
             "upload_enabled": True,
+            "ui_mode": "classic",
+            "studio_theme": "light",
+            "preview_volume": 80,
+            "preview_muted": False,
         }
 
         # Try loading from existing settings
@@ -1771,60 +2038,133 @@ class AutoSubGUI:
         self._button(key_btns, "保存密钥", self.save_api_key, width=100).pack(side="left")
         self._button(key_btns, "测试连接", self.test_connection, width=100).pack(side="left", padx=(6, 0))
 
-        ctk.CTkLabel(fm, text="转录模型").grid(row=2, column=0, sticky="e", pady=FIELD_ROW_PADY)
-        configured_model = str(self.settings.get("model", "large-v2"))
-        if self.settings.get("quick") and configured_model != "source-subs":
-            configured_model = "source-subs"
-        whisper_label = transcription_model_label(configured_model)
-        whisper_values = [
-            SOURCE_SUBTITLE_MODEL_LABEL,
-            "large-v3",
-            "large-v2",
-            "medium",
-            "small",
-        ]
-        # A persisted custom model (HF repo id or local path) stays selectable.
-        if whisper_label not in whisper_values:
-            whisper_values.append(whisper_label)
-        self.whisper_var = tk.StringVar(value=whisper_label)
-        whisper_wrap = ctk.CTkFrame(fm, fg_color="transparent")
-        whisper_wrap.grid(row=2, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fm, text="转录引擎").grid(row=2, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        self._init_asr_state()
+        asr_top = ctk.CTkFrame(fm, fg_color="transparent")
+        asr_top.grid(row=2, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        self.classic_asr_cat_var = tk.StringVar(
+            value=ASR_CATEGORY_LABELS.get(self.asr_category_var.get(), "本地模型")
+        )
+        self.classic_asr_seg = ctk.CTkSegmentedButton(
+            asr_top,
+            values=list(ASR_CATEGORY_LABELS.values()),
+            variable=self.classic_asr_cat_var,
+            command=self._on_classic_asr_seg_select,
+            height=30,
+        )
+        self.classic_asr_seg.pack(side="left")
+
+        self.multilang_var = tk.BooleanVar(value=bool(self.settings.get("multilang", False)))
+        self.classic_multilang_cb = self._checkbox(
+            fm, "多语言检测（混合语言视频自动分段检测）", self.multilang_var
+        )
+        self.classic_multilang_cb.grid(
+            row=2, column=3, columnspan=2, sticky="w", padx=(16, 0), pady=FIELD_ROW_PADY
+        )
+
+        # Category-specific ASR sub-panel row
+        self.classic_asr_detail = ctk.CTkFrame(fm, fg_color="transparent")
+        self.classic_asr_detail.grid(row=3, column=1, columnspan=4, sticky="ew", padx=(6, 0), pady=(0, FIELD_ROW_PADY))
+
+        self.classic_asr_panels = {}
+        # 1) Local Faster-Whisper / MLX / Custom
+        pnl_local = ctk.CTkFrame(self.classic_asr_detail, fg_color="transparent")
         self.whisper_combo = self._combo(
-            whisper_wrap,
-            variable=self.whisper_var,
-            values=whisper_values,
-            width=150,
+            pnl_local,
+            variable=self.local_asr_model_var,
+            values=self._local_model_choices(),
+            width=260,
         )
         self.whisper_combo.pack(side="left")
         self._button(
-            whisper_wrap, "本地", self._browse_transcription_model, width=64
+            pnl_local, "添加模型...", self._open_add_local_model_dialog, width=88
         ).pack(side="left", padx=(6, 0))
-        self.multilang_var = tk.BooleanVar(value=bool(self.settings.get("multilang", False)))
-        self._checkbox(fm, "多语言检测（混合语言视频自动分段检测）", self.multilang_var).grid(
-            row=2, column=2, columnspan=3, sticky="w", padx=(24, 0), pady=FIELD_ROW_PADY
+        self.classic_remove_model_btn = self._button(
+            pnl_local, "移除", self._remove_custom_local_model, width=54
         )
+        self.classic_remove_model_btn.pack(side="left", padx=(6, 0))
+        self.local_asr_status_label = ctk.CTkLabel(
+            pnl_local, text="", text_color="#86868B"
+        )
+        self.local_asr_status_label.pack(side="left", padx=(10, 0))
+        self.classic_asr_panels["local"] = pnl_local
 
-        ctk.CTkLabel(fm, text="翻译策略").grid(row=3, column=0, sticky="e", pady=FIELD_ROW_PADY)
-        self._choice_combo(fm, "trans_mode", ["balanced", "paraphrase"], width=150).grid(row=3, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
-        ctk.CTkLabel(fm, text="内容语气").grid(row=3, column=2, sticky="e", pady=FIELD_ROW_PADY)
-        self._choice_combo(fm, "style", ["auto", "casual", "formal", "edgy"], width=FORM_CONTROL_WIDTH).grid(row=3, column=3, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        # 2) Cloud ASR
+        pnl_cloud = ctk.CTkFrame(self.classic_asr_detail, fg_color="transparent")
+        self.cloud_asr_combo = self._combo(
+            pnl_cloud,
+            variable=self.cloud_asr_model_var,
+            values=list(CLOUD_TRANSCRIPTION_MODEL_CHOICES),
+            width=210,
+            state="normal",
+        )
+        self.cloud_asr_combo.pack(side="left")
+        ctk.CTkLabel(pnl_cloud, text="Base URL").pack(side="left", padx=(10, 4))
+        self._text_entry(
+            pnl_cloud, self.asr_api_base_var, width=170, placeholder_text="默认 OpenAI /v1"
+        ).pack(side="left")
+        ctk.CTkLabel(pnl_cloud, text="Key").pack(side="left", padx=(8, 4))
+        self._text_entry(
+            pnl_cloud, self.asr_api_key_var, width=140, show="*", placeholder_text="留空复用 OpenAI Key"
+        ).pack(side="left")
+        self._button(
+            pnl_cloud, "保存", self._save_asr_api_key, width=56
+        ).pack(side="left", padx=(6, 0))
+        self.classic_asr_panels["cloud"] = pnl_cloud
+
+        # 3) Source Subtitles
+        pnl_source = ctk.CTkFrame(self.classic_asr_detail, fg_color="transparent")
+        ctk.CTkLabel(pnl_source, text="回退模型").pack(side="left")
+        self.source_fallback_combo = self._combo(
+            pnl_source,
+            variable=self.source_fallback_model_var,
+            values=self._local_model_choices(),
+            width=220,
+        )
+        self.source_fallback_combo.pack(side="left", padx=(6, 10))
+        ctk.CTkLabel(
+            pnl_source,
+            text="优先拉取 YouTube/X 自带字幕并用 LLM 纠错，无字幕时自动回退本地模型",
+            text_color="#86868B",
+        ).pack(side="left")
+        self.classic_asr_panels["source"] = pnl_source
+
+        # 4) Local Subtitle File
+        pnl_srt = ctk.CTkFrame(self.classic_asr_detail, fg_color="transparent")
+        self._text_entry(
+            pnl_srt, self.local_subtitle_var, width=360, placeholder_text="选择 .srt / .vtt 字幕文件"
+        ).pack(side="left", fill="x", expand=True)
+        self._button(
+            pnl_srt, "浏览...", self._browse_local_subtitle, width=68
+        ).pack(side="left", padx=(6, 8))
+        ctk.CTkLabel(
+            pnl_srt, text="自动校验语言与布局，已翻译直接裁剪/烧制，未翻译则翻译后烧制", text_color="#86868B"
+        ).pack(side="left")
+        self.classic_asr_panels["local_srt"] = pnl_srt
+
+        self._render_classic_asr_category()
+
+        ctk.CTkLabel(fm, text="翻译策略").grid(row=4, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        self._choice_combo(fm, "trans_mode", ["balanced", "paraphrase"], width=150).grid(row=4, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        ctk.CTkLabel(fm, text="内容语气").grid(row=4, column=2, sticky="e", pady=FIELD_ROW_PADY)
+        self._choice_combo(fm, "style", ["auto", "casual", "formal", "edgy"], width=FORM_CONTROL_WIDTH).grid(row=4, column=3, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
         notes_wrap = ctk.CTkFrame(fm, fg_color="transparent")
-        notes_wrap.grid(row=3, column=4, sticky="e", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
+        notes_wrap.grid(row=4, column=4, sticky="e", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
         ctk.CTkLabel(notes_wrap, text="术语注释").pack(side="left", padx=(0, 6))
         self._choice_combo(notes_wrap, "notes_level", NOTES_LEVELS, width=150).pack(side="left")
 
         # Custom OpenAI-compatible endpoint fields, visible only for 自定义.
         self.custom_base_label = ctk.CTkLabel(fm, text="API Base")
-        self.custom_base_label.grid(row=4, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        self.custom_base_label.grid(row=5, column=0, sticky="e", pady=FIELD_ROW_PADY)
         self.custom_base_url_var = tk.StringVar(
             value=str(self.settings.get("custom_base_url", "")).strip()
         )
         self.custom_base_wrap = self._text_entry(fm, self.custom_base_url_var, width=320)
-        self.custom_base_wrap.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
+        self.custom_base_wrap.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
         self.custom_base_hint = ctk.CTkLabel(
             fm, text="OpenAI 兼容 /v1", text_color="#86868B"
         )
-        self.custom_base_hint.grid(row=4, column=4, sticky="w", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
+        self.custom_base_hint.grid(row=5, column=4, sticky="w", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
         self.custom_base_url_var.trace_add("write", lambda *_a: self._sync_custom_env())
         self._sync_custom_vendor_visibility()
 
@@ -2301,7 +2641,17 @@ class AutoSubGUI:
             pady=5,
             font=(self.ui_font[0], 10, "bold"),
         )
-        self.header_status.pack(side="right", padx=20)
+        self.header_status.pack(side="right", padx=(0, 20))
+
+        self.ui_mode_btn = self._button(
+            self.header,
+            "切换新版",
+            lambda: self._switch_ui_mode("studio"),
+            width=88,
+            height=28,
+            font=(self.ui_font[0], 11, "bold"),
+        )
+        self.ui_mode_btn.pack(side="right", padx=(0, 10))
 
     def _build_footer(self):
         left = ctk.CTkFrame(self.footer, fg_color="transparent")
@@ -3049,17 +3399,19 @@ class AutoSubGUI:
         canvas = getattr(self, "style_preview_canvas", None)
         if canvas is None or not canvas.winfo_exists():
             return
-        plan = subtitle_preview_plan(PREVIEW_WIDTH, PREVIEW_HEIGHT, self._style_preview_options())
+        pw = getattr(self, "style_preview_width", PREVIEW_WIDTH)
+        ph = getattr(self, "style_preview_height", PREVIEW_HEIGHT)
+        plan = subtitle_preview_plan(pw, ph, self._style_preview_options())
         canvas.delete("all")
         self._draw_preview_backdrop(canvas, plan)
         if plan is None:
             canvas.create_text(
-                PREVIEW_WIDTH / 2, PREVIEW_HEIGHT / 2,
+                pw / 2, ph / 2,
                 text="预览不可用", fill="#8E8E93", font=self.ui_font,
             )
             return
 
-        scale = PREVIEW_HEIGHT / 1080.0
+        scale = ph / 1080.0
         photos = []
         entries = list(plan["lines"])
         if plan.get("note"):
@@ -3160,6 +3512,8 @@ class AutoSubGUI:
 
     def _draw_preview_backdrop(self, canvas, plan):
         """Paint an interview frame, compositing the subtitle box with real alpha."""
+        pw = getattr(self, "style_preview_width", PREVIEW_WIDTH)
+        ph = getattr(self, "style_preview_height", PREVIEW_HEIGHT)
         base = self._preview_backdrop_image(self.preview_backdrop_var.get())
         if base is None:
             steps = 24
@@ -3167,16 +3521,16 @@ class AutoSubGUI:
                 color = mix_colors(
                     PREVIEW_BACKDROP_TOP, PREVIEW_BACKDROP_BOTTOM, index / (steps - 1)
                 )
-                top = PREVIEW_HEIGHT * index // steps
-                bottom = PREVIEW_HEIGHT * (index + 1) // steps + 1
+                top = ph * index // steps
+                bottom = ph * (index + 1) // steps + 1
                 canvas.create_rectangle(
-                    0, top, PREVIEW_WIDTH, bottom, width=0, fill=rgb_to_hex(color)
+                    0, top, pw, bottom, width=0, fill=rgb_to_hex(color)
                 )
             for rect, color, opacity in self._preview_boxes(plan):
                 left, top, right, bottom = rect
                 backdrop = mix_colors(
                     PREVIEW_BACKDROP_TOP, PREVIEW_BACKDROP_BOTTOM,
-                    ((top + bottom) / 2.0) / PREVIEW_HEIGHT,
+                    ((top + bottom) / 2.0) / ph,
                 )
                 canvas.create_rectangle(
                     left, top, right, bottom, width=0,
@@ -3244,20 +3598,23 @@ class AutoSubGUI:
         return borders
 
     def _preview_backdrop_image(self, mode):
+        pw = getattr(self, "style_preview_width", PREVIEW_WIDTH)
+        ph = getattr(self, "style_preview_height", PREVIEW_HEIGHT)
+        key = (mode, pw, ph)
         cache = getattr(self, "_preview_backdrop_cache", None)
         if cache is None:
             cache = self._preview_backdrop_cache = {}
-        if mode not in cache:
+        if key not in cache:
             path = os.path.join(
                 CURRENT_DIR, PREVIEW_BACKDROPS.get(mode, PREVIEW_BACKDROPS["dark"])
             )
             try:
-                cache[mode] = Image.open(path).convert("RGB").resize(
-                    (PREVIEW_WIDTH, PREVIEW_HEIGHT), Image.LANCZOS
+                cache[key] = Image.open(path).convert("RGB").resize(
+                    (pw, ph), Image.LANCZOS
                 )
             except Exception:
-                cache[mode] = None
-        return cache[mode]
+                cache[key] = None
+        return cache[key]
 
     def _on_preview_backdrop_change(self, label):
         mode = next(
@@ -3317,6 +3674,17 @@ class AutoSubGUI:
         if startup_input != self.input_var.get():
             self.input_var.set(startup_input)
         self._persist_input_value(startup_input)
+        after_id = getattr(self, "_preview_load_after", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._preview_load_after = None
+        if startup_input:
+            self._preview_load_after = self.root.after(200, self._load_startup_preview)
+        else:
+            self._reset_preview_to_black()
 
     def _update_input_after_run(self, input_video):
         """Clear a finished task, or retain it for the next upload-only retry."""
@@ -3583,6 +3951,7 @@ class AutoSubGUI:
             return
         record = self.task_history[index]
         value = record["source"] or record["workdir"]
+        self._input_interacted = True
         self.input_var.set(value)
         self._persist_input_value(value)
         self.notebook.select(self.tab1)
@@ -3595,10 +3964,363 @@ class AutoSubGUI:
             self._queue_preview_load()
 
     def _browse_transcription_model(self):
-        """Pick a local faster-whisper model directory as the custom model."""
-        path = filedialog.askdirectory(title="选择本地 faster-whisper 模型目录")
+        """Pick a local faster-whisper / MLX model directory as a custom model."""
+        path = filedialog.askdirectory(title="选择本地 Whisper / MLX 模型目录")
         if path:
+            self._add_custom_local_model(path)
             self.whisper_var.set(path)
+
+    def _init_asr_state(self):
+        if getattr(self, "_asr_state_initialized", False):
+            return
+        self._asr_state_initialized = True
+        self._syncing_asr_vars = False
+
+        configured_model = str(self.settings.get("model", "large-v2") or "large-v2").strip()
+        if self.settings.get("quick") and configured_model != "source-subs":
+            configured_model = "source-subs"
+
+        saved_custom = self.settings.get("custom_transcription_models") or []
+        self.custom_transcription_models = []
+        for item in saved_custom:
+            val = str(item or "").strip()
+            if val and val not in self.custom_transcription_models:
+                self.custom_transcription_models.append(val)
+
+        self.cached_local_models = discover_cached_local_models()
+        self.local_subtitle_var = tk.StringVar(
+            value=str(self.settings.get("local_subtitle_path", "")).strip()
+        )
+        self.asr_api_base_var = tk.StringVar(
+            value=str(self.settings.get("asr_api_base", "")).strip()
+        )
+        self.asr_api_key_var = tk.StringVar(
+            value=self.load_api_key("ASR", env_key="ASR_API_KEY")
+        )
+
+        saved_cat = self.settings.get("asr_category")
+        init_cat = infer_asr_category(
+            configured_model, saved_cat, self.local_subtitle_var.get()
+        )
+        self.asr_category_var = tk.StringVar(value=init_cat)
+
+        fallback_raw = str(self.settings.get("source_fallback_model", "large-v2") or "large-v2").strip()
+        self.source_fallback_model_var = tk.StringVar(
+            value=transcription_model_label(fallback_raw)
+        )
+
+        cloud_raw = str(self.settings.get("cloud_asr_model", "") or "").strip()
+        if not cloud_raw and transcription_model_value(configured_model).lower().startswith("openai:"):
+            cloud_raw = configured_model
+        cloud_lbl = transcription_model_label(cloud_raw or "openai:whisper-1")
+        if not cloud_lbl:
+            cloud_lbl = "云端 OpenAI whisper-1"
+        self.cloud_asr_model_var = tk.StringVar(value=cloud_lbl)
+
+        local_raw = str(self.settings.get("local_asr_model", "") or "").strip()
+        if not local_raw and infer_asr_category(configured_model) == "local":
+            local_raw = configured_model
+        local_lbl = transcription_model_label(local_raw or "large-v2")
+        if local_lbl and local_lbl not in LOCAL_TRANSCRIPTION_MODEL_CHOICES:
+            if local_lbl not in self.custom_transcription_models:
+                self.custom_transcription_models.append(local_lbl)
+        self.local_asr_model_var = tk.StringVar(value=local_lbl or "large-v2")
+
+        self.whisper_var = tk.StringVar(value=transcription_model_label(configured_model))
+        self._sync_effective_whisper_var()
+
+        self.asr_category_var.trace_add("write", self._on_structured_asr_change)
+        self.local_asr_model_var.trace_add("write", self._on_structured_asr_change)
+        self.cloud_asr_model_var.trace_add("write", self._on_structured_asr_change)
+        self.source_fallback_model_var.trace_add("write", self._on_structured_asr_change)
+        self.local_subtitle_var.trace_add("write", self._on_structured_asr_change)
+        self.asr_api_base_var.trace_add("write", lambda *_a: self._sync_asr_env())
+        self.asr_api_key_var.trace_add("write", lambda *_a: self._refresh_asr_status_labels())
+        self.whisper_var.trace_add("write", self._on_legacy_whisper_write)
+
+    def _local_model_choices(self):
+        choices = list(LOCAL_TRANSCRIPTION_MODEL_CHOICES)
+        for item in getattr(self, "custom_transcription_models", []):
+            lbl = transcription_model_label(item)
+            if lbl and lbl not in choices:
+                choices.append(lbl)
+        cur = getattr(self, "local_asr_model_var", None)
+        cur_val = cur.get().strip() if cur else ""
+        if cur_val and cur_val not in choices:
+            choices.append(cur_val)
+        return choices
+
+    def _sync_effective_whisper_var(self):
+        if getattr(self, "_syncing_asr_vars", False):
+            return
+        self._syncing_asr_vars = True
+        try:
+            cat = self.asr_category_var.get()
+            if cat == "cloud":
+                eff = transcription_model_label(
+                    format_cloud_model_value(self.cloud_asr_model_var.get())
+                )
+            elif cat == "source":
+                eff = SOURCE_SUBTITLE_MODEL_LABEL
+            else:
+                eff = self.local_asr_model_var.get().strip() or "large-v2"
+            if self.whisper_var.get() != eff:
+                self.whisper_var.set(eff)
+        finally:
+            self._syncing_asr_vars = False
+
+    def _on_structured_asr_change(self, *_args):
+        self._sync_effective_whisper_var()
+        self._refresh_asr_status_labels()
+        if hasattr(self, "classic_asr_cat_var"):
+            target_lbl = ASR_CATEGORY_LABELS.get(self.asr_category_var.get(), "本地模型")
+            if self.classic_asr_cat_var.get() != target_lbl:
+                self.classic_asr_cat_var.set(target_lbl)
+            self._render_classic_asr_category()
+
+    def _on_legacy_whisper_write(self, *_args):
+        if getattr(self, "_syncing_asr_vars", False):
+            return
+        self._syncing_asr_vars = True
+        try:
+            raw = self.whisper_var.get().strip()
+            cat = infer_asr_category(raw)
+            if cat == "cloud":
+                self.asr_category_var.set("cloud")
+                self.cloud_asr_model_var.set(transcription_model_label(raw))
+            elif cat == "source":
+                self.asr_category_var.set("source")
+            else:
+                self.asr_category_var.set("local")
+                lbl = transcription_model_label(raw) or "large-v2"
+                if lbl not in LOCAL_TRANSCRIPTION_MODEL_CHOICES and lbl not in self.custom_transcription_models:
+                    self.custom_transcription_models.append(lbl)
+                    self._refresh_local_model_combos()
+                self.local_asr_model_var.set(lbl)
+        finally:
+            self._syncing_asr_vars = False
+        self._refresh_asr_status_labels()
+
+    def _local_model_status_text(self, label_or_val):
+        canon = transcription_model_value(str(label_or_val or "").strip()).strip()
+        lower = canon.lower()
+        is_mlx = lower.startswith("mlx:") or lower.startswith("mlx-community/") or (
+            os.path.isdir(canon)
+            and os.path.exists(os.path.join(canon, "config.json"))
+            and not os.path.exists(os.path.join(canon, "model.bin"))
+        )
+        engine_label = "MLX Apple Silicon" if is_mlx else "Faster-Whisper"
+        cached = (
+            canon in getattr(self, "cached_local_models", set())
+            or os.path.isdir(canon)
+        )
+        cache_state = "已缓存于本机" if cached else "首次运行自动下载"
+        return f"{cache_state} · {engine_label}"
+
+    def _cloud_asr_key_status_text(self):
+        key = self.asr_api_key_var.get().strip() if hasattr(self, "asr_api_key_var") else ""
+        if key:
+            return "已配置独立 ASR API Key"
+        openai_key = self.load_api_key("OpenAI", env_key="OPENAI_API_KEY")
+        if openai_key:
+            return "留空：将自动复用已保存的 OpenAI API Key"
+        return "未配置 API Key，请在此填写或先配置 OpenAI API Key"
+
+    def _refresh_asr_status_labels(self):
+        if hasattr(self, "local_asr_status_label"):
+            try:
+                self.local_asr_status_label.configure(
+                    text=self._local_model_status_text(self.local_asr_model_var.get())
+                )
+            except Exception:
+                pass
+        if hasattr(self, "cloud_asr_status_label"):
+            try:
+                self.cloud_asr_status_label.configure(
+                    text=self._cloud_asr_key_status_text()
+                )
+            except Exception:
+                pass
+        cur_local = self.local_asr_model_var.get().strip()
+        is_custom = cur_local in getattr(self, "custom_transcription_models", [])
+        for btn_name in ("classic_remove_model_btn", "studio_remove_model_btn"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                try:
+                    btn.configure(state="normal" if is_custom else "disabled")
+                except Exception:
+                    pass
+
+    def _refresh_local_model_combos(self):
+        values = self._local_model_choices()
+        for combo_name in ("whisper_combo", "source_fallback_combo"):
+            combo = getattr(self, combo_name, None)
+            if combo is not None:
+                try:
+                    combo.configure(values=values)
+                except Exception:
+                    pass
+
+    def _add_custom_local_model(self, raw_spec, engine_hint="auto"):
+        spec = str(raw_spec or "").strip()
+        if not spec:
+            return False
+        if (
+            engine_hint == "mlx"
+            and not spec.lower().startswith(("mlx:", "mlx-community/"))
+            and not os.path.isdir(spec)
+        ):
+            spec = f"mlx:{spec}"
+        lbl = transcription_model_label(spec)
+        if lbl not in LOCAL_TRANSCRIPTION_MODEL_CHOICES and lbl not in self.custom_transcription_models:
+            self.custom_transcription_models.append(lbl)
+        self.cached_local_models = discover_cached_local_models()
+        self._refresh_local_model_combos()
+        self.asr_category_var.set("local")
+        self.local_asr_model_var.set(lbl)
+        self._refresh_asr_status_labels()
+        return True
+
+    def _remove_custom_local_model(self):
+        cur = self.local_asr_model_var.get().strip()
+        if cur in self.custom_transcription_models:
+            self.custom_transcription_models.remove(cur)
+            self._refresh_local_model_combos()
+            self.local_asr_model_var.set("large-v2")
+            self._refresh_asr_status_labels()
+            return True
+        return False
+
+    def _open_add_local_model_dialog(self):
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("添加本地模型")
+        dlg.geometry("460x240")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        wrap = ctk.CTkFrame(dlg, fg_color="transparent")
+        wrap.pack(fill="both", expand=True, padx=18, pady=16)
+
+        ctk.CTkLabel(wrap, text="模型目录路径 或 HuggingFace 模型 ID：").pack(anchor="w")
+        path_var = tk.StringVar()
+        row = ctk.CTkFrame(wrap, fg_color="transparent")
+        row.pack(fill="x", pady=(6, 10))
+        entry = self._text_entry(
+            row, path_var, width=320, placeholder_text="例如 mlx-community/whisper-small-mlx 或本地目录"
+        )
+        entry.pack(side="left", fill="x", expand=True)
+
+        def _pick_dir():
+            picked = filedialog.askdirectory(
+                parent=dlg, title="选择本地 CTranslate2 / MLX 模型目录"
+            )
+            if picked:
+                path_var.set(picked)
+
+        self._button(row, "浏览目录...", _pick_dir, width=92).pack(side="left", padx=(8, 0))
+
+        ctk.CTkLabel(wrap, text="推理后端：").pack(anchor="w")
+        engine_var = tk.StringVar(value="自动识别 / Faster-Whisper")
+        engine_combo = self._combo(
+            wrap,
+            variable=engine_var,
+            values=["自动识别 / Faster-Whisper", "MLX (Apple Silicon)"],
+            width=260,
+        )
+        engine_combo.pack(anchor="w", pady=(6, 12))
+
+        btns = ctk.CTkFrame(wrap, fg_color="transparent")
+        btns.pack(fill="x", side="bottom")
+
+        def _confirm():
+            val = path_var.get().strip()
+            if not val:
+                messagebox.showwarning("提示", "请先输入模型 ID 或选择本地模型目录", parent=dlg)
+                return
+            hint = "mlx" if "MLX" in engine_var.get() else "auto"
+            self._add_custom_local_model(val, engine_hint=hint)
+            dlg.destroy()
+
+        self._button(btns, "取消", dlg.destroy, width=80).pack(side="right")
+        self._button(btns, "添加", _confirm, width=90).pack(side="right", padx=(0, 8))
+
+    def _browse_local_subtitle(self):
+        picked = filedialog.askopenfilename(
+            title="选择本地字幕文件",
+            filetypes=[("字幕文件", "*.srt *.vtt"), ("所有文件", "*.*")],
+        )
+        if picked:
+            self.asr_category_var.set("local_srt")
+            self.local_subtitle_var.set(picked)
+
+    def _save_asr_api_key(self):
+        new_val = self.asr_api_key_var.get().strip() if hasattr(self, "asr_api_key_var") else ""
+        if not new_val:
+            messagebox.showwarning("警告", "请输入有效的云端 ASR API Key")
+            return
+        if re.match(r"^\*+$", new_val):
+            messagebox.showinfo("信息", "ASR API Key 未改变，无需保存")
+            return
+        env_path = self.get_project_env_path()
+        try:
+            content = ""
+            if os.path.exists(env_path):
+                with open(env_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+            regex = re.compile(r"^ASR_API_KEY=.*", re.M)
+            if regex.search(content):
+                new_content = regex.sub(f"ASR_API_KEY={new_val}", content)
+            else:
+                prefix = "\n" if content and not content.endswith("\n") else ""
+                new_content = content + f"{prefix}ASR_API_KEY={new_val}"
+            os.makedirs(os.path.dirname(env_path), exist_ok=True)
+            with open(env_path, "w", encoding="utf-8") as f:
+                f.write(new_content.strip() + "\n")
+            os.environ["ASR_API_KEY"] = new_val
+            self._refresh_asr_status_labels()
+            messagebox.showinfo("成功", "云端 ASR API Key 已保存至统一 .env 文件")
+        except Exception as e:
+            messagebox.showerror("错误", f"保存 ASR API Key 失败: {e}")
+
+    def _sync_asr_env(self):
+        base_val = self.asr_api_base_var.get().strip() if hasattr(self, "asr_api_base_var") else ""
+        if base_val:
+            os.environ["ASR_API_BASE"] = base_val
+        else:
+            os.environ.pop("ASR_API_BASE", None)
+        key_val = self.asr_api_key_var.get().strip() if hasattr(self, "asr_api_key_var") else ""
+        if key_val and not re.match(r"^\*+$", key_val):
+            os.environ["ASR_API_KEY"] = key_val
+        elif not os.environ.get("ASR_API_KEY") and not os.environ.get("OPENAI_API_KEY"):
+            fallback_openai = self.load_api_key("OpenAI", env_key="OPENAI_API_KEY")
+            if fallback_openai:
+                os.environ["OPENAI_API_KEY"] = fallback_openai
+
+    def _on_classic_asr_seg_select(self, label):
+        cat = ASR_LABEL_TO_CATEGORY.get(label, "local")
+        if self.asr_category_var.get() != cat:
+            self.asr_category_var.set(cat)
+        self._render_classic_asr_category()
+
+    def _render_classic_asr_category(self):
+        if not hasattr(self, "classic_asr_panels"):
+            return
+        cat = self.asr_category_var.get()
+        for key, panel in self.classic_asr_panels.items():
+            if key == cat:
+                if panel.winfo_manager() != "pack":
+                    panel.pack(fill="x", expand=True)
+            elif panel.winfo_manager() == "pack":
+                panel.pack_forget()
+        if hasattr(self, "classic_multilang_cb"):
+            if cat in ("local", "source"):
+                if self.classic_multilang_cb.winfo_manager() != "grid":
+                    self.classic_multilang_cb.grid(
+                        row=2, column=3, columnspan=2, sticky="w", padx=(16, 0), pady=FIELD_ROW_PADY
+                    )
+            elif self.classic_multilang_cb.winfo_manager() == "grid":
+                self.classic_multilang_cb.grid_remove()
+        self._refresh_asr_status_labels()
 
     def _download_time_args(self):
         """Return the persisted start/end values as autosub.py CLI flags."""
@@ -3727,6 +4449,7 @@ class AutoSubGUI:
             self.log(f"⚠️ 视频播放失败: {exc}")
             return
         self._player_proc = proc
+        self._audio_launch(self.preview_direct_url or self.preview_source, position)
         self._player_frames = deque()
         self._player_displayed = 0
         self._player_current = None
@@ -3815,8 +4538,112 @@ class AutoSubGUI:
         self._set_play_state(False)
         self.preview_status_var.set("")
 
+    def _current_preview_playback_position(self):
+        if self.preview_playing and self.preview_duration > 0:
+            elapsed = max(0.0, time.monotonic() - self.preview_play_started)
+            return min(max(0.0, self.preview_duration - 0.05), self.preview_play_base + elapsed)
+        return max(0.0, float(self.video_range.position))
+
+    def _sync_preview_volume_ui(self):
+        muted = bool(self.preview_muted_var.get())
+        try:
+            vol = max(0.0, min(100.0, float(self.preview_volume_var.get())))
+        except (TypeError, ValueError):
+            vol = 80.0
+        eff_muted = muted or vol <= 0.5
+        btn = getattr(self, "preview_mute_btn", None)
+        if btn is not None:
+            btn.configure(text="静音" if eff_muted else "声音")
+        lbl = getattr(self, "preview_volume_label", None)
+        if lbl is not None:
+            lbl.configure(text="0%" if muted else f"{int(round(vol))}%")
+
+    def _toggle_preview_mute(self):
+        self.preview_muted_var.set(not bool(self.preview_muted_var.get()))
+        self._sync_preview_volume_ui()
+        if self.preview_playing:
+            self._restart_audio_at_current()
+
+    def _on_preview_volume_change(self, value):
+        try:
+            vol = max(0.0, min(100.0, float(value)))
+        except (TypeError, ValueError):
+            vol = 80.0
+        if abs(float(self.preview_volume_var.get()) - vol) > 0.01:
+            self.preview_volume_var.set(vol)
+        if vol > 0.5 and self.preview_muted_var.get():
+            self.preview_muted_var.set(False)
+        self._sync_preview_volume_ui()
+        if self.preview_playing:
+            after_id = getattr(self, "_audio_restart_after", None)
+            if after_id is not None:
+                try:
+                    self.root.after_cancel(after_id)
+                except Exception:
+                    pass
+            self._audio_restart_after = self.root.after(150, self._restart_audio_at_current)
+
+    def _restart_audio_at_current(self):
+        self._audio_restart_after = None
+        self._audio_kill()
+        if not self.preview_playing:
+            return
+        source = self.preview_direct_url or self.preview_source
+        self._audio_launch(source, self._current_preview_playback_position())
+
+    def _audio_launch(self, source, position):
+        """Play audio via macOS CoreAudio (FFmpeg audiotoolbox) alongside MJPEG frames."""
+        muted = bool(self.preview_muted_var.get())
+        try:
+            vol = max(0.0, min(100.0, float(self.preview_volume_var.get())))
+        except (TypeError, ValueError):
+            vol = 80.0
+        if sys.platform != "darwin" or not source or muted or vol <= 0.5:
+            self._audio_kill()
+            return
+        cmd = [
+            FFMPEG_EXE,
+            "-hide_banner",
+            "-loglevel", "error",
+            "-ss", f"{position:.3f}",
+            "-i", source,
+            "-vn",
+            "-af", f"volume={vol / 100.0:.3f}",
+            "-ac", "2",
+            "-ar", "44100",
+            "-f", "audiotoolbox",
+            "-",
+        ]
+        try:
+            self._audio_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:
+            self._audio_proc = None
+
+    def _audio_kill(self):
+        after_id = getattr(self, "_audio_restart_after", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._audio_restart_after = None
+        proc = getattr(self, "_audio_proc", None)
+        self._audio_proc = None
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
     def _player_kill(self):
-        proc = self._player_proc
+        self._audio_kill()
+        proc = getattr(self, "_player_proc", None)
         self._player_proc = None
         if proc is not None:
             try:
@@ -4605,6 +5432,22 @@ class AutoSubGUI:
     def start_process(self):
         v = self.input_var.get().strip()
         if not v: return messagebox.showwarning("警告", "请输入视频 URL 或文件")
+
+        asr_cat = (
+            self.asr_category_var.get()
+            if hasattr(self, "asr_category_var")
+            else infer_asr_category(self.whisper_var.get())
+        )
+        local_sub_path = (
+            self.local_subtitle_var.get().strip()
+            if hasattr(self, "local_subtitle_var")
+            else ""
+        )
+        if asr_cat == "local_srt" and (
+            not local_sub_path or not os.path.isfile(local_sub_path)
+        ):
+            messagebox.showwarning("缺少本地字幕", "请先选择有效的本地 .srt 或 .vtt 字幕文件")
+            return
         
         self.notebook.set("日志")
 
@@ -4630,9 +5473,42 @@ class AutoSubGUI:
             py_exe = venv_py
         cmd = [py_exe, AUTOSUB_SCRIPT, v, "--headless"]
         self._sync_custom_env()
+        self._sync_asr_env()
+        asr_cat = (
+            self.asr_category_var.get()
+            if hasattr(self, "asr_category_var")
+            else infer_asr_category(self.whisper_var.get())
+        )
+        if asr_cat == "local_srt":
+            sub_path = self.local_subtitle_var.get().strip() if hasattr(self, "local_subtitle_var") else ""
+            if not sub_path or not os.path.isfile(sub_path):
+                messagebox.showwarning("缺少本地字幕", "请先选择有效的本地 .srt 或 .vtt 字幕文件")
+                self._set_run_state("idle")
+                return
+            effective_model = transcription_model_value(self.local_asr_model_var.get())
+            cmd.extend(["--model", effective_model, "--subtitle-file", sub_path])
+        elif asr_cat == "source":
+            fallback_val = (
+                transcription_model_value(self.source_fallback_model_var.get())
+                if hasattr(self, "source_fallback_model_var")
+                else "large-v2"
+            )
+            cmd.extend(["--model", "source-subs", "--fallback-model", fallback_val or "large-v2"])
+        elif asr_cat == "cloud":
+            cloud_val = (
+                format_cloud_model_value(self.cloud_asr_model_var.get())
+                if hasattr(self, "cloud_asr_model_var")
+                else transcription_model_value(self.whisper_var.get())
+            )
+            cmd.extend(["--model", cloud_val])
+        else:
+            local_val = (
+                transcription_model_value(self.local_asr_model_var.get())
+                if hasattr(self, "local_asr_model_var")
+                else transcription_model_value(self.whisper_var.get())
+            )
+            cmd.extend(["--model", local_val])
         cmd.extend([
-            "--model",
-            transcription_model_value(self.whisper_var.get()),
             "--llm-model",
             self.llm_model_var.get(),
         ])
@@ -5247,6 +6123,13 @@ class AutoSubGUI:
                 text_color="#FFFFFF", border_width=0,
             )
             self.stop_btn.configure(state="normal")
+        mode_btn = getattr(self, "ui_mode_btn", None)
+        if mode_btn is not None:
+            mode_btn.configure(state="normal" if state == "idle" else "disabled")
+        header_status = getattr(self, "header_status", None)
+        if header_status is not None:
+            status_map = {"idle": "空闲", "running": "运行中", "paused": "已暂停"}
+            header_status.configure(text=status_map.get(state, "空闲"))
 
     def _run_or_pause(self):
         if getattr(self, "_run_state", "idle") == "idle":
@@ -5708,7 +6591,7 @@ class AutoSubGUI:
             self._prune_finished_processes()
             self.root.after(0, lambda: self._set_run_state("idle"))
 
-    def save_settings(self):
+    def save_settings(self, silent=False):
         data = {
             "input": self.input_var.get(),
             "output_dir": self.output_dir_var.get(),
@@ -5719,6 +6602,39 @@ class AutoSubGUI:
             "llm_vendor": self.vendor_var.get(),
             "llm_model": self.llm_model_var.get(),
             "model": transcription_model_value(self.whisper_var.get()),
+            "asr_category": (
+                self.asr_category_var.get()
+                if hasattr(self, "asr_category_var")
+                else "local"
+            ),
+            "local_asr_model": transcription_model_value(
+                self.local_asr_model_var.get()
+                if hasattr(self, "local_asr_model_var")
+                else self.whisper_var.get()
+            ),
+            "cloud_asr_model": transcription_model_value(
+                self.cloud_asr_model_var.get()
+                if hasattr(self, "cloud_asr_model_var")
+                else "openai:whisper-1"
+            ),
+            "source_fallback_model": transcription_model_value(
+                self.source_fallback_model_var.get()
+                if hasattr(self, "source_fallback_model_var")
+                else "large-v2"
+            ),
+            "local_subtitle_path": (
+                self.local_subtitle_var.get().strip()
+                if hasattr(self, "local_subtitle_var")
+                else ""
+            ),
+            "asr_api_base": (
+                self.asr_api_base_var.get().strip()
+                if hasattr(self, "asr_api_base_var")
+                else ""
+            ),
+            "custom_transcription_models": list(
+                getattr(self, "custom_transcription_models", [])
+            ),
             "trans_mode": self._choice_value("trans_mode_var"),
             "quality": self._choice_value("quality_var"),
             "layout": self._choice_value("layout_var"),
@@ -5777,18 +6693,58 @@ class AutoSubGUI:
             "note_border_color": self._choice_value("note_border_color_var"),
             "wechat_collection": self._selected_wechat_collection() or "",
             "wechat_collections": [str(c) for c in self.settings.get("wechat_collections", [])],
-            "vendor_default_models": self.vendor_default_models
+            "vendor_default_models": self.vendor_default_models,
+            "ui_mode": normalize_ui_mode(
+                getattr(self, "ui_mode", self.settings.get("ui_mode", "classic"))
+            ),
+            "studio_theme": normalize_studio_theme(
+                getattr(self, "studio_theme", self.settings.get("studio_theme", "light"))
+            ),
+            "preview_volume": int(
+                round(max(0.0, min(100.0, float(self.preview_volume_var.get()))))
+            ),
+            "preview_muted": bool(self.preview_muted_var.get()),
         }
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=4, ensure_ascii=False)
-            messagebox.showinfo("成功", "当前配置已保存为默认设置。")
+            self.settings = data
+            if not silent:
+                messagebox.showinfo("成功", "当前配置已保存为默认设置。")
+            return True
         except Exception as e:
-            messagebox.showerror("错误", f"保存失败: {str(e)}")
+            if not silent:
+                messagebox.showerror("错误", f"保存失败: {str(e)}")
+            return False
+
+    def _switch_ui_mode(self, target_mode):
+        """Persist target UI mode and relaunch seamlessly when idle."""
+        if getattr(self, "_run_state", "idle") != "idle" or self._running_processes():
+            messagebox.showwarning("提示", "任务运行中，请先等待完成或中止后再切换界面模式。")
+            return False
+        self._stop_preview_player()
+        target = normalize_ui_mode(target_mode)
+        self.ui_mode = target
+        self.settings["ui_mode"] = target
+        if not self.save_settings(silent=True):
+            return False
+        self._relaunch_app()
+        return True
+
+    def _relaunch_app(self):
+        """Replace current process so the requested UI mode boots cleanly."""
+        clean_args = strip_ui_cli_args(sys.argv[1:])
+        script_path = os.path.abspath(__file__)
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        os.execv(sys.executable, [sys.executable, script_path, *clean_args])
 
 if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
+    _ui_mode = resolve_ui_mode(sys.argv[1:])
     root = tk.Tk()
     # Set app icon early (before any widgets) so Cmd+Tab switcher picks it up
     try:
@@ -5797,5 +6753,5 @@ if __name__ == "__main__":
         set_macos_app_icon(root, os.path.join(CURRENT_DIR, _icon_name))
     except Exception:
         pass
-    app = AutoSubGUI(root)
+    app = create_gui(root, ui_mode=_ui_mode)
     root.mainloop()

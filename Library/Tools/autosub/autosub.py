@@ -6584,12 +6584,15 @@ def transcribe_video(
     llm_model="glm-5.3",
     llm_provider=None,
     clip_start=0.0,
+    fallback_model=None,
 ):
     print(f"🎙️ Transcribing {os.path.basename(video_path)}...", flush=True)
     cmd = list(TRANSCRIBER_CMD) + [video_path, "--model", model, "--output", workdir, "--no-gui"]
     cmd.extend(["--llm-model", llm_model])
     if llm_provider:
         cmd.extend(["--llm-provider", llm_provider])
+    if fallback_model:
+        cmd.extend(["--fallback-model", str(fallback_model)])
     if clip_start > 0:
         cmd.extend(["--clip-start", str(clip_start)])
     if quick:
@@ -6663,6 +6666,341 @@ def create_language_copy(srt_path):
         except OSError:
             pass
     return copy_path
+
+
+def _format_srt_timestamp(seconds):
+    total_ms = max(0, int(round(float(seconds) * 1000)))
+    hours, rem = divmod(total_ms, 3600000)
+    minutes, rem = divmod(rem, 60000)
+    secs, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _parse_sub_timestamp(value):
+    match = re.match(r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*$", str(value or ""))
+    if not match:
+        return None
+    hours = int(match.group(1) or 0)
+    minutes = int(match.group(2))
+    secs = int(match.group(3))
+    ms_raw = match.group(4)
+    millis = int(ms_raw.ljust(3, "0")[:3])
+    return hours * 3600.0 + minutes * 60.0 + secs + millis / 1000.0
+
+
+def _clean_sub_line(line):
+    cleaned = re.sub(r"<[^>]+>", "", str(line or ""))
+    cleaned = re.sub(r"\{\\[^}]+\}", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _parse_local_subtitle_blocks(subtitle_path):
+    """Parse an SRT or VTT file into timestamped multi-line cue blocks."""
+    raw = ""
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+        try:
+            with open(subtitle_path, "r", encoding=enc) as fh:
+                raw = fh.read()
+            break
+        except UnicodeDecodeError:
+            continue
+    if not raw:
+        with open(subtitle_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    chunks = re.split(r"\n\s*\n+", raw.strip())
+    blocks = []
+    malformed_count = 0
+
+    for chunk in chunks:
+        lines = [ln.strip() for ln in chunk.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        first_upper = lines[0].upper()
+        if first_upper.startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+            continue
+        arrow_idx = next((idx for idx, ln in enumerate(lines) if "-->" in ln), None)
+        if arrow_idx is None:
+            continue
+
+        time_line = lines[arrow_idx]
+        left_part, right_part = time_line.split("-->", 1)
+        start_sec = _parse_sub_timestamp(left_part)
+        right_tokens = right_part.strip().split()
+        end_sec = _parse_sub_timestamp(right_tokens[0] if right_tokens else "")
+        if start_sec is None or end_sec is None or end_sec <= start_sec:
+            malformed_count += 1
+            continue
+
+        cue_lines = []
+        for ln in lines[arrow_idx + 1 :]:
+            cleaned = _clean_sub_line(ln)
+            if cleaned:
+                cue_lines.append(cleaned)
+        if not cue_lines:
+            continue
+
+        blocks.append(
+            {
+                "start": start_sec,
+                "end": end_sec,
+                "time": f"{_format_srt_timestamp(start_sec)} --> {_format_srt_timestamp(end_sec)}",
+                "lines": cue_lines,
+            }
+        )
+    return blocks, malformed_count
+
+
+def _split_block_languages(lines):
+    """Split cue lines into Chinese translation lines and foreign source lines."""
+    cn_lines = []
+    foreign_lines = []
+    for line in lines:
+        text = str(line or "").strip()
+        if not text:
+            continue
+        cjk_chars = len(re.findall(r"[\u3400-\u9fff]", text))
+        kana_chars = len(re.findall(r"[\u3040-\u30ff\u31f0-\u31ff]", text))
+        if cjk_chars > 0 and kana_chars <= cjk_chars:
+            cn_lines.append(text)
+        else:
+            foreign_lines.append(text)
+    return cn_lines, foreign_lines
+
+
+def _classify_subtitle_blocks(blocks):
+    total = len(blocks)
+    if total == 0:
+        return "foreign"
+    cn_count = 0
+    foreign_count = 0
+    both_count = 0
+    for block in blocks:
+        cn_lines, foreign_lines = _split_block_languages(block.get("lines") or [])
+        has_cn = bool(cn_lines)
+        has_foreign = bool(foreign_lines)
+        if has_cn:
+            cn_count += 1
+        if has_foreign:
+            foreign_count += 1
+        if has_cn and has_foreign:
+            both_count += 1
+    if both_count / total >= 0.4 or (cn_count / total >= 0.5 and foreign_count / total >= 0.5):
+        return "bilingual"
+    if cn_count / total >= 0.5:
+        return "cn"
+    return "foreign"
+
+
+def _write_clean_srt(blocks, path):
+    with open(path, "w", encoding="utf-8") as fh:
+        for idx, block in enumerate(blocks, 1):
+            lines = [str(ln).strip() for ln in (block.get("lines") or []) if str(ln).strip()]
+            if not lines:
+                continue
+            fh.write(f"{idx}\n{block['time']}\n")
+            for ln in lines:
+                fh.write(f"{ln}\n")
+            fh.write("\n")
+
+
+def prepare_local_subtitle(
+    subtitle_path,
+    workdir,
+    base,
+    layout,
+    main_lang="cn",
+    video_duration=0.0,
+    clip_start=0.0,
+):
+    """Validate an imported .srt/.vtt subtitle and adapt it to target layout."""
+    src_file = os.path.abspath(str(subtitle_path or "").strip())
+    if not src_file or not os.path.isfile(src_file):
+        return {"ok": False, "reason": f"本地字幕文件不存在: {subtitle_path}"}
+
+    blocks, malformed_count = _parse_local_subtitle_blocks(src_file)
+    total_raw = len(blocks) + malformed_count
+    if total_raw == 0 or not blocks:
+        return {"ok": False, "reason": f"未能从字幕文件中解析出有效时间轴字幕块: {os.path.basename(src_file)}"}
+    if malformed_count > total_raw * 0.5:
+        return {
+            "ok": False,
+            "reason": f"字幕时间轴格式异常过多 ({malformed_count}/{total_raw})，请检查文件完整性",
+        }
+
+    offset = max(0.0, float(clip_start or 0.0))
+    if offset > 0:
+        shifted = []
+        for blk in blocks:
+            new_end = blk["end"] - offset
+            if new_end <= 0.05:
+                continue
+            new_start = max(0.0, blk["start"] - offset)
+            if new_end <= new_start:
+                continue
+            shifted.append(
+                {
+                    "start": new_start,
+                    "end": new_end,
+                    "time": f"{_format_srt_timestamp(new_start)} --> {_format_srt_timestamp(new_end)}",
+                    "lines": list(blk["lines"]),
+                }
+            )
+        blocks = shifted
+        if not blocks:
+            return {"ok": False, "reason": f"按起始偏移 {offset:.1f}s 裁剪后无剩余有效字幕"}
+
+    sub_dur = max(blk["end"] for blk in blocks)
+    if video_duration and video_duration > 0:
+        if sub_dur > video_duration + 5.0:
+            print(
+                f"⚠️ 本地字幕总时长 ({sub_dur:.1f}s) 超过视频时长 ({video_duration:.1f}s)，将继续按现有时间轴处理。",
+                flush=True,
+            )
+        elif sub_dur < video_duration * 0.3:
+            print(
+                f"⚠️ 本地字幕覆盖时长较短 ({sub_dur:.1f}s / 视频 {video_duration:.1f}s)，请确认是否为片段字幕。",
+                flush=True,
+            )
+
+    detected_kind = _classify_subtitle_blocks(blocks)
+    target_layout = str(layout or "bilingual").strip().lower()
+    if target_layout not in ("bilingual", "cn", "en"):
+        target_layout = "bilingual"
+
+    print(
+        f"✅ 本地字幕校验通过: {os.path.basename(src_file)} | 共 {len(blocks)} 条 | "
+        f"覆盖至 {sub_dur:.1f}s | 检测类型: {detected_kind} | 目标布局: {target_layout}",
+        flush=True,
+    )
+
+    os.makedirs(workdir, exist_ok=True)
+    expected_srt = os.path.join(workdir, f"{base}.srt")
+    expected_cn = os.path.join(workdir, f"{base}.cn.srt")
+    expected_en = os.path.join(workdir, f"{base}.en.srt")
+    expected_bi = os.path.join(workdir, f"{base}.bi.srt")
+
+    def _clear_stale_ass(srt_file):
+        ass_candidate = os.path.splitext(srt_file)[0] + ".ass"
+        if os.path.exists(ass_candidate):
+            try:
+                os.remove(ass_candidate)
+            except OSError:
+                pass
+
+    if detected_kind == "bilingual":
+        bi_blocks = []
+        cn_blocks = []
+        foreign_blocks = []
+        for blk in blocks:
+            cn_lines, foreign_lines = _split_block_languages(blk["lines"])
+            ordered = (cn_lines + foreign_lines) if main_lang == "cn" else (foreign_lines + cn_lines)
+            if not ordered:
+                ordered = list(blk["lines"])
+            bi_blocks.append({**blk, "lines": ordered})
+            cn_blocks.append({**blk, "lines": cn_lines or foreign_lines or list(blk["lines"])})
+            foreign_blocks.append({**blk, "lines": foreign_lines or cn_lines or list(blk["lines"])})
+
+        _write_clean_srt(foreign_blocks, expected_srt)
+        _write_clean_srt(cn_blocks, expected_cn)
+
+        if target_layout == "bilingual":
+            _write_clean_srt(bi_blocks, expected_bi)
+            _clear_stale_ass(expected_bi)
+            return {
+                "ok": True,
+                "detected_kind": detected_kind,
+                "ready_for_burn": True,
+                "needs_translation": False,
+                "needs_spellcheck": False,
+                "final_srt": expected_bi,
+                "src_srt": expected_srt,
+                "zh_srt": expected_cn,
+                "burn_layout": "bilingual",
+            }
+        if target_layout == "cn":
+            print("✂️ 布局为仅中文，已从本地双语字幕自动剔除外文行。", flush=True)
+            _clear_stale_ass(expected_cn)
+            return {
+                "ok": True,
+                "detected_kind": detected_kind,
+                "ready_for_burn": True,
+                "needs_translation": False,
+                "needs_spellcheck": False,
+                "final_srt": expected_cn,
+                "src_srt": expected_srt,
+                "zh_srt": expected_cn,
+                "burn_layout": "cn",
+            }
+        # target_layout == "en"
+        print("✂️ 布局为仅英文，已从本地双语字幕自动剔除中文行。", flush=True)
+        _write_clean_srt(foreign_blocks, expected_en)
+        _clear_stale_ass(expected_en)
+        return {
+            "ok": True,
+            "detected_kind": detected_kind,
+            "ready_for_burn": True,
+            "needs_translation": False,
+            "needs_spellcheck": False,
+            "final_srt": expected_en,
+            "src_srt": expected_srt,
+            "zh_srt": expected_en,
+            "burn_layout": "en",
+        }
+
+    if detected_kind == "cn":
+        _write_clean_srt(blocks, expected_srt)
+        _write_clean_srt(blocks, expected_cn)
+        burn_layout = "cn"
+        if target_layout != "cn":
+            print(
+                f"⚠️ 本地字幕仅包含中文，无法补充外文轨，将直接按中文字幕烧制（跳过翻译）。",
+                flush=True,
+            )
+        _clear_stale_ass(expected_cn)
+        return {
+            "ok": True,
+            "detected_kind": detected_kind,
+            "ready_for_burn": True,
+            "needs_translation": False,
+            "needs_spellcheck": False,
+            "final_srt": expected_cn,
+            "src_srt": expected_srt,
+            "zh_srt": expected_cn,
+            "burn_layout": burn_layout,
+        }
+
+    # detected_kind == "foreign"
+    _write_clean_srt(blocks, expected_srt)
+    if target_layout == "en":
+        _write_clean_srt(blocks, expected_en)
+        _clear_stale_ass(expected_en)
+        return {
+            "ok": True,
+            "detected_kind": detected_kind,
+            "ready_for_burn": True,
+            "needs_translation": False,
+            "needs_spellcheck": False,
+            "final_srt": expected_en,
+            "src_srt": expected_srt,
+            "zh_srt": expected_en,
+            "burn_layout": "en",
+        }
+
+    create_language_copy(expected_srt)
+    print("🔄 本地字幕为外文单语且目标包含中文，将进入声学拼写校验与翻译流程。", flush=True)
+    return {
+        "ok": True,
+        "detected_kind": detected_kind,
+        "ready_for_burn": False,
+        "needs_translation": True,
+        "needs_spellcheck": True,
+        "final_srt": None,
+        "src_srt": expected_srt,
+        "zh_srt": None,
+        "burn_layout": target_layout,
+    }
 
 def find_notes_srt(srt_path):
     """Locate the glossary overlay belonging to a subtitle file, if present."""
@@ -7074,6 +7412,16 @@ def main():
         default=DEFAULTS.get("whisper_model", DEFAULTS.get("model", "large-v2")),
         help="Whisper model, or source-subs to prefer YouTube/X captions",
     )
+    parser.add_argument(
+        "--subtitle-file",
+        default=None,
+        help="Local .srt/.vtt subtitle file; validates and adapts to target layout, skipping ASR",
+    )
+    parser.add_argument(
+        "--fallback-model",
+        default=None,
+        help="Fallback local Whisper/MLX model when --model source-subs finds no usable caption",
+    )
     default_llm_model, default_llm_provider = _load_llm_defaults()
     parser.add_argument("--llm-model", default=default_llm_model, help="LLM Model")
     parser.add_argument("--llm-provider", default=default_llm_provider, help="Explicit LLM Provider (e.g., dashscope, vertex)")
@@ -7450,41 +7798,58 @@ def main():
     expected_en = os.path.join(workdir, base + ".en.srt")
     expected_cn = os.path.join(workdir, base + ".cn.srt")
 
-    # 1. Transcription (Sequential)
+    # 1. Transcription / Local Subtitle Validation
     src_srt = None
-    
+    local_sub_plan = None
+    subtitle_arg = getattr(args, "subtitle_file", None)
+    if subtitle_arg:
+        local_sub_plan = prepare_local_subtitle(
+            subtitle_arg,
+            workdir,
+            base,
+            args.layout,
+            main_lang=args.main_lang,
+            video_duration=vid_dur,
+            clip_start=0.0 if clipped else parse_time_to_seconds(args.start),
+        )
+        if not local_sub_plan.get("ok"):
+            print(f"❌ 本地字幕校验失败: {local_sub_plan.get('reason', '未知错误')}")
+            return 1
+        src_srt = local_sub_plan["src_srt"]
+
     # Source-caption mode must process raw .en.srt/.vtt through correction;
     # only a previously generated plain .srt is a completed transcript.
-    possible_sources = (
-        [expected_srt]
-        if is_source_subtitle_model(args.model)
-        else [expected_srt, expected_en]
-    )
-    
-    for candidate in possible_sources:
-        if os.path.exists(candidate) and os.path.getsize(candidate) > 500:
-            if srt_utils:
-                if vid_dur > 0:
-                    try:
-                        srt_dur = srt_utils.get_srt_duration(candidate)
-                        if srt_dur > vid_dur * 0.9:
-                            print(f"✅ Found existing SRT: {os.path.basename(candidate)} (Duration matches)")
-                            src_srt = candidate
-                            break
-                        else:
-                            print(f"⚠️ {os.path.basename(candidate)} duration mismatch ({srt_dur:.1f}s vs {vid_dur:.1f}s).")
-                    except Exception as e:
-                        print(f"⚠️ Error checking {os.path.basename(candidate)}: {e}")
+    if not src_srt:
+        possible_sources = (
+            [expected_srt]
+            if is_source_subtitle_model(args.model)
+            else [expected_srt, expected_en]
+        )
+
+        for candidate in possible_sources:
+            if os.path.exists(candidate) and os.path.getsize(candidate) > 500:
+                if srt_utils:
+                    if vid_dur > 0:
+                        try:
+                            srt_dur = srt_utils.get_srt_duration(candidate)
+                            if srt_dur > vid_dur * 0.9:
+                                print(f"✅ Found existing SRT: {os.path.basename(candidate)} (Duration matches)")
+                                src_srt = candidate
+                                break
+                            else:
+                                print(f"⚠️ {os.path.basename(candidate)} duration mismatch ({srt_dur:.1f}s vs {vid_dur:.1f}s).")
+                        except Exception as e:
+                            print(f"⚠️ Error checking {os.path.basename(candidate)}: {e}")
+                    else:
+                        print(f"✅ Found existing SRT: {os.path.basename(candidate)} (Video duration unknown, skipping transcription)")
+                        src_srt = candidate
+                        break
                 else:
-                    print(f"✅ Found existing SRT: {os.path.basename(candidate)} (Video duration unknown, skipping transcription)")
+                    # If srt_utils is missing, we still trust the file if it's > 500 bytes
+                    print(f"✅ Found existing SRT: {os.path.basename(candidate)} (srt_utils missing, assuming OK)")
                     src_srt = candidate
                     break
-            else:
-                # If srt_utils is missing, we still trust the file if it's > 500 bytes
-                print(f"✅ Found existing SRT: {os.path.basename(candidate)} (srt_utils missing, assuming OK)")
-                src_srt = candidate
-                break
-    
+
     if not src_srt:
         if args.skip_transcription:
             print("⏭️  Transcription skipped (--skip-transcription); no existing SRT was found")
@@ -7498,6 +7863,7 @@ def main():
                 llm_model=args.llm_model,
                 llm_provider=args.llm_provider,
                 clip_start=0.0 if clipped else parse_time_to_seconds(args.start),
+                fallback_model=getattr(args, "fallback_model", None),
             )
     
     if not src_srt:
@@ -7505,21 +7871,22 @@ def main():
         return 1
 
     # --- Integrated Acoustic Spellcheck Middleware ---
-    has_translation = False
-    for candidate_cn in [expected_cn, os.path.join(workdir, base + ".zh.srt")]:
-        if os.path.exists(candidate_cn) and os.path.getsize(candidate_cn) > 500:
-            if srt_utils:
-                try:
-                    src_count = len(srt_utils.parse_srt(src_srt))
-                    zh_count = len(srt_utils.parse_srt(candidate_cn))
-                    if zh_count >= src_count * 0.95:
-                        has_translation = True
-                        break
-                except:
-                    pass
-            else:
-                has_translation = True
-                break
+    has_translation = bool(local_sub_plan and not local_sub_plan.get("needs_spellcheck", True))
+    if not has_translation:
+        for candidate_cn in [expected_cn, os.path.join(workdir, base + ".zh.srt")]:
+            if os.path.exists(candidate_cn) and os.path.getsize(candidate_cn) > 500:
+                if srt_utils:
+                    try:
+                        src_count = len(srt_utils.parse_srt(src_srt))
+                        zh_count = len(srt_utils.parse_srt(candidate_cn))
+                        if zh_count >= src_count * 0.95:
+                            has_translation = True
+                            break
+                    except:
+                        pass
+                else:
+                    has_translation = True
+                    break
 
     if has_translation:
         print("✅ Translation file already exists, skipping Acoustic Spellcheck Preprocessing.")
@@ -7552,22 +7919,24 @@ def main():
     # 2. Translation (Sequential)
     zh_srt = None
     expected_zh = os.path.join(workdir, base + ".zh.srt")
-    
-    for candidate_cn in [expected_cn, expected_zh]:
-        if os.path.exists(candidate_cn) and os.path.getsize(candidate_cn) > 500:
-            if srt_utils:
-                try:
-                    src_count = len(srt_utils.parse_srt(src_srt))
-                    zh_count = len(srt_utils.parse_srt(candidate_cn))
-                    if zh_count >= src_count * 0.95:
-                        print(f"✅ Found existing translation: {os.path.basename(candidate_cn)}")
-                        zh_srt = candidate_cn
-                        break
-                except Exception as e:
-                    print(f"⚠️ Error parsing {os.path.basename(candidate_cn)}: {e}")
-            else:
-                zh_srt = candidate_cn
-                break
+    if local_sub_plan and local_sub_plan.get("ready_for_burn"):
+        zh_srt = local_sub_plan.get("zh_srt") or expected_cn
+    elif not (local_sub_plan and local_sub_plan.get("needs_translation")):
+        for candidate_cn in [expected_cn, expected_zh]:
+            if os.path.exists(candidate_cn) and os.path.getsize(candidate_cn) > 500:
+                if srt_utils:
+                    try:
+                        src_count = len(srt_utils.parse_srt(src_srt))
+                        zh_count = len(srt_utils.parse_srt(candidate_cn))
+                        if zh_count >= src_count * 0.95:
+                            print(f"✅ Found existing translation: {os.path.basename(candidate_cn)}")
+                            zh_srt = candidate_cn
+                            break
+                    except Exception as e:
+                        print(f"⚠️ Error parsing {os.path.basename(candidate_cn)}: {e}")
+                else:
+                    zh_srt = candidate_cn
+                    break
 
     if not zh_srt:
         if args.skip_translation:
@@ -7605,21 +7974,29 @@ def main():
         return 0
 
     # 3. Merge & Burn
-    final_srt = zh_srt
-    if args.layout == "bilingual":
-        print(f"🔀 Merging {os.path.basename(src_srt)} and {os.path.basename(zh_srt)}...")
-        merged = merge_bilingual(src_srt, zh_srt, args.main_lang, args.llm_model)
-        if merged and os.path.exists(merged):
-            final_srt = merged
-        else:
-            # Check if there's an existing .bi.srt anyway (maybe created but returned None due to error code)
-            bi_path = src_srt[:-7] + ".bi.srt" if src_srt.lower().endswith(".en.srt") else src_srt.replace(".srt", ".bi.srt")
-            if os.path.exists(bi_path) and os.path.getsize(bi_path) > 500:
-                print(f"✅ Using legacy/existing bilingual file: {os.path.basename(bi_path)}")
-                final_srt = bi_path
+    burn_layout = (
+        local_sub_plan.get("burn_layout", args.layout)
+        if local_sub_plan
+        else args.layout
+    )
+    if local_sub_plan and local_sub_plan.get("ready_for_burn") and local_sub_plan.get("final_srt"):
+        final_srt = local_sub_plan["final_srt"]
+    else:
+        final_srt = zh_srt
+        if args.layout == "bilingual":
+            print(f"🔀 Merging {os.path.basename(src_srt)} and {os.path.basename(zh_srt)}...")
+            merged = merge_bilingual(src_srt, zh_srt, args.main_lang, args.llm_model)
+            if merged and os.path.exists(merged):
+                final_srt = merged
             else:
-                print(f"⚠️ Bilingual merge failed. Falling back to primary translation: {os.path.basename(zh_srt)}")
-                final_srt = zh_srt
+                # Check if there's an existing .bi.srt anyway (maybe created but returned None due to error code)
+                bi_path = src_srt[:-7] + ".bi.srt" if src_srt.lower().endswith(".en.srt") else src_srt.replace(".srt", ".bi.srt")
+                if os.path.exists(bi_path) and os.path.getsize(bi_path) > 500:
+                    print(f"✅ Using legacy/existing bilingual file: {os.path.basename(bi_path)}")
+                    final_srt = bi_path
+                else:
+                    print(f"⚠️ Bilingual merge failed. Falling back to primary translation: {os.path.basename(zh_srt)}")
+                    final_srt = zh_srt
     
     print(f"📍 Final subtitle for burning: {os.path.basename(final_srt)}", flush=True)
     
@@ -7672,7 +8049,7 @@ def main():
         if os.path.exists(out_video) and os.path.getsize(out_video) > 1024 * 1024 and os.path.exists(marker_file):
             print(f"✅ Found existing hardsub: {os.path.basename(out_video)} (Skipping burn stage)")
         else:
-            burn_audio_subtitles(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color, notes_path=notes_path, note_top=note_top, note_box=bool(getattr(args, "note_box", False)), ass_extra=ass_extra)
+            burn_audio_subtitles(video_path, final_srt, burn_layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color, notes_path=notes_path, note_top=note_top, note_box=bool(getattr(args, "note_box", False)), ass_extra=ass_extra)
     else:
        # Check if hardsub already exists (video path)
        video_ext = os.path.splitext(video_path)[1]
@@ -7680,7 +8057,7 @@ def main():
        if os.path.exists(out_video) and os.path.getsize(out_video) > 1024 * 1024 and os.path.exists(marker_file):
             print(f"✅ Found existing hardsub: {os.path.basename(out_video)} (Skipping burn stage)")
        else:
-            burn_subtitle(video_path, final_srt, args.layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color, notes_path=notes_path, note_top=note_top, note_box=bool(getattr(args, "note_box", False)), ass_extra=ass_extra)
+            burn_subtitle(video_path, final_srt, burn_layout, args.main_lang, args.cn_font, args.en_font, args.ja_font, args.cn_size, args.en_size, args.cn_color, args.en_color, not args.no_bg_box, args.quality, args.ja_size, args.bg_opacity, args.bg_color, notes_path=notes_path, note_top=note_top, note_box=bool(getattr(args, "note_box", False)), ass_extra=ass_extra)
     
     print("✅ All done!", flush=True)
 

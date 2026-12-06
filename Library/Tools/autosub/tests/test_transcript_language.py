@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from Library.Tools.autosub import autosub
 
@@ -273,6 +273,104 @@ class TestTranscriptLanguage(unittest.TestCase):
         for expected, segments in cases.items():
             self.assertEqual(engine.detect_primary_language(segments), expected)
 
+    def test_multilang_keeps_korean_and_breaks_language_boundary(self):
+        engine = _load_transcribe_engine()
+        self.assertEqual(engine._clamp_language("ko"), "ko")
+        self.assertEqual(engine._clamp_language("cy"), "en")
+
+        segments = [
+            {
+                "lang": "ko",
+                "start": 0.0,
+                "end": 1.0,
+                "text": "한국어 테스트",
+                "words": [
+                    {"start": 0.0, "end": 0.4, "word": "한"},
+                    {"start": 0.4, "end": 0.8, "word": "국"},
+                    {"start": 0.8, "end": 1.0, "word": "어"},
+                    {"start": 1.0, "end": 1.4, "word": "테스트"},
+                ],
+            },
+            {
+                "lang": "en",
+                "start": 1.4,
+                "end": 2.4,
+                "text": "English test",
+                "words": [{"start": 1.4, "end": 2.4, "word": "English"}],
+            },
+        ]
+
+        chunks = list(engine.chunk_segments(segments, "spoken"))
+
+        self.assertEqual(chunks[0].text, "한국어 테스트")
+        self.assertEqual(chunks[1].text, "English")
+
+    def test_group_confidence_ignores_short_low_confidence_outlier(self):
+        engine = _load_transcribe_engine()
+
+        confidence = engine._representative_confidence([0.19, 0.83, 0.92, 0.96, 0.98])
+
+        self.assertEqual(confidence, 0.92)
+
+    def test_group_extraction_pads_the_tail_and_drops_overflow(self):
+        engine = _load_transcribe_engine()
+
+        self.assertEqual(engine._padded_extract_duration(53.9, 18.7, 296.0), 20.7)
+        self.assertEqual(engine._padded_extract_duration(295.0, 1.0, 296.0), 1.0)
+        self.assertEqual(engine._padded_extract_duration(10.0, 5.0, 0), 7.0)
+
+        segments = [
+            SimpleNamespace(start=0.0),
+            SimpleNamespace(start=18.0),
+            SimpleNamespace(start=19.5),
+        ]
+
+        kept = engine._drop_segments_past(segments, 18.7)
+
+        self.assertEqual([segment.start for segment in kept], [0.0, 18.0])
+
+    def test_isolated_short_language_blip_is_absorbed(self):
+        engine = _load_transcribe_engine()
+        segs = [
+            (219.6, 221.7, "ko", 0.99),
+            (221.7, 222.2, "zh", 0.95),
+            (222.3, 228.0, "ko", 1.00),
+        ]
+
+        absorbed = engine._absorb_language_blips(segs)
+
+        self.assertEqual(absorbed[1][2], "ko")
+
+    def test_absorbs_blip_at_observed_vad_duration(self):
+        engine = _load_transcribe_engine()
+        segs = [
+            (219.1, 220.6, "ko", 0.99),
+            (220.7, 221.9, "zh", 0.94),
+            (222.3, 227.9, "ko", 1.00),
+        ]
+
+        absorbed = engine._absorb_language_blips(segs)
+
+        self.assertEqual(absorbed[1][2], "ko")
+
+    def test_real_language_switch_is_kept(self):
+        engine = _load_transcribe_engine()
+        switch = [
+            (0.0, 4.0, "ko", 0.99),
+            (4.0, 7.0, "en", 0.95),
+            (7.0, 11.0, "ko", 0.99),
+        ]
+        differing_neighbours = [
+            (0.0, 4.0, "ko", 0.99),
+            (4.0, 4.4, "zh", 0.95),
+            (4.4, 8.0, "en", 0.95),
+        ]
+
+        self.assertEqual(engine._absorb_language_blips(switch)[1][2], "en")
+        self.assertEqual(
+            engine._absorb_language_blips(differing_neighbours)[1][2], "zh"
+        )
+
     def test_normalizes_source_language_codes(self):
         engine = _load_transcribe_engine()
         cases = {
@@ -295,6 +393,74 @@ class TestTranscriptLanguage(unittest.TestCase):
             handle.write('{"language": "en-US"}')
 
         self.assertEqual(engine._source_metadata_language(video_path), "en")
+
+    def test_audio_language_uses_majority_across_multiple_windows(self):
+        engine = _load_transcribe_engine()
+        model = MagicMock()
+        model.detect_language.side_effect = [
+            ("en", 0.55, None),
+            ("en", 0.96, None),
+            ("en", 0.74, None),
+            ("en", 0.98, None),
+            ("cy", 0.70, None),
+        ]
+        audio = [0.0] * (5 * 16000)
+        audio_module = MagicMock()
+        audio_module.decode_audio.return_value = audio
+
+        with patch.dict(sys.modules, {"faster_whisper.audio": audio_module}):
+            language, probability, agreement = engine._detect_audio_language(
+                model, "video.mp4", max_seconds=1.0, sample_count=5
+            )
+
+        self.assertEqual(language, "en")
+        self.assertEqual(probability, 0.98)
+        self.assertEqual(agreement, 0.8)
+        self.assertEqual(model.detect_language.call_count, 5)
+
+    def test_audio_language_can_keep_single_window_behavior(self):
+        engine = _load_transcribe_engine()
+        model = MagicMock()
+        model.detect_language.return_value = ("cy", 0.97, None)
+        audio = [0.0] * (5 * 16000)
+        audio_module = MagicMock()
+        audio_module.decode_audio.return_value = audio
+
+        with patch.dict(sys.modules, {"faster_whisper.audio": audio_module}):
+            language, probability, agreement = engine._detect_audio_language(
+                model, "video.mp4", max_seconds=1.0, sample_count=1
+            )
+
+        self.assertEqual(language, "cy")
+        self.assertEqual(probability, 0.97)
+        self.assertEqual(agreement, 0.0)
+        self.assertEqual(model.detect_language.call_count, 1)
+
+    def test_unanimous_audio_samples_can_pin_moderate_confidence_language(self):
+        engine = _load_transcribe_engine()
+        model = MagicMock()
+        model.detect_language.side_effect = [
+            ("en", probability, None)
+            for probability in (0.55, 0.65, 0.70, 0.60, 0.58)
+        ]
+        audio = [0.0] * (5 * 16000)
+        audio_module = MagicMock()
+        audio_module.decode_audio.return_value = audio
+
+        with patch.dict(sys.modules, {"faster_whisper.audio": audio_module}):
+            language, probability, agreement = engine._detect_audio_language(
+                model, "video.mp4", max_seconds=1.0, sample_count=5
+            )
+
+        kwargs = {}
+        self.assertEqual(language, "en")
+        self.assertEqual(agreement, 1.0)
+        self.assertTrue(
+            engine._apply_detected_language(
+                kwargs, language, probability, agreement=agreement
+            )
+        )
+        self.assertEqual(kwargs["language"], "en")
 
     def test_pins_only_high_confidence_language_without_override(self):
         engine = _load_transcribe_engine()

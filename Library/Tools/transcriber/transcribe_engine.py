@@ -114,7 +114,54 @@ def detect_content_type(segments_list):
 # misdetected as Welsh/Portuguese/etc. cause Whisper to hallucinate
 # gibberish in those languages. Restricting to the actual languages
 # present in the video prevents this.
-ALLOWED_LANGS = {'ja', 'en', 'zh'}
+ALLOWED_LANGS = {'ja', 'en', 'zh', 'ko'}
+
+def _representative_confidence(probabilities):
+    """Return a median confidence so one short outlier cannot unpin a group."""
+    values = sorted(float(value) for value in probabilities if value is not None)
+    if not values:
+        return 0.0
+    midpoint = len(values) // 2
+    if len(values) % 2:
+        return values[midpoint]
+    return (values[midpoint - 1] + values[midpoint]) / 2.0
+
+# Whisper tends to emit EOS right after the first sentence when the extracted
+# audio stops exactly at the end of an utterance, which silently drops the rest
+# of the group. VAD boundaries carry only ~200ms of padding, so groups are
+# extracted with extra trailing audio and the overflow is dropped afterwards.
+GROUP_TAIL_PAD_SEC = 2.0
+
+def _padded_extract_duration(start, duration, total_duration):
+    """Extend an extraction window past its end without running off the file."""
+    padded = duration + GROUP_TAIL_PAD_SEC
+    if total_duration and total_duration > 0:
+        return max(duration, min(padded, total_duration - start))
+    return padded
+
+def _drop_segments_past(seg_list, limit):
+    """Keep only segments starting inside the requested window."""
+    return [s for s in seg_list if getattr(s, 'start', 0) < limit - 0.05]
+
+# A language blip shorter than this, surrounded on both sides by the same other
+# language, is a misdetection rather than a real code switch. Left alone it
+# becomes its own group and Whisper transcribes it in the wrong language.
+# It is also below any readable subtitle duration.
+MAX_LANGUAGE_BLIP_SEC = 1.5
+
+def _absorb_language_blips(segs, max_blip_seconds=MAX_LANGUAGE_BLIP_SEC):
+    """Reassign isolated sub-second language detections to their neighbours."""
+    result = list(segs)
+    for index in range(1, len(result) - 1):
+        seg_start, seg_end, lang, prob = result[index]
+        prev_lang = result[index - 1][2]
+        next_lang = result[index + 1][2]
+        if seg_end - seg_start >= max_blip_seconds:
+            continue
+        if lang == prev_lang or lang == next_lang or prev_lang != next_lang:
+            continue
+        result[index] = (seg_start, seg_end, prev_lang, prob)
+    return result
 
 ASR_FRAGMENT_FIXES = {
     "a iaging": "AI Agent",
@@ -895,23 +942,56 @@ def _source_metadata_language(file_path):
             continue
     return None
 
-def _detect_audio_language(model, file_path, max_seconds=30.0):
-    """Detect one high-confidence language from the beginning of the audio."""
+def _detect_audio_language(model, file_path, max_seconds=30.0, sample_count=5):
+    """Detect the majority language from windows spread across the audio."""
     try:
         from faster_whisper.audio import decode_audio
         audio = decode_audio(file_path, sampling_rate=16000)
         if len(audio) < 16000:
-            return None, 0.0
-        lang, probability, _ = model.detect_language(
-            audio=audio[: int(max_seconds * 16000)]
-        )
-        return str(lang), float(probability)
-    except Exception:
-        return None, 0.0
+            return None, 0.0, 0.0
+        window = min(len(audio), int(max_seconds * 16000))
+        sample_count = max(1, int(sample_count))
+        last_start = len(audio) - window
+        if sample_count == 1 or last_start <= 0:
+            starts = [0]
+        else:
+            starts = sorted({
+                min(int(len(audio) * index / (sample_count - 1)), last_start)
+                for index in range(sample_count)
+            })
 
-def _apply_detected_language(kwargs, language, probability, threshold=0.95):
+        detections = []
+        for start in starts:
+            lang, probability, _ = model.detect_language(
+                audio=audio[start:start + window]
+            )
+            detections.append((str(lang), float(probability)))
+        if not detections:
+            return None, 0.0, 0.0
+
+        by_language = {}
+        for lang, probability in detections:
+            stats = by_language.setdefault(lang, {"votes": 0, "total": 0.0, "best": 0.0})
+            stats["votes"] += 1
+            stats["total"] += probability
+            stats["best"] = max(stats["best"], probability)
+        language, stats = max(
+            by_language.items(),
+            key=lambda item: (item[1]["votes"], item[1]["total"], item[1]["best"]),
+        )
+        # The existing high-confidence gate can use the strongest sample after
+        # the majority vote has rejected isolated language misdetections.
+        agreement = stats["votes"] / len(detections) if len(detections) >= 3 else 0.0
+        return language, stats["best"], agreement
+    except Exception:
+        return None, 0.0, 0.0
+
+def _apply_detected_language(kwargs, language, probability, threshold=0.95, agreement=0.0):
     """Pin a language only when no override exists and confidence is high."""
-    if kwargs.get("language") or not language or probability < threshold:
+    if kwargs.get("language") or not language:
+        return False
+    unanimous_samples = agreement >= 1.0 and probability >= 0.5
+    if probability < threshold and not unanimous_samples:
         return False
     kwargs["language"] = str(language)
     return True
@@ -955,7 +1035,13 @@ def chunk_segments(segments_list, content_type=None):
             text = get_v(seg, 'text', '')
             has_kana = any(0x3040 <= ord(c) <= 0x30FF for c in text)
             has_cjk = any(0x4E00 <= ord(c) <= 0x9FFF for c in text)
-            seg_langs.append('ja' if (has_kana or has_cjk) else 'en')
+            has_hangul = any(0xAC00 <= ord(c) <= 0xD7AF for c in text)
+            if has_hangul:
+                seg_langs.append('ko')
+            elif has_kana or has_cjk:
+                seg_langs.append('ja')
+            else:
+                seg_langs.append('en')
     word_langs = []
     seg_idx = 0
     for seg in segments_list:
@@ -979,8 +1065,19 @@ def chunk_segments(segments_list, content_type=None):
         last_char = t1[-1] if t1 else ''
         first_char = t2[0] if t2 else ''
         def _is_cjk(ch):
-            return bool(ch) and (0x3000 <= ord(ch) <= 0x9FFF or 0xFF00 <= ord(ch) <= 0xFFEF)
+            return bool(ch) and (
+                0x3000 <= ord(ch) <= 0x9FFF
+                or 0xFF00 <= ord(ch) <= 0xFFEF
+            )
+        def _is_hangul(ch):
+            return bool(ch) and 0xAC00 <= ord(ch) <= 0xD7AF
         if _is_cjk(last_char) or _is_cjk(first_char):
+            return t1 + t2
+        if (
+            _is_hangul(last_char)
+            and _is_hangul(first_char)
+            and (len(t1.strip()) == 1 or len(t2.strip()) == 1)
+        ):
             return t1 + t2
         # Only join runs of single-letter tokens. A lone English article or
         # pronoun ("is a", "and I") must keep its space.
@@ -1146,6 +1243,234 @@ def serialize_segment(s, lang=None):
             res['words'].append({'start': getattr(w, 'start', 0), 'end': getattr(w, 'end', 0), 'word': getattr(w, 'word', ""), 'probability': getattr(w, 'probability', 0)})
     return res
 
+
+def _is_local_mlx_dir(path_str):
+    if not path_str or not os.path.isdir(path_str):
+        return False
+    if os.path.exists(os.path.join(path_str, "model.bin")):
+        return False
+    if not os.path.exists(os.path.join(path_str, "config.json")):
+        return False
+    try:
+        entries = os.listdir(path_str)
+    except OSError:
+        return False
+    return any(
+        name.endswith(".safetensors") or name == "weights.npz"
+        for name in entries
+    )
+
+
+def _resolve_transcription_engine(model_name):
+    """Map a --model value onto (engine, engine_model).
+
+    ``openai:<model>`` routes to the OpenAI-compatible cloud ASR API,
+    ``mlx:`` / ``mlx-community/`` or a local MLX weights directory routes
+    to mlx-whisper on Apple Silicon, everything else stays on faster-whisper.
+    """
+    name = str(model_name or "").strip()
+    lower = name.lower()
+    if lower.startswith("openai:"):
+        return "openai-cloud", (name.split(":", 1)[1].strip() or "whisper-1")
+    if lower.startswith("mlx:"):
+        return "mlx", name.split(":", 1)[1].strip()
+    if lower.startswith("mlx-community/") or _is_local_mlx_dir(name):
+        return "mlx", name
+    return "faster-whisper", name
+
+
+def _extract_mp3_for_cloud(file_path, start, duration):
+    """16kHz mono 32kbps mp3: small enough for the 25MB upload cap."""
+    import tempfile
+
+    handle, mp3_path = tempfile.mkstemp(suffix=".mp3", prefix="autosub_cloud_")
+    os.close(handle)
+    cmd = [
+        FFMPEG_EXE, "-y",
+        "-ss", f"{float(start):.3f}",
+        "-t", f"{float(duration):.3f}",
+        "-i", file_path,
+        "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+        mp3_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode != 0 or not os.path.getsize(mp3_path):
+        try:
+            os.remove(mp3_path)
+        except OSError:
+            pass
+        return None
+    return mp3_path
+
+
+def _split_cloud_plain_text(text, span_start, span_duration, max_chars=80):
+    """Split flat cloud transcript text into proportionally timed segments."""
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return []
+    raw_parts = re.split(r"(?<=[.!?。！？])\s+|(?<=[。！？])", cleaned)
+    chunks = []
+    buf = ""
+    for part in raw_parts:
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) > max_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            words = part.split(" ")
+            if len(words) > 1:
+                cur = ""
+                for w in words:
+                    cand = f"{cur} {w}".strip() if cur else w
+                    if len(cand) > max_chars and cur:
+                        chunks.append(cur)
+                        cur = w
+                    else:
+                        cur = cand
+                if cur:
+                    chunks.append(cur)
+            else:
+                for i in range(0, len(part), max_chars):
+                    chunks.append(part[i : i + max_chars])
+            continue
+        cand = f"{buf} {part}".strip() if buf else part
+        if len(cand) <= max_chars:
+            buf = cand
+        else:
+            chunks.append(buf)
+            buf = part
+    if buf:
+        chunks.append(buf)
+    if not chunks:
+        chunks = [cleaned]
+
+    total_weight = sum(max(1, len(c)) for c in chunks)
+    cursor = float(span_start)
+    dur = max(float(span_duration or 0.0), float(len(chunks)) * 1.5)
+    timed = []
+    for idx, chunk in enumerate(chunks):
+        if idx == len(chunks) - 1:
+            end_t = float(span_start) + dur
+        else:
+            share = dur * (max(1, len(chunk)) / total_weight)
+            end_t = min(float(span_start) + dur, cursor + max(0.4, share))
+        timed.append((cursor, max(cursor + 0.2, end_t), chunk))
+        cursor = end_t
+    return timed
+
+
+def _transcribe_openai_cloud(file_path, model_id, total_duration, language=None):
+    """Cloud ASR through any OpenAI-compatible /audio/transcriptions endpoint."""
+    from types import SimpleNamespace
+
+    import requests
+
+    api_key = (
+        os.environ.get("ASR_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    ).strip()
+    if not api_key:
+        raise RuntimeError("云端转录需要 ASR_API_KEY 或 OPENAI_API_KEY 环境变量")
+    base = (
+        os.environ.get("ASR_API_BASE")
+        or os.environ.get("OPENAI_API_BASE")
+        or "https://api.openai.com/v1"
+    ).strip().rstrip("/")
+    chunk_sec = 5400.0
+    out = []
+    start = 0.0
+    span = total_duration or 0.0
+    supports_verbose = "gpt-4o" not in str(model_id or "").lower()
+    while True:
+        duration = min(chunk_sec, span - start) if span else chunk_sec
+        mp3_path = _extract_mp3_for_cloud(file_path, start, duration)
+        if not mp3_path:
+            raise RuntimeError(f"ffmpeg 抽取云端转录音频失败 ({start:.0f}s)")
+        try:
+            def _post_chunk(use_verbose):
+                data = {"model": model_id}
+                if use_verbose:
+                    data["response_format"] = "verbose_json"
+                    data["timestamp_granularities[]"] = "segments"
+                else:
+                    data["response_format"] = "json"
+                if language:
+                    data["language"] = language
+                with open(mp3_path, "rb") as handle:
+                    return requests.post(
+                        f"{base}/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        files={"file": handle},
+                        data=data,
+                        timeout=1800,
+                    )
+
+            response = _post_chunk(supports_verbose)
+            if (
+                supports_verbose
+                and response.status_code == 400
+                and (
+                    "verbose_json" in (response.text or "")
+                    or "response_format" in (response.text or "")
+                )
+            ):
+                supports_verbose = False
+                response = _post_chunk(False)
+            response.raise_for_status()
+            payload = response.json()
+        finally:
+            try:
+                os.remove(mp3_path)
+            except OSError:
+                pass
+        segments = payload.get("segments") or []
+        if segments:
+            for seg in segments:
+                out.append(
+                    serialize_segment(
+                        SimpleNamespace(
+                            start=float(seg.get("start", 0) or 0) + start,
+                            end=float(seg.get("end", 0) or 0) + start,
+                            text=(seg.get("text") or "").strip(),
+                            words=None,
+                        )
+                    )
+                )
+        elif (payload.get("text") or "").strip():
+            for seg_start, seg_end, seg_text in _split_cloud_plain_text(
+                payload.get("text"), start, duration
+            ):
+                out.append(
+                    serialize_segment(
+                        SimpleNamespace(
+                            start=seg_start,
+                            end=seg_end,
+                            text=seg_text,
+                            words=None,
+                        )
+                    )
+                )
+        if span:
+            pct = min(99.0, round(((start + duration) / span) * 100, 1))
+            print(f"Progress: {pct}% (云端转录 {start:.0f}-{start + duration:.0f}s)", flush=True)
+            start += duration
+            if start >= span - 0.5:
+                break
+        else:
+            break
+    return out
+
+
+def _transcribe_mlx_primary(file_path, model_name, language=None, total_duration=0):
+    segs = transcribe_mlx(
+        file_path,
+        model_name=model_name,
+        language=language,
+        total_duration=total_duration or 0,
+    )
+    return [serialize_segment(s) for s in segs]
+
 def save_checkpoint(path, segments):
     """Saves transcription state atomically using a temporary file."""
     temp_path = path + ".tmp"
@@ -1224,7 +1549,7 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
         # has a different language (i.e. there's a language boundary here)
         next_lang = all_segs[idx + 1][2] if idx + 1 < len(all_segs) else None
         if (next_lang and next_lang != lang and seg_end - seg_start >= 3.0
-                and lang in ('ja', 'en', 'zh') and next_lang in ('ja', 'en', 'zh')):
+                and lang in ALLOWED_LANGS and next_lang in ALLOWED_LANGS):
             # Sliding window from front to back: 2s windows with 1s step
             # to find the approximate switch point, then 1s windows with
             # 0.5s step to refine. Scan only the last 6s of the segment.
@@ -1276,23 +1601,23 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
             refined_segs.append((seg_start, seg_end, lang, prob))
 
     # Group consecutive same-language segments
-    all_segs = refined_segs
+    all_segs = _absorb_language_blips(refined_segs)
     groups = []
     cur_lang = all_segs[0][2]
     cur_start, cur_end = all_segs[0][0], all_segs[0][1]
-    cur_min_prob = all_segs[0][3]
+    cur_probs = [all_segs[0][3]]
     for seg_start, seg_end, lang, prob in all_segs[1:]:
         if lang == cur_lang:
             cur_end = seg_end
-            cur_min_prob = min(cur_min_prob, prob)
+            cur_probs.append(prob)
         else:
-            groups.append((cur_start, cur_end, cur_lang, cur_min_prob))
-            cur_start, cur_end, cur_lang, cur_min_prob = seg_start, seg_end, lang, prob
-    groups.append((cur_start, cur_end, cur_lang, cur_min_prob))
+            groups.append((cur_start, cur_end, cur_lang, _representative_confidence(cur_probs)))
+            cur_start, cur_end, cur_lang, cur_probs = seg_start, seg_end, lang, [prob]
+    groups.append((cur_start, cur_end, cur_lang, _representative_confidence(cur_probs)))
     print(f"🌐 Grouped into {len(groups)} language segments. Transcribing with main model...", flush=True)
     info = type('Info', (), {'language': 'multilang', 'language_probability': 1.0})()
     import tempfile
-    for i, (g_start, g_end, g_lang, g_min_prob) in enumerate(groups):
+    for i, (g_start, g_end, g_lang, g_confidence) in enumerate(groups):
         overall_pct = g_start / total_duration * 100 if total_duration > 0 else 0
         print(f"Progress: {min(99.0, overall_pct):.1f}% (Transcribing {g_start:.0f}-{g_end:.0f}s as {g_lang})", flush=True)
         # Extract this group's audio as a temp WAV using ffmpeg, then
@@ -1323,7 +1648,8 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
                         sub_wav.close()
                         try:
                             import subprocess as _sp
-                            _sp.run([FFMPEG_EXE, '-y', '-ss', str(sub_start), '-t', str(sub_dur),
+                            _sp.run([FFMPEG_EXE, '-y', '-ss', str(sub_start),
+                                    '-t', str(_padded_extract_duration(sub_start, sub_dur, total_duration)),
                                     '-i', file_path, '-vn', '-ac', '1', '-ar', '16000',
                                     '-f', 'wav', sub_wav.name], capture_output=True, timeout=60)
                         except:
@@ -1333,7 +1659,7 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
                         sub_kwargs.pop("clip_timestamps", None)
                         sub_kwargs.pop("language", None)
                         sub_kwargs["vad_filter"] = False
-                        if g_lang and g_lang != "auto" and g_min_prob >= 0.80:
+                        if g_lang and g_lang != "auto" and g_confidence >= 0.80:
                             sub_kwargs["language"] = g_lang
                         try:
                             t_input = sub_wav.name if sub_wav and os.path.exists(sub_wav.name) else file_path
@@ -1343,6 +1669,8 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
                                 sub_kwargs["clip_timestamps"] = [float(sub_start), float(sub_end)]
                             seg_iter, info_local = model.transcribe(t_input, **sub_kwargs)
                             seg_list = list(seg_iter)
+                            if sub_wav and os.path.exists(sub_wav.name):
+                                seg_list = _drop_segments_past(seg_list, sub_dur)
                             sub_lang = getattr(info_local, 'language', g_lang)
                             # MLX fallback
                             if seg_list and sub_dur > 3.0:
@@ -1403,7 +1731,8 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
         tmp_wav.close()
         try:
             import subprocess as _sp
-            _extract_cmd = [FFMPEG_EXE, '-y', '-ss', str(g_start), '-t', str(g_duration),
+            _extract_cmd = [FFMPEG_EXE, '-y', '-ss', str(g_start),
+                            '-t', str(_padded_extract_duration(g_start, g_duration, total_duration)),
                             '-i', file_path, '-vn', '-ac', '1', '-ar', '16000',
                             '-f', 'wav', tmp_wav.name]
             _sp.run(_extract_cmd, capture_output=True, timeout=60)
@@ -1417,11 +1746,11 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
         group_kwargs.pop("language", None)
         group_kwargs["vad_filter"] = False
         LANG_CONFIDENCE_THRESHOLD = 0.80
-        if g_lang and g_lang != "auto" and g_min_prob >= LANG_CONFIDENCE_THRESHOLD:
+        if g_lang and g_lang != "auto" and g_confidence >= LANG_CONFIDENCE_THRESHOLD:
             group_kwargs["language"] = g_lang
-            print(f"   Language: {g_lang} (confidence >= {g_min_prob:.2f})", flush=True)
+            print(f"   Language: {g_lang} (confidence >= {g_confidence:.2f})", flush=True)
         else:
-            print(f"   Language: auto (min confidence {g_min_prob:.2f} < {LANG_CONFIDENCE_THRESHOLD})", flush=True)
+            print(f"   Language: auto (confidence {g_confidence:.2f} < {LANG_CONFIDENCE_THRESHOLD})", flush=True)
         try:
             transcribe_input = tmp_wav.name if tmp_wav and os.path.exists(tmp_wav.name) else file_path
             if tmp_wav and os.path.exists(tmp_wav.name):
@@ -1430,6 +1759,8 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
                 group_kwargs["clip_timestamps"] = [float(g_start), float(g_end)]
             seg_iter, _ = model.transcribe(transcribe_input, **group_kwargs)
             seg_list = list(seg_iter)
+            if tmp_wav and os.path.exists(tmp_wav.name):
+                seg_list = _drop_segments_past(seg_list, g_duration)
             # Check if transcription covered the full group duration.
             # If the last segment ends much earlier than the group end,
             # faster-whisper may have silently dropped speech. Fall back
@@ -1454,6 +1785,8 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
                             # correctly transcribes English speech, while
                             # Japanese Whisper mistranslates it).
                             mlx_list = list(mlx_segs)
+                            if tmp_wav and os.path.exists(tmp_wav.name):
+                                mlx_list = _drop_segments_past(mlx_list, g_duration)
                             if mlx_list and tmp_wav and os.path.exists(tmp_wav.name):
                                 mlx_last_end = getattr(mlx_list[-1], 'end', 0)
                                 mlx_coverage = mlx_last_end / g_duration if g_duration > 0 else 1.0
@@ -1532,6 +1865,11 @@ def main():
         default=DEFAULT_MODEL_SIZE,
         help="Whisper model name/path, or source-subs to use downloaded captions",
     )
+    parser.add_argument(
+        "--fallback-model",
+        default=DEFAULT_MODEL_SIZE,
+        help="Fallback local model when source-subs finds no usable caption",
+    )
     parser.add_argument("--output", default=None, help="Output directory for SRT")
     parser.add_argument("--no-gui", action="store_true", help="Run without UI progress")
     parser.add_argument(
@@ -1568,8 +1906,8 @@ def main():
         raw_model_name.lower() in SOURCE_SUBTITLE_MODELS or args.quick
     )
     fallback_model_name = (
-        DEFAULT_MODEL_SIZE
-        if raw_model_name.lower() in SOURCE_SUBTITLE_MODELS
+        ((args.fallback_model or DEFAULT_MODEL_SIZE).strip() or DEFAULT_MODEL_SIZE)
+        if source_subtitle_requested
         else raw_model_name
     )
 
@@ -1632,7 +1970,9 @@ def main():
                 print(f"❌ Source-subtitle transcription failed: {e}. Falling back to Whisper.")
             print(f"⚠️ No usable source subtitle. Falling back to {fallback_model_name}.")
             raw_model_name = fallback_model_name
-
+        
+        engine, engine_model = _resolve_transcription_engine(raw_model_name)
+        
         total_duration = get_duration(file_path)
 
         # UI
@@ -1704,6 +2044,24 @@ def main():
             print(f"✅ Transcription already completed ({clip_start:.1f}s / {total_duration:.1f}s). Skipping to output.", flush=True)
             segments = []
             skip_loop_progress = True
+        elif engine in ("openai-cloud", "mlx"):
+            # Cloud / MLX engines return complete segment lists, so they fill
+            # segments_list directly and skip the faster-whisper loop below.
+            if args.multilang:
+                print("⚠️ --multilang 仅支持本地 faster-whisper 路径，本次忽略。", flush=True)
+            print(f"🧠 Transcription engine: {engine} ({engine_model})", flush=True)
+            if engine == "openai-cloud":
+                cloud_segments = _transcribe_openai_cloud(
+                    file_path, engine_model, total_duration, kwargs.get("language")
+                )
+            else:
+                cloud_segments = _transcribe_mlx_primary(
+                    file_path, engine_model, kwargs.get("language"), total_duration
+                )
+            segments_list.extend(cloud_segments)
+            save_checkpoint(checkpoint_path, segments_list)
+            segments = []
+            skip_loop_progress = True
         else:
             # --- Transcription Engine Selection ---
             skip_loop_progress = False
@@ -1730,12 +2088,14 @@ def main():
                 if "language" not in kwargs:
                     detected_language = _source_metadata_language(file_path)
                     detected_probability = 1.0 if detected_language else 0.0
+                    detected_agreement = 0.0
                     if not detected_language:
-                        detected_language, detected_probability = _detect_audio_language(
+                        detected_language, detected_probability, detected_agreement = _detect_audio_language(
                             model, file_path
                         )
                     if _apply_detected_language(
-                        kwargs, detected_language, detected_probability
+                        kwargs, detected_language, detected_probability,
+                        agreement=detected_agreement,
                     ):
                         print(
                             f"🌐 Pinned chunk language: {kwargs['language']} "
