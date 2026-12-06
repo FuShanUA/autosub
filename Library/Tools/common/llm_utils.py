@@ -81,6 +81,7 @@ class LLMProvider(Enum):
     SILICONFLOW = "siliconflow"
     VERTEX = "vertex"
     MINIMAX = "minimax"
+    CUSTOM = "custom"
 
 class RateLimiter:
     """Thread-safe rate limiter with adaptive 429 backoff."""
@@ -310,6 +311,7 @@ class LLMClient:
             LLMProvider.SILICONFLOW: os.environ.get("SILICONFLOW_API_KEY"),
             LLMProvider.VERTEX: os.environ.get("VERTEX_SA_KEY_PATH") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"),
             LLMProvider.MINIMAX: os.environ.get("MINIMAX_API_KEY"),
+            LLMProvider.CUSTOM: os.environ.get("CUSTOM_API_KEY"),
         }
 
         # Apply default gcloud application default credentials path if not specified
@@ -849,6 +851,18 @@ class LLMClient:
             return self._call_vertex(model_name, content, api_key)
         elif provider == LLMProvider.MINIMAX:
             return self._call_openai_compatible(model_name, content, "https://api.minimaxi.com/v1", api_key, disable_thinking=disable_thinking)
+        elif provider == LLMProvider.CUSTOM:
+            base_url = self._normalize_openai_base_url(os.environ.get("CUSTOM_API_BASE"))
+            if not base_url:
+                raise Exception("自定义厂商缺少 CUSTOM_API_BASE 环境变量")
+            return self._call_openai_compatible(
+                model_name,
+                content,
+                base_url,
+                api_key,
+                disable_thinking=disable_thinking,
+                request_timeout=request_timeout,
+            )
         return None
 
     def generate_content(
@@ -1220,6 +1234,7 @@ class LLMClient:
             ],
             LLMProvider.MINIMAX: ["minimax-m3", "abab7-chat", "abab6.5g-chat"]
         }
+        curated_defaults[LLMProvider.CUSTOM] = []
 
         api_key = self.api_keys.get(provider)
         if not api_key:
@@ -1234,6 +1249,9 @@ class LLMClient:
             LLMProvider.SILICONFLOW: "https://api.siliconflow.cn/v1",
             LLMProvider.MINIMAX: "https://api.minimaxi.com/v1"
         }
+        custom_base = self._normalize_openai_base_url(os.environ.get("CUSTOM_API_BASE"))
+        if custom_base:
+            base_urls[LLMProvider.CUSTOM] = custom_base
 
         base_url = base_urls.get(provider)
         if not base_url:

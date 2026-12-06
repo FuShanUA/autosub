@@ -137,6 +137,17 @@ class TestAutoSubGUIEditing(unittest.TestCase):
         self.assertIn(self.gui.model_tab, model_ancestors)
         self.assertNotIn(self.gui.tab1, model_ancestors)
 
+    def test_custom_transcription_model_round_trip_and_picker(self):
+        custom = "/tmp/ct2-model"
+        self.assertEqual(autosub_gui.transcription_model_value(custom), custom)
+        self.assertEqual(autosub_gui.transcription_model_label(custom), custom)
+        self.assertEqual(
+            autosub_gui.transcription_model_value("源字幕（如有）"), "source-subs"
+        )
+        with patch("autosub_gui.filedialog.askdirectory", return_value=custom):
+            self.gui._browse_transcription_model()
+        self.assertEqual(self.gui.whisper_var.get(), custom)
+
     def test_video_range_updates_download_times(self):
         self.gui.video_range.set_duration(600, start=60, end=180)
         self.gui._on_preview_range(30, 90)
@@ -284,6 +295,18 @@ class TestAutoSubGUIEditing(unittest.TestCase):
         self.assertEqual(style.winfo_y(), model.winfo_y())
         self.assertEqual(style.winfo_y(), task.winfo_y())
         self.assertEqual(style.winfo_y(), output.winfo_y())
+
+    def test_custom_vendor_shows_base_url_field(self):
+        self.gui.vendor_var.set("Alibaba (Bailian)")
+        self.gui._sync_custom_vendor_visibility()
+        self.assertEqual(self.gui.custom_base_wrap.winfo_manager(), "")
+
+        self.gui.vendor_var.set("自定义 (OpenAI 兼容)")
+        self.gui._sync_custom_vendor_visibility()
+        self.assertEqual(self.gui.custom_base_wrap.winfo_manager(), "grid")
+
+        self.gui.custom_base_url_var.set("https://example.com/v1")
+        self.assertEqual(os.environ.get("CUSTOM_API_BASE"), "https://example.com/v1")
 
     def test_log_area_has_only_the_internal_scrollbar(self):
         self.assertFalse(hasattr(self.gui, "log_scrollbar"))

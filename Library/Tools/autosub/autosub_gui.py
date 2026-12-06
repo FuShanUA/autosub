@@ -1253,6 +1253,7 @@ class AutoSubGUI:
             "Alibaba (Bailian)": "dashscope",
             "MiniMax": "minimax"
         }
+        self.vendor_map["自定义 (OpenAI 兼容)"] = "custom"
 
         # Vendor Env Keys Mapping
         self.vendor_env_keys = {
@@ -1266,6 +1267,7 @@ class AutoSubGUI:
             "Alibaba (Bailian)": "DASHSCOPE_API_KEY",
             "MiniMax": "MINIMAX_API_KEY"
         }
+        self.vendor_env_keys["自定义 (OpenAI 兼容)"] = "CUSTOM_API_KEY"
 
         self.settings = self.load_settings()
         self.vendor_default_models = self.settings.get("vendor_default_models", {})
@@ -1483,6 +1485,7 @@ class AutoSubGUI:
             "llm_vendor": "Alibaba (Bailian)",
             "llm_model": DEFAULTS.get("llm_model", "glm-5.2"),
             "api_key": "", "model": "large-v2", "style": "auto",
+            "custom_base_url": "",
             "trans_mode": "balanced", "quick": False, "remove_ads": False,
             "remove_sensitive": False, "sensitive_level": "strict",
             "ad_detector": "auto", "ad_cut_mode": "auto", "quality": "high",
@@ -1772,21 +1775,30 @@ class AutoSubGUI:
         configured_model = str(self.settings.get("model", "large-v2"))
         if self.settings.get("quick") and configured_model != "source-subs":
             configured_model = "source-subs"
-        self.whisper_var = tk.StringVar(
-            value=transcription_model_label(configured_model)
-        )
-        self._combo(
-            fm,
+        whisper_label = transcription_model_label(configured_model)
+        whisper_values = [
+            SOURCE_SUBTITLE_MODEL_LABEL,
+            "large-v3",
+            "large-v2",
+            "medium",
+            "small",
+        ]
+        # A persisted custom model (HF repo id or local path) stays selectable.
+        if whisper_label not in whisper_values:
+            whisper_values.append(whisper_label)
+        self.whisper_var = tk.StringVar(value=whisper_label)
+        whisper_wrap = ctk.CTkFrame(fm, fg_color="transparent")
+        whisper_wrap.grid(row=2, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        self.whisper_combo = self._combo(
+            whisper_wrap,
             variable=self.whisper_var,
-            values=[
-                SOURCE_SUBTITLE_MODEL_LABEL,
-                "large-v3",
-                "large-v2",
-                "medium",
-                "small",
-            ],
+            values=whisper_values,
             width=150,
-        ).grid(row=2, column=1, sticky="w", padx=(6, 0), pady=FIELD_ROW_PADY)
+        )
+        self.whisper_combo.pack(side="left")
+        self._button(
+            whisper_wrap, "本地", self._browse_transcription_model, width=64
+        ).pack(side="left", padx=(6, 0))
         self.multilang_var = tk.BooleanVar(value=bool(self.settings.get("multilang", False)))
         self._checkbox(fm, "多语言检测（混合语言视频自动分段检测）", self.multilang_var).grid(
             row=2, column=2, columnspan=3, sticky="w", padx=(24, 0), pady=FIELD_ROW_PADY
@@ -1800,6 +1812,21 @@ class AutoSubGUI:
         notes_wrap.grid(row=3, column=4, sticky="e", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
         ctk.CTkLabel(notes_wrap, text="术语注释").pack(side="left", padx=(0, 6))
         self._choice_combo(notes_wrap, "notes_level", NOTES_LEVELS, width=150).pack(side="left")
+
+        # Custom OpenAI-compatible endpoint fields, visible only for 自定义.
+        self.custom_base_label = ctk.CTkLabel(fm, text="API Base")
+        self.custom_base_label.grid(row=4, column=0, sticky="e", pady=FIELD_ROW_PADY)
+        self.custom_base_url_var = tk.StringVar(
+            value=str(self.settings.get("custom_base_url", "")).strip()
+        )
+        self.custom_base_wrap = self._text_entry(fm, self.custom_base_url_var, width=320)
+        self.custom_base_wrap.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(6, 6), pady=FIELD_ROW_PADY)
+        self.custom_base_hint = ctk.CTkLabel(
+            fm, text="OpenAI 兼容 /v1", text_color="#86868B"
+        )
+        self.custom_base_hint.grid(row=4, column=4, sticky="w", padx=(FORM_PAIR_GAP, 0), pady=FIELD_ROW_PADY)
+        self.custom_base_url_var.trace_add("write", lambda *_a: self._sync_custom_env())
+        self._sync_custom_vendor_visibility()
 
         # 2.5 Video processing (Parent: tab1)
         fp = self._section_frame(left_stack, "影片处理")
@@ -3567,6 +3594,12 @@ class AutoSubGUI:
             self.input_var.set(f)
             self._queue_preview_load()
 
+    def _browse_transcription_model(self):
+        """Pick a local faster-whisper model directory as the custom model."""
+        path = filedialog.askdirectory(title="选择本地 faster-whisper 模型目录")
+        if path:
+            self.whisper_var.set(path)
+
     def _download_time_args(self):
         """Return the persisted start/end values as autosub.py CLI flags."""
         args = []
@@ -4317,9 +4350,26 @@ class AutoSubGUI:
 
     def on_vendor_change(self, event=None):
         v_name = self.vendor_var.get()
+        self._sync_custom_env()
+        self._sync_custom_vendor_visibility()
         threading.Thread(target=self.fetch_models_async, args=(v_name,), daemon=True).start()
         env_key = self.vendor_env_keys.get(v_name, "GEMINI_API_KEY")
         self.update_key_editor(v_name, env_key)
+
+    def _sync_custom_env(self):
+        """Expose the custom endpoint to llm_utils via process environment."""
+        base = getattr(self, "custom_base_url_var", None)
+        base_value = base.get().strip() if base else ""
+        if base_value:
+            os.environ["CUSTOM_API_BASE"] = base_value
+
+    def _sync_custom_vendor_visibility(self):
+        show = self.vendor_var.get() == "自定义 (OpenAI 兼容)"
+        for widget in (self.custom_base_label, self.custom_base_wrap, self.custom_base_hint):
+            if show:
+                widget.grid()
+            else:
+                widget.grid_remove()
 
     def on_model_select(self, event=None):
         """Prevent selecting separator rows in the model dropdown."""
@@ -4379,9 +4429,14 @@ class AutoSubGUI:
             v_id_str = self.vendor_map.get(v_name, "gemini")
             provider = LLMProvider(v_id_str)
 
+            is_custom = v_id_str == "custom"
+            if is_custom:
+                self._sync_custom_env()
+
             # Show loading state
-            self.root.after(0, lambda: self.llm_combo.configure(values=["正在获取模型列表..."]))
-            self.root.after(0, lambda: self.llm_model_var.set("正在获取..."))
+            if not is_custom:
+                self.root.after(0, lambda: self.llm_combo.configure(values=["正在获取模型列表..."]))
+                self.root.after(0, lambda: self.llm_model_var.set("正在获取..."))
 
             client = LLMClient()
             # Pass the API key from the GUI if it exists, but ONLY if not masked asterisks!
@@ -4400,15 +4455,20 @@ class AutoSubGUI:
                 elif self.llm_model_var.get() not in models:
                     self.root.after(0, lambda: self.llm_model_var.set(models[0]))
             else:
-                self.root.after(0, lambda: self.llm_combo.configure(values=["未发现可用模型"]))
-                self.root.after(0, lambda: self.llm_model_var.set("无模型"))
-                self.root.after(0, lambda: self.log(f"⚠️ 厂商 {v_name} 未返回任何模型，请检查 API Key 或网络"))
+                if is_custom:
+                    # Custom endpoints may not expose /models; keep free input.
+                    self.root.after(0, lambda: self.llm_combo.configure(values=[]))
+                else:
+                    self.root.after(0, lambda: self.llm_combo.configure(values=["未发现可用模型"]))
+                    self.root.after(0, lambda: self.llm_model_var.set("无模型"))
+                    self.root.after(0, lambda: self.log(f"⚠️ 厂商 {v_name} 未返回任何模型，请检查 API Key 或网络"))
         except Exception as e:
             import traceback
             err_msg = f"获取模型失败 ({v_name}): {str(e)}"
             self.root.after(0, lambda: self.log(f"❌ {err_msg}"))
-            self.root.after(0, lambda: self.llm_combo.configure(values=["获取失败"]))
-            self.root.after(0, lambda: self.llm_model_var.set("错误"))
+            if self.vendor_map.get(v_name, "gemini") != "custom":
+                self.root.after(0, lambda: self.llm_combo.configure(values=["获取失败"]))
+                self.root.after(0, lambda: self.llm_model_var.set("错误"))
             print(traceback.format_exc())
 
     def test_connection(self):
@@ -4420,6 +4480,7 @@ class AutoSubGUI:
         threading.Thread(target=self.run_connection_test, args=(v_name, m_name, api_key), daemon=True).start()
 
     def run_connection_test(self, v_name, m_name, api_key):
+        self._sync_custom_env()
         try:
             from llm_utils import LLMProvider, LLMClient
             v_id_str = self.vendor_map.get(v_name, "gemini")
@@ -4568,6 +4629,7 @@ class AutoSubGUI:
         if os.path.exists(venv_py):
             py_exe = venv_py
         cmd = [py_exe, AUTOSUB_SCRIPT, v, "--headless"]
+        self._sync_custom_env()
         cmd.extend([
             "--model",
             transcription_model_value(self.whisper_var.get()),
@@ -5650,6 +5712,7 @@ class AutoSubGUI:
         data = {
             "input": self.input_var.get(),
             "output_dir": self.output_dir_var.get(),
+            "custom_base_url": self.custom_base_url_var.get().strip(),
             "download_start": self.download_start_var.get().strip(),
             "download_end": self.download_end_var.get().strip(),
             "vendor": self.vendor_var.get(),

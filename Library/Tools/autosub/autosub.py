@@ -136,6 +136,7 @@ VENDOR_MAP = {
     "SiliconFlow": "siliconflow",
     "MiniMax": "minimax"
 }
+VENDOR_MAP["自定义 (OpenAI 兼容)"] = "custom"
 
 import multiprocessing
 import filecmp
