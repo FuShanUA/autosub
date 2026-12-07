@@ -45,6 +45,101 @@ class TestBiliUploadCovers(unittest.TestCase):
         shutil.rmtree(self.temp_dir)
         sys.modules.pop("bili_upload_under_test", None)
 
+    def _typelist(self):
+        return {
+            "typelist": [
+                {
+                    "id": 36,
+                    "name": "知识",
+                    "show": True,
+                    "children": [
+                        {"id": 207, "name": "财经商业", "show": True,
+                         "description": "财经/商业/经济金融/互联网等"},
+                        {"id": 209, "name": "职业职场", "show": True,
+                         "description": "职场技能、职业分享、行业分析、求职规划等"},
+                    ],
+                },
+                {
+                    "id": 188,
+                    "name": "科技",
+                    "show": True,
+                    "children": [
+                        {"id": 230, "name": "软件应用", "show": True,
+                         "description": "围绕各类系统软件、应用软件、网站的相关视频"},
+                        {"id": 231, "name": "计算机技术", "show": True,
+                         "description": "软硬件开发/人工智能/大数据/深度学习/IT运维等"},
+                    ],
+                },
+                {
+                    "id": 160,
+                    "name": "生活",
+                    "show": True,
+                    "children": [
+                        {"id": 21, "name": "日常", "show": True,
+                         "description": "一般日常向的生活类视频"},
+                    ],
+                },
+                {
+                    "id": 211,
+                    "name": "美食",
+                    "show": True,
+                    "children": [
+                        {"id": 212, "name": "美食侦探", "show": True,
+                         "description": "探店、街边美食、饮食文化"},
+                    ],
+                },
+            ]
+        }
+
+    def test_smart_partition_resolves_current_official_tids(self):
+        typelist = self._typelist()
+
+        self.assertEqual(
+            self.module.get_smart_partition(
+                typelist, "AI工程师求职经验", "", category_name="知识-职业职场 (209)"
+            ),
+            (209, "知识-职业职场"),
+        )
+        self.assertEqual(
+            self.module.get_smart_partition(
+                typelist, "Databricks CEO谈数据平台", "大数据和AI基础设施"
+            ),
+            (231, "科技-计算机技术"),
+        )
+        self.assertEqual(
+            self.module.get_smart_partition(
+                typelist, "基金经理谈市场", "投资和股票"
+            ),
+            (207, "知识-财经商业"),
+        )
+        self.assertEqual(
+            self.module.get_smart_partition(
+                typelist, "工程师求职经验", "面试和职业规划"
+            ),
+            (209, "知识-职业职场"),
+        )
+
+    def test_smart_partition_rejects_stale_explicit_tid(self):
+        typelist = self._typelist()
+
+        self.assertTrue(self.module._partition_exists(typelist, 209))
+        self.assertFalse(self.module._partition_exists(typelist, 999))
+
+    def test_explicit_tid_must_match_its_label(self):
+        typelist = self._typelist()
+
+        self.assertEqual(
+            self.module._validate_explicit_partition(
+                typelist, 209, "知识-职业职场 (209)"
+            ),
+            209,
+        )
+        self.assertIsNone(
+            self.module._validate_explicit_partition(
+                typelist, 212, "资讯-热点 (212)"
+            )
+        )
+
     def test_bili_covers_use_shared_platform_generator(self):
         calls = []
         wide = os.path.join(self.temp_dir, "video.cover.bili.jpg")

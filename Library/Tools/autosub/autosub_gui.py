@@ -2392,7 +2392,6 @@ class AutoSubGUI:
             "知识-社科·法律·心理 (124)",
             "影视-AI影像 (259)",
             "音乐-AI音乐 (265)",
-            "资讯-热点 (212)",
             "生活-日常 (21)"
         ]
         # Three panels share the container width, so 分区 gets its own row

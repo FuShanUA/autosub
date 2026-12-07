@@ -2835,7 +2835,7 @@ class AutoSubStudioGUI(AutoSubGUI):
             "智能识别 (Auto)", "科技-计算机技术 (231)", "科技-软件应用 (230)",
             "科技-数码 (95)", "知识-科学科普 (201)", "知识-财经商业 (207)",
             "知识-职业职场 (209)", "知识-社科·法律·心理 (124)",
-            "影视-AI影像 (259)", "音乐-AI音乐 (265)", "资讯-热点 (212)", "生活-日常 (21)",
+            "影视-AI影像 (259)", "音乐-AI音乐 (265)", "生活-日常 (21)",
         ]
         self.bili_tid_combo = self._s_combo(right_b, variable=self.bili_tid_var, values=bili_partitions)
         self.bili_tid_combo.pack(fill="x")
