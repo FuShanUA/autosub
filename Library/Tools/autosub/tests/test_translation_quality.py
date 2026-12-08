@@ -47,6 +47,25 @@ except ModuleNotFoundError:
 
 
 class TranslationDetectionTests(unittest.TestCase):
+    def test_quality_timeout_scales_with_block_count(self):
+        self.assertEqual(smart_translate._quality_timeout_for_blocks([]), 900.0)
+        self.assertEqual(
+            smart_translate._quality_timeout_for_blocks([{"index": i} for i in range(200)]),
+            900.0,
+        )
+        self.assertEqual(
+            smart_translate._quality_timeout_for_blocks(
+                [{"index": i} for i in range(597)]
+            ),
+            1492.5,
+        )
+        self.assertEqual(
+            smart_translate._quality_timeout_for_blocks(
+                [{"index": i} for i in range(2000)]
+            ),
+            3600.0,
+        )
+
     def test_non_speech_marker_is_not_untranslated(self):
         self.assertFalse(smart_translate.is_untranslated({"lines": ["（杂音）"]}))
 

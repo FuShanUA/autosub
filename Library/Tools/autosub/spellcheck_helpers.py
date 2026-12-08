@@ -26,7 +26,7 @@ These names were identified as ASR misspellings across the full transcript. You 
         mandatory_section = ""
 
     prompt = f"""You are an expert subtitle editor.
-Your task is to review the following English subtitle transcript and perform **Strict Context-Aware Acoustic/Phonetic Spellchecking** on proper nouns, names, company names, industry platforms, AND cross-block consistency errors.
+Your task is to review the following English subtitle transcript and perform **Strict Context-Aware Acoustic/Phonetic Spellchecking** on proper nouns, names, companies, institutions, financial/technical terms, industry platforms, ASR word-segmentation errors, AND cross-block consistency errors.
 {mandatory_section}
 ### CRITICAL RULES TO PREVENT OVER-CORRECTION:
 1. **Strict Phonetic/Acoustic Similarity**: Correct proper nouns ONLY if they sound almost identical to a glossary term (e.g., "Trey Stevens" -> "Trae Stephens", "Alex Carp" -> "Alex Karp"). Do NOT map different names or words.
@@ -38,6 +38,8 @@ Your task is to review the following English subtitle transcript and perform **S
 5. **No Translation**: Keep the text in English.
 6. **No Style Alterations**: Do NOT rewrite general conversational phrases, change punctuation, or alter the sentence structure (EXCEPT for rule 4 cross-block consistency fixes).
 7. **Keep Original if Unsure**: If there is no clear acoustic mistake or cross-block inconsistency, keep the transcriber's text exactly as-is.
+8. **Context Plausibility**: If an entity is semantically impossible in its domain but is phonetically close to a well-known entity, correct it. In a finance context mentioning SWIFT and HSBC, "Sand Chart" should become "Standard Chartered"; "EBD EBDA" should become "EBITDA".
+9. **Repair Split Words**: Join obvious ASR fragments into the real domain term, such as "kaj il lion" -> "kajillion" and "rug g ing" -> "rugging".
 
 ### CORRECT GLOSSARY TERMS & NAMES:
 {terms_formatted}

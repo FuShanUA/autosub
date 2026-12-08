@@ -36,10 +36,21 @@ class FakeNotesClient:
     def __init__(self, payload):
         self.payload = payload
         self.calls = 0
+        self.prompts = []
 
     def generate_content(self, prompt, **kwargs):
         self.calls += 1
+        self.prompts.append(prompt)
         return json.dumps(self.payload)
+
+
+class FakeTerminologyClient:
+    def __init__(self):
+        self.prompt = ""
+
+    def generate_content(self, prompt, **kwargs):
+        self.prompt = prompt
+        return "Balyasny -> Balyasny\nFigma -> Figma"
 
 
 class DetectAnnotationTermsTests(unittest.TestCase):
@@ -78,6 +89,17 @@ class DetectAnnotationTermsTests(unittest.TestCase):
         )
         self.assertEqual([n["term"] for n in notes], ["A"])
 
+    def test_clustered_proper_nouns_use_both_note_lanes(self):
+        client = FakeNotesClient([
+            {"index": 1, "term": "Pop Cat", "note": "加密货币项目", "kind": "proper_noun"},
+            {"index": 2, "term": "Murad", "note": "加密货币博主", "kind": "proper_noun"},
+            {"index": 3, "term": "Third", "note": "第三条应被丢弃", "kind": "proper_noun"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="standard",
+        )
+        self.assertEqual([n["term"] for n in notes], ["Pop Cat", "Murad"])
+
     def test_invalid_records_are_skipped(self):
         client = FakeNotesClient([
             {"index": 99, "term": "Ghost", "note": "不存在的块", "kind": "concept"},
@@ -89,8 +111,74 @@ class DetectAnnotationTermsTests(unittest.TestCase):
         )
         self.assertEqual([n["term"] for n in notes], ["CTOL"])
 
+    def test_note_prompt_sees_translation_and_full_video_context(self):
+        client = FakeNotesClient([])
+        smart_translate.detect_annotation_terms(
+            self.source_lines,
+            self.blocks,
+            client,
+            "m",
+            level="rich",
+            translated_lines={b["index"]: f"中文 {b['index']}" for b in self.blocks},
+            video_context="Ex-Palantir Interview",
+        )
+        self.assertIn("source 1 || 中文 1", client.prompts[0])
+        self.assertIn("Ex-Palantir Interview", client.prompts[0])
+        self.assertIn("should_annotate", client.prompts[0])
+        self.assertIn("陌生缩写", client.prompts[0])
+
+    def test_flags_asr_errors_and_already_explained_terms_are_skipped(self):
+        client = FakeNotesClient([
+            {"index": 1, "term": "Suggest date", "note": "疑似转写错误", "kind": "concept",
+             "is_asr_error": True},
+            {"index": 2, "term": "high agency", "note": "译文已解释", "kind": "concept",
+             "already_explained": True},
+            {"index": 3, "term": "Pop Cat", "note": "一个加密货币项目", "kind": "proper_noun"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="rich",
+        )
+        self.assertEqual([n["term"] for n in notes], ["Pop Cat"])
+
+    def test_video_subject_and_split_asr_terms_are_skipped(self):
+        source_lines = dict(self.source_lines)
+        source_lines["1"] = "Palantir Palantir Palantir Palantir"
+        source_lines["2"] = "rug g ing"
+        client = FakeNotesClient([
+            {"index": 1, "term": "Palantir", "note": "全片核心公司", "kind": "proper_noun"},
+            {"index": 2, "term": "rug g ing", "note": "切分错误", "kind": "concept"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            source_lines, self.blocks, client, "m", level="rich",
+            video_context="Ex-Palantir Interview",
+        )
+        self.assertEqual(notes, [])
+
     def test_off_level_is_not_a_budget(self):
         self.assertNotIn("off", smart_translate.NOTES_BUDGETS)
+
+    def test_translation_constraints_use_established_chinese_names(self):
+        constraints = smart_translate.ALIGNMENT_CONSTRAINTS
+        self.assertIn("Established Chinese Names", constraints)
+        self.assertIn("迈克·泰森", constraints)
+        self.assertIn("Institution Names Include Their Type", constraints)
+        self.assertIn("Reagan Library", constraints)
+        self.assertIn("Layer 1 公链", constraints)
+        self.assertIn("No Dangling Fragments", constraints)
+
+    def test_terminology_scan_includes_repeated_single_word_entities(self):
+        blocks = [
+            {"lines": ["The Balyasny risk team called."]},
+            {"lines": ["Balyasny hired him."]},
+            {"lines": ["Figma stock fell."]},
+        ]
+        client = FakeTerminologyClient()
+        result = smart_translate.scan_source_terminology(blocks, client, "m")
+        self.assertIn("Balyasny", client.prompt)
+        self.assertIn("Figma", client.prompt)
+        self.assertIn("Reagan Library -> 里根图书馆", client.prompt)
+        self.assertIn("Balyasny: Balyasny", result)
+        self.assertIn("Figma: Figma", result)
 
 
 class WriteAnnotationOutputsTests(unittest.TestCase):

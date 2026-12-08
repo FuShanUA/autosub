@@ -668,8 +668,8 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         self.assertEqual(merged[0], record)
         self.assertEqual(len(merged), 2)
 
-    def test_startup_input_keeps_only_unfinished_work(self):
-        """A completed saved task clears the input; unfinished work remains."""
+    def test_startup_input_keeps_last_attempt(self):
+        """Startup uses the saved input regardless of completion or failure."""
         import autosub_gui
 
         base_dir = os.path.join(self.temp_dir, "Projects")
@@ -699,7 +699,7 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
 
         self.assertEqual(
             autosub_gui.select_startup_input(records, complete_source, requirements),
-            "",
+            complete_source,
         )
         self.assertEqual(
             autosub_gui.select_startup_input(records, partial_source, requirements),
@@ -707,7 +707,7 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         )
         self.assertEqual(
             autosub_gui.select_startup_input(records, "", requirements),
-            partial_source,
+            "",
         )
 
         hardsub_path = os.path.join(partial_dir, "video_hardsub.mp4")

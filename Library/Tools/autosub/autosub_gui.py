@@ -520,21 +520,9 @@ def is_project_complete(record, requirements):
 
 
 def select_startup_input(records, saved_input, requirements):
-    """Keep a completed task out of the input box, but retain unfinished work."""
+    """Return the last attempted input, regardless of task outcome."""
     saved_input = str(saved_input or "").strip()
-    if saved_input:
-        record = find_history_record_for_input(records, saved_input)
-        if record and is_project_complete(record, requirements):
-            return ""
-        return saved_input
-
-    unfinished = next(
-        (item for item in records if not is_project_complete(item, requirements)),
-        None,
-    )
-    if unfinished:
-        return unfinished["source"] or unfinished["workdir"]
-    return ""
+    return saved_input
 
 
 _SYSTEM_FONT_CACHE = {}
@@ -811,7 +799,7 @@ NOTES_LEVEL_DEFAULT = "off"
 CHOICE_LABELS = {
     "trans_mode": {"balanced": "平衡", "paraphrase": "意译"},
     "style": {"auto": "智能检测", "casual": "口语", "formal": "正式", "edgy": "犀利"},
-    "notes_level": {"off": "关闭", "minimal": "精简", "standard": "标准", "rich": "详细"},
+    "notes_level": {"off": "关闭", "minimal": "少注", "standard": "常规", "rich": "多注"},
     "quality": {"standard": "标准", "high": "高画质", "lossless": "无损"},
     "ad_detector": {"auto": "自动", "visual": "画面检测", "llm": "大模型检测"},
     "ad_cut_mode": {"auto": "自动", "precise": "精确剪切", "reencode": "重编码", "legacy": "旧版"},
@@ -3686,16 +3674,11 @@ class AutoSubGUI:
             self._reset_preview_to_black()
 
     def _update_input_after_run(self, input_video):
-        """Clear a finished task, or retain it for the next upload-only retry."""
+        """Retain the attempted input for the next startup."""
         current_input = self.input_var.get().strip()
         if current_input and current_input != str(input_video):
             return
-        record = find_history_record_for_input(self.task_history, input_video)
-        if record and is_project_complete(record, self._history_requirements()):
-            self.input_var.set("")
-            self._persist_input_value("")
-        else:
-            self._persist_input_value(str(input_video))
+        self._persist_input_value(str(input_video))
 
     def _render_history_header(self):
         for col, (_key, text, _width) in enumerate(self.history_columns):

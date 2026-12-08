@@ -164,6 +164,10 @@ def _absorb_language_blips(segs, max_blip_seconds=MAX_LANGUAGE_BLIP_SEC):
     return result
 
 ASR_FRAGMENT_FIXES = {
+    "kaj il lion": "kajillion",
+    "rug g ing": "rugging",
+    "EBD EBDA": "EBITDA",
+    "booking com": "Booking.com",
     "a iaging": "AI Agent",
     "a i agent fde": "AI Agent FDE",
     "a i agent": "AI Agent",
@@ -436,6 +440,7 @@ PRESERVE_ENGLISH_TOKENS = {
     "palantir", "tribeca", "staples", "meritocracy", "fellowship",
     "westport", "connecticut", "sahana", "crawford", "ezra", "schwartz",
     "isaac", "elia", "ohio", "penn", "bay", "york",
+    "kajillion", "rugging", "ebitda", "bookingcom",
 }
 
 ENGLISH_SPACING_FIXES = (
@@ -869,6 +874,33 @@ def _realign_segment_words(segment):
         segment["words"] = realigned
 
 
+def _segment_words_match_text(segment):
+    """Check that word tokens carry the complete segment text."""
+    text = str(get_v(segment, "text", "") or "").strip()
+    words = segment.get("words", []) if isinstance(segment, dict) else None
+    if not text or not words:
+        return True
+    raw_compact = "".join(
+        re.sub(r"\s+", "", str(get_v(word, "word", "") or "")).casefold()
+        for word in words
+    )
+    text_compact = re.sub(r"\s+", "", text).casefold()
+    return bool(raw_compact) and raw_compact == text_compact
+
+
+def _repair_segment_words(segment):
+    """Repair word tokens before chunking so segment text cannot lose its tail."""
+    if _segment_words_match_text(segment):
+        return
+    _realign_segment_words(segment)
+    if not _segment_words_match_text(segment):
+        text = str(get_v(segment, "text", "") or "").strip()
+        raise RuntimeError(
+            "Transcript word tokens do not cover segment text; refusing to drop text: "
+            f"{text[:120]}"
+        )
+
+
 def normalize_segments_for_output(segments_list):
     language = detect_primary_language(segments_list)
     simplify = language == "zh"
@@ -881,6 +913,7 @@ def normalize_segments_for_output(segments_list):
             speaker_names=speaker_names,
         )
         _realign_segment_words(segment)
+        _repair_segment_words(segment)
     return language, segments_list
 
 
@@ -998,6 +1031,8 @@ def _apply_detected_language(kwargs, language, probability, threshold=0.95, agre
 
 def chunk_segments(segments_list, content_type=None):
     if content_type is None: content_type = detect_content_type(segments_list)
+    for segment in segments_list:
+        _repair_segment_words(segment)
     p = CHUNK_PROFILES[content_type]
     max_chars, max_duration, gap_threshold = p['max_chars'], p['max_duration'], p['gap_threshold']
     min_context, min_words, min_yield_chars = p['min_context'], p['min_words'], p['min_yield_chars']

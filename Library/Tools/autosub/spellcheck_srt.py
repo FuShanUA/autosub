@@ -166,7 +166,7 @@ def scan_global_names(blocks: List[Dict], terms: List[str], client, model_name: 
 
     terms_formatted = "\n".join([f"- {term}" for term in sorted(terms)])
 
-    prompt = f"""You are analyzing a full subtitle transcript to identify ASR (speech recognition) misspellings of proper nouns — people, companies, and product names.
+    prompt = f"""You are analyzing a full subtitle transcript to identify ASR (speech recognition) misspellings of proper nouns — people, companies, products, institutions, and financial/technical terms.
 
 You have access to the ENTIRE transcript below, which gives you full context. For example, if "Trey" appears alongside Silicon Valley figures like Palmer Luckey, Sam Altman, etc., you should recognize "Trey" as an ASR misspelling of "Trae" (Trae Stephens, Anduril co-founder). Similarly, "Alterman" near "OpenAI" should map to "Altman".
 
@@ -177,7 +177,7 @@ You have access to the ENTIRE transcript below, which gives you full context. Fo
 {all_text}
 
 ### YOUR TASK:
-Identify all proper nouns in the transcript that are likely ASR misspellings of glossary terms or known public figures. Output ONLY a JSON dictionary mapping each misspelled form to its correct form.
+Identify all proper nouns and domain terms in the transcript that are likely ASR misspellings, including words split into implausible fragments. Output ONLY a JSON dictionary mapping each misspelled form to its correct form.
 
 Rules:
 - Only map names that sound phonetically/acoustically similar (e.g., "Trey" → "Trae", "Carp" → "Karp", "Alterman" → "Altman")
@@ -186,6 +186,9 @@ Rules:
 - If a name appears correctly in some places but misspelled in others, include only the misspelled→correct mapping
 - Keep game/player names that are NOT public figures as-is (e.g., "Moxie", "Liv" are just game participants)
 - Consider the context: who appears alongside whom determines whether a name is a public figure's ASR error or just a game player
+- Use semantic context as a second check. If a purported entity makes no sense in the domain context but is phonetically close to a well-known entity, propose the known entity. For example, in a finance transcript mentioning SWIFT and HSBC, "Sand Chart" is likely "Standard Chartered"; "EBD EBDA" is likely "EBITDA".
+- Repair obvious word-segmentation errors when the joined form is a real English word or domain term, such as "kaj il lion" -> "kajillion" or "rug g ing" -> "rugging".
+- Do not annotate or explain uncertainty; either output a high-confidence correction or omit it.
 
 ### OUTPUT FORMAT:
 Return ONLY a JSON object. No explanations, no markdown, no commentary.

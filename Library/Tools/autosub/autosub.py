@@ -6437,6 +6437,20 @@ def parse_time_to_seconds(value):
     except ValueError:
         raise ValueError(f"invalid time: {text}")
 
+
+def time_range_covers_full_video(start_seconds, end_seconds, duration, tolerance=2.0):
+    """Return True when a requested range is effectively the whole video."""
+    if start_seconds is None and end_seconds is None:
+        return False
+    if start_seconds is not None and end_seconds is None:
+        return start_seconds <= tolerance
+    if duration is None or duration <= 0:
+        return False
+    start_ok = start_seconds is None or start_seconds <= tolerance
+    end_ok = end_seconds is None or end_seconds >= duration - tolerance
+    return start_ok and end_ok
+
+
 def has_source_subtitle(workdir):
     if not workdir or not os.path.isdir(workdir):
         return False
@@ -6491,6 +6505,20 @@ def download_video(
 ):
     print(f"🎬 Downloading {url}...", flush=True)
     if not os.path.exists(workdir): os.makedirs(workdir)
+    if start_time or end_time:
+        try:
+            requested_start = parse_time_to_seconds(start_time) if start_time else None
+            requested_end = parse_time_to_seconds(end_time) if end_time else None
+        except ValueError:
+            requested_start = requested_end = None
+        remote_duration = get_remote_duration(url, cookies)
+        if time_range_covers_full_video(requested_start, requested_end, remote_duration):
+            print(
+                "ℹ️ Requested range covers the full video "
+                f"({remote_duration:.0f}s); downloading without a section name."
+            )
+            start_time = None
+            end_time = None
     # Skip download if a valid source video already exists in workdir (re-run
     # of the same URL). Verify by comparing local video duration against the
     # remote duration reported by yt-dlp, with a 5% tolerance. _hardsub outputs
@@ -7737,6 +7765,9 @@ def main():
                 
                 print(f"📁 Video downloaded. Dynamically upgrading project folder to: {os.path.basename(new_workdir)}", flush=True)
                 workdir, video_path, logger = rename_workdir_safely(workdir, new_workdir, video_path, logger)
+        if (args.start or args.end) and video_path and "[section" not in os.path.basename(video_path):
+            args.start = None
+            args.end = None
     else:
         # For local files, copy to project folder first
         src_path = os.path.abspath(args.input)
@@ -7754,6 +7785,16 @@ def main():
 
     # Post-acquisition / Clipping
     clipped = args.input.startswith("http") and bool(args.start or args.end)
+    if (args.start or args.end) and not clipped and video_path and os.path.exists(video_path):
+        local_duration = get_video_duration(video_path)
+        if time_range_covers_full_video(start_seconds, end_seconds, local_duration):
+            print(
+                "ℹ️ Requested range covers the full video "
+                f"({local_duration:.0f}s); skipping local clipping."
+            )
+            args.start = None
+            args.end = None
+
     if (args.start or args.end) and not clipped and video_path and os.path.exists(video_path):
         src_path = video_path
         ext = os.path.splitext(src_path)[1]

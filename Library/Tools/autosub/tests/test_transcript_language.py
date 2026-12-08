@@ -92,6 +92,25 @@ class TestTranscriptLanguage(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(engine.normalize_transcript_text(source), expected)
 
+    def test_normalizes_common_english_asr_word_splits(self):
+        engine = _load_transcribe_engine()
+        cases = {
+            "I know it's worth a kaj il lion dollars.": "I know it's worth a kajillion dollars.",
+            "They were rug g ing the project.": "They were rugging the project.",
+            "It traded on an EBD EBDA multiple.": "It traded on an EBITDA multiple.",
+            "I advertised booking com and Expedia.": "I advertised Booking.com and Expedia.",
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(
+                    engine.normalize_transcript_text(
+                        source,
+                        simplify_chinese=False,
+                        normalize_latin_runs=False,
+                    ),
+                    expected,
+                )
+
     def test_restores_missing_spaces_in_english_transcript(self):
         engine = _load_transcribe_engine()
         cases = {
@@ -262,6 +281,27 @@ class TestTranscriptLanguage(unittest.TestCase):
         self.assertIn("AI Agent", chunks[0].text)
         self.assertIn("AI Agent", [word["word"] for word in segment["words"]])
 
+    def test_chunking_repairs_missing_word_tail_without_normalize(self):
+        engine = _load_transcribe_engine()
+        segment = {
+            "start": 59.21,
+            "end": 63.73,
+            "text": "main event people are kind of glomming on to him",
+            "words": [
+                {"start": 59.21, "end": 59.4, "word": "main"},
+                {"start": 59.4, "end": 59.6, "word": "event"},
+                {"start": 59.6, "end": 59.8, "word": "people"},
+                {"start": 59.8, "end": 60.0, "word": "are"},
+                {"start": 60.0, "end": 60.2, "word": "kind"},
+                {"start": 60.2, "end": 60.4, "word": "of"},
+            ],
+        }
+
+        chunks = list(engine.chunk_segments([segment], "spoken"))
+
+        self.assertIn("glomming on to him", chunks[-1].text)
+        self.assertTrue(engine._segment_words_match_text(segment))
+
     def test_detects_primary_language(self):
         engine = _load_transcribe_engine()
         cases = {
@@ -303,7 +343,7 @@ class TestTranscriptLanguage(unittest.TestCase):
         chunks = list(engine.chunk_segments(segments, "spoken"))
 
         self.assertEqual(chunks[0].text, "한국어 테스트")
-        self.assertEqual(chunks[1].text, "English")
+        self.assertEqual(chunks[1].text, "English test")
 
     def test_group_confidence_ignores_short_low_confidence_outlier(self):
         engine = _load_transcribe_engine()

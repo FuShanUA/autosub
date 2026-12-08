@@ -203,8 +203,13 @@ ALIGNMENT_CONSTRAINTS = """### STEP 3.8: SYNCHRONIZATION & ALIGNMENT CONSTRAINTS
 - **Second-Person Reference Accuracy**: Resolve "you/your" against the actual speaker and addressee. If one guest is being addressed, use "你" or "您", not "你们". If the source refers to an organization, "your company" may become "贵公司", "该公司", or "你们公司"; "this network" may become "贵台" or "你们电视台". If "you" is generic rather than addressed to the on-screen speakers, translate the generic meaning (for example "各方", "企业", "人们") or omit the pronoun when natural. Never default to "你们" merely because a conversation has two sides.
 - **Context-Driven Word Sense**: When a word has multiple meanings, choose the sense that fits the speaker's context, not the most common dictionary sense. Examples: "highlighted" in a news segment means "特别指出/重点强调", not "提到"; "pain" for enterprises means "痛苦/困扰", not the business jargon "痛点"; "vulgar" for a blunt business complaint means "直来直去的/不客气的", not "粗俗的"; "world historic figure" means "划时代的人物", not "世界历史意义的人物". Always ask: what does the speaker actually mean here?
 - **Proper Noun vs Common Word (CRITICAL)**: Some English words are BOTH a proper noun (company/fund name) and a common word. You MUST distinguish by context. "Conviction" as Sarah Guo\'s venture fund name stays in English ("Conviction内部最大的分歧"); "conviction" as a personal belief/investment thesis is translated as "确信" or "信念" ("leap of conviction" -> "纵身一跃的确信"). "Apple" the company stays "Apple"; "apple" the fruit is "苹果". When a company name appears in a sentence that also uses the same word as a common noun, keep the company name in English and translate the common noun.
+- **Established Chinese Names (CRITICAL)**: Do not keep every proper noun in English. If a person, institution, place, or publication has a widely established Chinese name, use it in the subtitle: "Mike Tyson" -> "迈克·泰森", "Andrew Yang" -> "安德鲁·杨", "Standard Chartered" -> "渣打", "HSBC" -> "汇丰", "Silicon Valley" -> "硅谷", "Wharton" -> "沃顿商学院". Keep English only when Chinese subtitles normally retain the brand/entity name, such as Palantir, Figma, Balyasny, Pop Cat, Booking.com, Crocs, or when no consensus translation exists. Never leave a common noun untranslated merely because it sits beside a proper noun: "former Valley ASNI" must not become "前 Valley ASNI" when "Valley" means Silicon Valley.
+- **Institution Names Include Their Type (CRITICAL)**: When a proper name contains an institution type, translate the whole institution name, not only the person/brand part: "Reagan Library" -> "里根图书馆", "Reagan Foundation" -> "里根基金会", "Reagan Institute" -> "里根研究所", "Harvard University" -> "哈佛大学", "Library of Congress" -> "国会图书馆". Do not output forms like "Reagan Library" or "Reagan Foundation" in Chinese subtitles.
+- **Domain-Idiomatic Collocations (CRITICAL)**: Translate financial/tech phrases with the term Chinese readers actually use. "a layer one crypto currency" is "一条 Layer 1 公链" or "一个 Layer 1 公链项目", never "一条 Layer 1 加密货币". "a data set that got cut off" is "一个数据集的访问权限后来被停掉/我后来拿不到了", not "数据集被切断". "I traded Google and Facebook and Twitter and then I had to advertise things" must preserve the causal business logic: "我交易 Google、Facebook、Twitter 这些广告平台股票，然后就得实际投放广告". Do not produce word-for-word collocations that sound like machine translation.
+- **Short Answer Accuracy**: Short replies must preserve the verb and tense of the question. "I did" after "you worked at Palantir" is "做过" or "对，做过", not "去过". "I was" is "是过/曾经是", not a generic "去了".
+- **No Dangling Fragments**: When a sentence spans blocks, distribute a complete natural Chinese clause across those blocks. A block may end at a natural pause, but it must not end with a dangling connective such as "我们就像" when the next block continues the same clause. Prefer "我们会说" / "他们的说法是" and carry the remainder into the next block.
 - **Idioms, Slang & Cultural References (CRITICAL)**: English idioms and cultural references MUST be translated by their MEANING, not word-for-word, and must NOT be confused with other idioms. "the cat is out of the bag" means "秘密已经泄露了/事情已经公开了" — do NOT confuse it with "the genie is out of the bottle" (which means something similar but is a DIFFERENT idiom — use the correct one). "reverse dog years" means time feels compressed (opposite of dog years where 1 year = 7), translate as "时间过得比狗年还快" or explain the meaning naturally. "leap of faith" -> "纵身一跃的信念". Always: (1) identify the idiom, (2) understand its actual meaning, (3) express that meaning in natural Chinese. Never substitute one English idiom for another in the translation.
-- **No Residual English (CRITICAL)**: Every English word in a block MUST be translated into Chinese, with ONLY these exceptions: (1) proper nouns — person names (Sarah, Mike, Andrej Karpathy), company/org names (OpenAI, DeepMind, Toyota Research, Greylock, Conviction), product names (ChatGPT, Cursor, Felix); (2) widely-used acronyms (AI, LP, VC, GPU, SSO, API); (3) brand/term names with no standard Chinese equivalent (DevCon, WorkOS). Common English words like "hopefully", "creativity", "genie", "actually", "so", "like" must ALWAYS be translated — never leave them embedded in a Chinese sentence. When in doubt about whether a word is a proper noun, translate it rather than keeping it in English."""
+- **No Residual English (CRITICAL)**: Every English word in a block MUST be translated into Chinese, with ONLY these exceptions: (1) proper nouns that Chinese subtitles normally keep in English (Palantir, Figma, Balyasny, Pop Cat); (2) widely-used acronyms (AI, LP, VC, GPU, SSO, API); (3) brand/term names with no standard Chinese equivalent (DevCon, WorkOS). Proper nouns with established Chinese names must be translated. Common English words like "hopefully", "creativity", "genie", "actually", "so", "like" must ALWAYS be translated — never leave them embedded in a Chinese sentence. When in doubt about whether a word is a proper noun, translate it rather than keeping it in English."""
 
 
 LEADER_TITLE_CONSTRAINT = """### CHINESE NATIONAL LEADER NAMING (HARD RULE)
@@ -259,6 +264,17 @@ def _quality_deadline_from_env(default_seconds: float = 600.0) -> float:
         except ValueError:
             print(f"⚠️ Invalid LLM_QUALITY_TIMEOUT value: {env_value}")
     return time.monotonic() + max(0.0, seconds)
+
+
+def _quality_timeout_for_blocks(blocks: List[Dict]) -> float:
+    """Scale optional quality checks with transcript length.
+
+    A fixed ten-minute budget is adequate for short videos, but a 600-block
+    transcript can spend most of it in alignment verification and then skip
+    residual-English cleanup. Keep the floor high enough for short jobs and
+    cap it so a pathological run cannot wait indefinitely.
+    """
+    return min(3600.0, max(900.0, len(blocks) * 2.5))
 
 
 def _deadline_expired(deadline: Optional[float]) -> bool:
@@ -1478,7 +1494,7 @@ def postprocess_retry_loop(final_blocks: List[Dict], client, model: str, style: 
                 continue
             context_str = _target_context_string(source_lines or {}, final_blocks, pos)
             naked = (f"Translate this ONE subtitle fragment into Simplified Chinese. "
-                     f"Keep proper nouns/acronyms in English. "
+                     f"Keep only brands/acronyms normally retained in Chinese; translate proper nouns with established Chinese names. "
                      f"The Chinese must form a readable fragment, not only a list of English names. "
                      f"Render spoken fillers by function, not word-for-word: \"you know\" becomes "
                      f"对吧/是吧/嗯... or is omitted, almost never 你知道. "
@@ -1526,25 +1542,53 @@ def scan_source_terminology(blocks: List[Dict], client, model: str, provider=Non
     """
     # Collect all source text
     all_text = " ".join([" ".join(b['lines']) for b in blocks])
-    # Extract candidate phrases: sequences of Capitalized words (2-5 words)
-    candidates = re.findall(r'\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,4}\b', all_text)
-    # Deduplicate and count
+    # Extract capitalized runs. Single-word entities are included only when
+    # repeated, which avoids turning every sentence-initial word into a term.
+    candidates = re.findall(
+        r'\b[A-Z][A-Za-z0-9]*(?:\s+[A-Z][A-Za-z0-9]*){0,4}\b', all_text
+    )
     from collections import Counter
     counts = Counter(candidates)
-    # Take top 30 most frequent multi-word phrases
-    top_phrases = [p for p, c in counts.most_common(30)]
+    ordinary_sentence_words = {
+        "I", "You", "It", "The", "And", "So", "But", "That", "What",
+        "Right", "Okay", "Yeah", "Oh", "Well", "Like", "Now", "Then",
+        "When", "Where", "How", "Why", "This", "They", "We", "He", "She",
+        "If", "Because", "Maybe", "Actually", "Basically", "Literally",
+    }
+    top_phrases = [
+        phrase
+        for phrase, count in counts.most_common(80)
+        if (len(phrase.split()) > 1 or count >= 2)
+        and not all(word in ordinary_sentence_words for word in phrase.split())
+    ][:30]
     if not top_phrases:
         return ""
 
     phrases_str = "\n".join(f"{i+1}. {p}" for i, p in enumerate(top_phrases))
     prompt = f"""You are preparing a terminology glossary for a video subtitle translation.
 Below are key phrases extracted from the source text. For each phrase, provide the
-preferred Simplified Chinese translation. If a phrase is a proper noun (company name,
-person name, product name), keep it in English. For conceptual phrases, provide a
-concise, natural Chinese translation that fits a subtitle context (short, punchy).
+preferred Simplified Chinese translation.
+
+Proper-noun policy:
+- If a person, institution, place, or publication has a widely established Chinese
+  translation, use it (for example, Mike Tyson -> 迈克·泰森, Andrew Yang -> 安德鲁·杨,
+  Standard Chartered -> 渣打, HSBC -> 汇丰, Silicon Valley -> 硅谷).
+- Institution names containing Library, Foundation, Institute, University, College,
+  Museum, Court, or Congress must be translated as complete institution names
+  (for example, Reagan Library -> 里根图书馆, Reagan Foundation -> 里根基金会).
+- If the entity is normally kept in English in Chinese business/tech subtitles, keep it
+  in English (for example, Palantir, Figma, Balyasny, Pop Cat, Booking.com).
+- If the phrase looks like an ASR error, output the most plausible corrected entity
+  only when context and pronunciation both support it; otherwise keep the source form.
+- For conceptual phrases, provide a concise, natural Chinese translation that fits a
+  subtitle context (short, punchy). Use domain-idiomatic collocations such as
+  "Layer 1 crypto currency" -> "Layer 1 公链", not "一条 Layer 1 加密货币".
 
 Phrases:
 {phrases_str}
+
+Exclude ordinary sentence-initial words. For entities, use the general Chinese
+viewer as the familiarity baseline, not a Silicon Valley or finance insider.
 
 Output format (one per line):
 Phrase -> Translation
@@ -1585,29 +1629,64 @@ Phrase -> Translation
 # seconds) between two consecutive notes.
 NOTES_BUDGETS = {
     "minimal": {"window": 90, "max_notes": 10, "min_gap": 240.0},
-    "standard": {"window": 60, "max_notes": 22, "min_gap": 100.0},
-    "rich": {"window": 40, "max_notes": 40, "min_gap": 45.0},
+    "standard": {"window": 60, "max_notes": 30, "min_gap": 100.0},
+    "rich": {"window": 40, "max_notes": 50, "min_gap": 45.0},
 }
 NOTES_MIN_DISPLAY = 2.5
 NOTES_MAX_NOTE_CHARS = 34
 
 
-def _build_notes_prompt(transcript: str, level: str) -> str:
+def _build_notes_prompt(
+    transcript: str,
+    level: str,
+    translated_lines: Optional[Dict[str, str]] = None,
+    video_context: str = "",
+) -> str:
     density = {
         "minimal": "只注释真正生僻、不解释观众会看不懂的词",
         "standard": "注释大多数观众不熟悉的词",
         "rich": "尽量多注释，包括略有门槛的词",
     }.get(level, "注释大多数观众不熟悉的词")
-    return f"""你是字幕术语注释编辑。下面是一段视频字幕，每行以 [块编号] 开头。
-找出中文观众大概率不认识、需要一句话解释的内容，包括：
+    context_section = ""
+    if video_context:
+        context_section = f"""
+### 全片主题（用于判断观众已知信息）
+{video_context}
+"""
+
+    return f"""你是字幕术语注释编辑。下面每行包含源文和当前译文，格式为
+[块编号] EN || CN。你的任务是判断哪些内容必须另加屏幕注释。
+
+{context_section}
+找出中文观众大概率不认识、且译文没有解释清楚的内容，包括：
 - 国外专有名词：人名、机构、产品、地名、奖项、法案等，译名不常见或首次出现的；
 - 复杂或生僻的专业概念、行业黑话、缩写；
-- 文化梗、政治梗、典故、双关、只有本地观众懂的笑点。
-不要解释常识词汇（如 AI、Google、总统、美元）。{density}。
+- 文化梗、政治梗、典故、双关、只有本地观众懂的笑点；
+- 译文只给出名称但缺少背景，导致观众无法理解因果或笑点的内容。
+- 译文中保留的陌生缩写、项目代号或机构简称；如果观众无法从上下文推断
+  它是什么，应注释（AI、CEO、CFO 这类常识缩写除外）。
+
+不要注释：
+- 全片主题里已经反复出现、观众显然已知的核心对象（例如视频主题公司的名字）；
+- 常识词汇（如 AI、Google、总统、美元）；
+- 疑似 ASR 转写错误、发音不确定或拼写不确定的词；
+- 译文已经把含义解释出来的词；
+- 有共识中文译名且应在正文中翻译的常识人名/机构（例如 Mike Tyson、HSBC）。
+
+实体判断使用“普通中文观众”基线，不使用硅谷/金融从业者基线。
+除全片核心对象和极常见的全球常识对象外，首次出现且没有背景的公司、基金、
+产品、项目、人物默认应注释。不要因为科技或金融圈内熟悉就跳过；例如
+Figma、Balyasny、Crocs、Kimberly Clark、Murad 这类名称对普通观众仍可能
+缺少背景。
+主要面向专业圈层的公司（如设计工具、对冲基金、咨询公司）不能视为常识。
+人名如果没有身份说明，也不能只因为英文观众熟悉就跳过。
+
+判断原则：能在正文中自然翻译或解释的，不单独注释；正文无法自然解释、
+观众又需要背景才能理解的，才单独注释。{density}。
 每条解释控制在 {NOTES_MAX_NOTE_CHARS} 个汉字以内，直接说明它是什么，口语化，不写"指的是""即"这类套话，也不重复词语本身。
 同一个词全片只注释第一次出现。
 仅返回 JSON 数组（不要 markdown 围栏、不要解释），元素格式：
-{{"index": <块编号>, "term": "<原文词语>", "note": "<中文一句话解释>", "kind": "proper_noun|concept|reference"}}
+{{"index": <块编号>, "term": "<原文词语>", "note": "<中文一句话解释>", "kind": "proper_noun|concept|reference", "should_annotate": true, "is_asr_error": false, "already_explained": false}}
 没有需要解释的内容时返回 []。
 
 ### 字幕：
@@ -1643,7 +1722,9 @@ def _normalize_note(item: Dict, idx_map: Dict[str, Dict]) -> Optional[Dict]:
 
 def detect_annotation_terms(source_lines: Dict[str, str], blocks: List[Dict],
                             client, model: str, provider=None,
-                            level: str = "standard") -> List[Dict]:
+                            level: str = "standard",
+                            translated_lines: Optional[Dict[str, str]] = None,
+                            video_context: str = "") -> List[Dict]:
     """Flag source terms that need a one-line Chinese gloss on screen.
 
     Scans the SOURCE transcript in windows (timings come from the source
@@ -1659,14 +1740,22 @@ def detect_annotation_terms(source_lines: Dict[str, str], blocks: List[Dict],
     window = budget["window"]
     for i in range(0, len(ordered), window):
         chunk = ordered[i:i + window]
-        transcript = "\n".join(
-            f"[{b['index']}] {source_lines[str(b['index'])]}" for b in chunk
-        )
+        rows = []
+        for b in chunk:
+            idx = str(b["index"])
+            cn = (translated_lines or {}).get(idx, "")
+            rows.append(f"[{idx}] {source_lines[idx]} || {cn}")
+        transcript = "\n".join(rows)
         if not transcript.strip():
             continue
         try:
             res = client.generate_content(
-                _build_notes_prompt(transcript, level),
+                _build_notes_prompt(
+                    transcript,
+                    level,
+                    translated_lines=translated_lines,
+                    video_context=video_context,
+                ),
                 model_name=model,
                 fallback=True,
                 provider=provider,
@@ -1680,26 +1769,47 @@ def detect_annotation_terms(source_lines: Dict[str, str], blocks: List[Dict],
 
     notes: List[Dict] = []
     seen_terms = set()
+    source_text = " ".join(source_lines.values()).casefold()
+    video_context_lower = video_context.casefold()
     for item in raw:
         note = _normalize_note(item, idx_map)
         if not note:
             continue
+        if item.get("should_annotate") is False:
+            continue
+        if item.get("is_asr_error") is True or item.get("already_explained") is True:
+            continue
         key = note["term"].lower()
+        term_tokens = note["term"].split()
+        if len(term_tokens) > 1 and any(
+            len(re.sub(r"[^A-Za-z0-9]", "", token)) == 1 for token in term_tokens
+        ):
+            continue
+        if key in video_context_lower and source_text.count(key) >= 3:
+            continue
         if key in seen_terms:
             continue
         seen_terms.add(key)
         notes.append(note)
     notes.sort(key=lambda n: n["start"])
 
-    # Enforce the on-screen rhythm: minimum gap between consecutive notes and
-    # a hard cap so a dense transcript cannot turn into a wall of glosses.
+    # Enforce the on-screen rhythm. Concepts remain spaced out, while proper
+    # nouns/references may cluster in pairs because the ASS renderer has two
+    # note lanes; a third note inside the same window is still dropped.
     spaced: List[Dict] = []
-    last_end = -1e9
+    last_start = -1e9
     for note in notes:
-        if note["start"] - last_end < budget["min_gap"]:
-            continue
+        gap = note["start"] - last_start
+        if gap < budget["min_gap"]:
+            recent_count = sum(
+                1
+                for kept in spaced
+                if note["start"] - kept["start"] < budget["min_gap"]
+            )
+            if note["kind"] == "concept" or recent_count >= 2:
+                continue
         spaced.append(note)
-        last_end = max(note["end"], note["start"] + NOTES_MIN_DISPLAY)
+        last_start = note["start"]
         if len(spaced) >= budget["max_notes"]:
             break
     return spaced
@@ -2079,8 +2189,9 @@ def clean_untranslated_english(final_blocks: List[Dict], source_lines: Dict[str,
             continue
         context_str = _target_context_string(source_lines, final_blocks, pos)
         clean_prompt = f"""Translate this ONE subtitle fragment into Simplified Chinese.
-The output must be fully Chinese except for proper nouns / acronyms / brand names
-(keep those in English). Do NOT leave common English words like "actually", "you know",
+The output must be fully Chinese except for brands/acronyms that Chinese subtitles
+normally keep in English. Translate proper nouns that have established Chinese names.
+Do NOT leave common English words like "actually", "you know",
 "so" untranslated. If the fragment is a partial sentence, translate just that part.
 Adjacent blocks are context only; translate only the TARGET BLOCK and resolve
 second-person references against the conversation profile when provided.
@@ -2347,6 +2458,7 @@ def main():
     - **Understand First, Then Compress**: Read 3-5 consecutive blocks as a unit to understand the speaker\'s full thought, then express it in concise, natural Chinese. Do NOT translate word-by-word or block-by-block in isolation — each block\'s Chinese should flow into the next.
     - **Fluency Over Brevity**: Control length so subtitles are readable in their on-screen time, but never sacrifice fluency for brevity. A translation that reads naturally and is a few characters longer is better than a telegraphic one that feels robotic. Do not mechanically drop pronouns or conjunctions if removing them makes the Chinese sound abrupt or disconnected.
     - **Example Constraint**: "As Anurag said, this is our fifth DevCon in about 15 months, and momentum is palpable, I think." -> "正如 Anurag 所说，15个月内第五届 DevCon，势头非常迅猛。"
+    - **Proper-Noun Policy**: Keep only brand/product names that Chinese subtitles normally retain in English. Translate people, institutions, and places with established Chinese names.
     - **Metaphors & Terms**: Keep proper nouns and brand names in English (e.g., "DevCon" not "开发者大会", "Gastown", "Ralph Wiggum"). BUT English idioms, slang, and cultural references MUST be translated by their MEANING, not literally. "the cat is out of the bag" -> "秘密已经泄露了" (NOT "猫从袋子里出来了" and NOT confused with genie/bottle). "reverse dog years" -> "时间过得比狗年还快". "leap of faith" -> "纵身一跃的信念". Identify the idiom, understand its actual meaning, and express it in natural Chinese. Never substitute one English idiom for another.
     - **Context Injection**: Strictly forbidden. Do not add any explanatory background.
     """
@@ -2501,7 +2613,7 @@ def main():
                                 retry_prompt = (f"Translate this ONE subtitle fragment into Simplified Chinese. "
                                                 f"Use natural spoken Chinese, not written prose. "
                                                 f"No translationese. No em-dashes. "
-                                                f"Keep proper nouns/acronyms in English. "
+                                                f"Keep only brands/acronyms normally retained in Chinese; translate proper nouns with established Chinese names. "
                                                 f"Use adjacent blocks only to resolve references. "
                                                 f"Reply with ONLY one line in this exact format: [{idx_str}] <translation>\n\n"
                                                 f"{conversation_profile}\n\n"
@@ -2585,7 +2697,9 @@ def main():
     # they already passed alignment checks in the previous run. Only run
     # the backstop on freshly translated blocks (the ones NOT in the
     # cache before this run started).
-    quality_deadline = _quality_deadline_from_env()
+    quality_deadline = _quality_deadline_from_env(
+        _quality_timeout_for_blocks(final_blocks)
+    )
     if _skip_pre_scan:
         print("⏩ Skipping alignment backstop & residual-English check (cached run).", flush=True)
         print("Progress: 99.0% (Skipping post-processing — cached run)", flush=True)
@@ -2684,9 +2798,23 @@ def main():
             print(f"⏩ Reusing existing glossary notes: {os.path.basename(notes_srt)}")
         else:
             print("📚 Scanning source for terms that need on-screen glosses...")
+            translated_lines = {
+                str(block["index"]): " ".join(block.get("lines", []))
+                for block in final_blocks
+            }
+            video_context = " ".join(
+                part
+                for part in (
+                    os.path.basename(os.path.dirname(input_path)),
+                    os.path.basename(input_path),
+                )
+                if part
+            )
             notes = detect_annotation_terms(
                 source_lines, blocks, client, args.model,
                 provider=provider_enum, level=notes_level,
+                translated_lines=translated_lines,
+                video_context=video_context,
             )
             written = write_annotation_outputs(notes, notes_base)
             if written:
