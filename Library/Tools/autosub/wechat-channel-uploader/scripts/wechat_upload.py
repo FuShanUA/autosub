@@ -3362,6 +3362,193 @@ def _repair_draft_candidates(entries, desc, draft_time=None):
     return candidates
 
 
+def _select_replace_draft_entry(
+    entries,
+    *,
+    prev_desc=None,
+    current_desc=None,
+    cached_desc=None,
+    prev_title=None,
+    current_title=None,
+    draft_time=None,
+):
+    """Find a unique existing draft to remove before force re-uploading."""
+    all_entries = list(entries or [])
+    if not all_entries:
+        return None, "草稿箱为空"
+
+    desc_probes = []
+    for label, val in (
+        ("原发布简介", prev_desc),
+        ("本地缓存简介", cached_desc),
+        ("当前发布简介", current_desc),
+    ):
+        norm = _normalize_draft_text(val)
+        if norm and all(norm != existing_norm for _, existing_norm in desc_probes):
+            desc_probes.append((label, norm))
+
+    if draft_time:
+        for label, norm_val in desc_probes:
+            candidates = _repair_draft_candidates(all_entries, norm_val, draft_time=draft_time)
+            if len(candidates) == 1:
+                return candidates[0], f"{label}+时间({draft_time})唯一匹配"
+
+    for label, norm_val in desc_probes:
+        exact = [
+            entry for entry in all_entries if _normalize_draft_text(entry.get("title")) == norm_val
+        ]
+        if len(exact) == 1:
+            return exact[0], f"{label}唯一匹配"
+
+    title_probes = []
+    for label, val in (
+        ("原发布标题", prev_title),
+        ("当前发布标题", current_title),
+    ):
+        norm = _normalize_draft_text(val)
+        if norm and len(norm) >= 2 and all(norm != existing_norm for _, existing_norm in title_probes):
+            title_probes.append((label, norm))
+
+    for label, norm_val in title_probes:
+        if draft_time:
+            timed = [
+                entry
+                for entry in all_entries
+                if str(draft_time) in str(entry.get("time") or "")
+                and (
+                    _normalize_draft_text(entry.get("title")) == norm_val
+                    or norm_val in _normalize_draft_text(entry.get("text") or "")
+                    or _normalize_draft_text(entry.get("title")).startswith(norm_val)
+                )
+            ]
+            if len(timed) == 1:
+                return timed[0], f"{label}+时间({draft_time})唯一匹配"
+        title_matches = [
+            entry
+            for entry in all_entries
+            if _normalize_draft_text(entry.get("title")) == norm_val
+            or norm_val in _normalize_draft_text(entry.get("text") or "")
+        ]
+        if len(title_matches) == 1:
+            return title_matches[0], f"{label}唯一匹配"
+
+    return None, "未找到唯一匹配的旧草稿"
+
+
+async def _click_delete_on_draft_item(page, entry):
+    expected_title = _normalize_draft_text(entry.get("title"))
+    expected_time = _normalize_draft_text(entry.get("time"))
+    if not expected_title and not expected_time:
+        return False
+    return await page.evaluate(
+        """(expected) => {
+            const root = document.querySelector('wujie-app')?.shadowRoot?.querySelector('html') || document;
+            const normalize = (value) => String(value || '').replace(/\\s+/g, '');
+            const items = Array.from(root.querySelectorAll('.post-draft-item'));
+            let matches = items.filter((item) => {
+                const title = normalize(item.querySelector('.post-title')?.innerText || item.innerText);
+                const time = normalize(item.querySelector('.post-time')?.innerText || '');
+                return title === expected.title && time === expected.time;
+            });
+            if (matches.length === 0 && expected.title) {
+                matches = items.filter((item) => {
+                    const title = normalize(item.querySelector('.post-title')?.innerText || item.innerText);
+                    return title === expected.title;
+                });
+            }
+            if (matches.length !== 1) {
+                return matches.length;
+            }
+            const candidates = Array.from(matches[0].querySelectorAll('.opr-item, button, a, span'));
+            const delBtn = candidates.find((el) => normalize(el.innerText || el.textContent).includes('删除'));
+            if (!delBtn) {
+                return -2;
+            }
+            delBtn.click();
+            return -1;
+        }""",
+        {"title": expected_title, "time": expected_time},
+    )
+
+
+async def _confirm_delete_draft_dialog(page):
+    """Click the confirmation button inside WeChat Channels delete dialog/popover."""
+    for _ in range(16):
+        try:
+            clicked = await page.evaluate(
+                """() => {
+                    const roots = [
+                        document.querySelector('wujie-app')?.shadowRoot?.querySelector('html'),
+                        document,
+                    ].filter(Boolean);
+                    const normalize = (v) => String(v || '').replace(/\\s+/g, '');
+                    const isVisible = (el) => {
+                        if (!el) return false;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                    };
+                    const labels = new Set(['删除', '确定', '确认', '确认删除']);
+                    for (const root of roots) {
+                        const containers = Array.from(
+                            root.querySelectorAll('.weui-desktop-dialog, .weui-desktop-popover, [role="dialog"], .ant-modal, .el-dialog')
+                        ).filter(isVisible);
+                        for (const box of containers) {
+                            const btns = Array.from(box.querySelectorAll('button, a, .weui-desktop-btn'));
+                            const confirmBtn = btns.find((btn) => isVisible(btn) && labels.has(normalize(btn.innerText || btn.textContent)));
+                            if (confirmBtn) {
+                                confirmBtn.click();
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }"""
+            )
+            if clicked:
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.4)
+    return False
+
+
+async def _delete_draft_entry_ref(page, entry):
+    """Delete an existing matched draft entry in the WeChat Channels draft box."""
+    page_number = int(entry.get("page") or 1)
+    target_sig = _draft_signature(entry)
+    for attempt in range(2):
+        if attempt:
+            if not await _open_draft_list(page):
+                return False
+        if page_number > 1 and not await _goto_draft_page(page, page_number):
+            print(f">>> 无法切换到旧草稿所在第 {page_number} 页")
+            continue
+        res = await _click_delete_on_draft_item(page, entry)
+        if res == -1:
+            if not await _confirm_delete_draft_dialog(page):
+                print(">>> ⚠️ 未找到删除旧草稿确认弹窗按钮")
+                return False
+            await asyncio.sleep(1.5)
+            for _ in range(15):
+                if not await _open_draft_list(page):
+                    await asyncio.sleep(1)
+                    continue
+                entries_now = await _draft_entries_all_pages(page)
+                if not any(_draft_signature(e) == target_sig for e in entries_now):
+                    print(">>> ✅ 旧视频号草稿已删除")
+                    return True
+                await asyncio.sleep(1)
+            print(">>> ⚠️ 删除确认后旧草稿仍存在于草稿箱")
+            return False
+        if res == -2:
+            print(">>> ⚠️ 旧草稿条目缺少删除按钮")
+            return False
+        print(f">>> ⚠️ 定位旧草稿删除按钮失败（匹配数={res}）")
+    return False
+
+
 def _select_repair_draft_entry(entries, desc, draft_time=None):
     """Select one repair target, refusing to guess among duplicate drafts."""
     candidates = _repair_draft_candidates(entries, desc, draft_time)
@@ -3673,7 +3860,8 @@ async def _wait_published(page, timeout=30):
 async def upload_one_video(video_path, title, desc=None, tags=None, is_public=False,
                            llm_provider="dashscope", llm_model="glm-5.2", headless=False,
                            max_retries=2, auto_title=True, cover_title=None, attribution=None,
-                           collection=None):
+                           collection=None, replace_existing=False, prev_desc=None,
+                           prev_title=None, draft_time=None):
     """上传单个视频到微信视频号。返回 True/False。"""
     if not os.path.exists(video_path):
         print(f">>> 视频文件不存在: {video_path}")
@@ -3758,6 +3946,13 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
     print(f"{'=' * 60}")
 
     from playwright.async_api import async_playwright
+    if replace_existing:
+        marker_file = os.path.join(os.path.dirname(video_path), ".wechat_uploaded")
+        if os.path.exists(marker_file):
+            try:
+                os.remove(marker_file)
+            except OSError:
+                pass
     last_error = None
     file_selected = False
     ambiguous_draft_checked = False
@@ -3783,7 +3978,30 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                         known_drafts = await _snapshot_drafts(page)
                     if known_drafts is None:
                         raise RuntimeError("上传前无法读取草稿箱，已停止以避免修改旧草稿")
-                    if _known_draft_has_description(known_drafts, desc):
+                    if replace_existing:
+                        draft_entries = await _draft_entries_all_pages(page)
+                        matched_old, match_reason = _select_replace_draft_entry(
+                            draft_entries,
+                            prev_desc=prev_desc,
+                            current_desc=desc,
+                            cached_desc=cached_metadata.get("description"),
+                            prev_title=prev_title or cached_metadata.get("wechat_title"),
+                            current_title=title,
+                            draft_time=draft_time or cached_metadata.get("wechat_draft_time"),
+                        )
+                        if matched_old:
+                            print(
+                                f">>> 发现旧视频号草稿 ({match_reason}, time={matched_old.get('time') or '-'})，正在删除后重新上传..."
+                            )
+                            if not await _delete_draft_entry_ref(page, matched_old):
+                                print(">>> ❌ 删除旧视频号草稿失败，已停止本次覆盖重传以避免生成双份草稿")
+                                return False
+                            refreshed_known = await _snapshot_drafts(page)
+                            if refreshed_known is not None:
+                                known_drafts = refreshed_known
+                        else:
+                            print(f">>> 未在草稿箱找到匹配的旧草稿（{match_reason}，可能已手动删除或已公开发布），直接上传新版本")
+                    elif _known_draft_has_description(known_drafts, desc):
                         cached_metadata = _load_cached_upload_metadata(video_path)
                         repaired = await _repair_existing_draft_missing_covers(
                             page,
@@ -4563,6 +4781,21 @@ def main():
         default=None,
         help="微信视频号合集名称（不超过10字，如不存在则自动新建并关联）",
     )
+    parser.add_argument(
+        "--replace-existing",
+        action="store_true",
+        help="强制重传：上传前尝试删除草稿箱中已有的旧草稿后再上传新视频与元数据",
+    )
+    parser.add_argument(
+        "--prev-desc",
+        default=None,
+        help="配合 --replace-existing 使用：旧草稿简介文本（当简介已修改时用于匹配旧草稿）",
+    )
+    parser.add_argument(
+        "--prev-title",
+        default=None,
+        help="配合 --replace-existing 使用：旧草稿标题（兜底匹配旧草稿）",
+    )
     parser.add_argument("--headless", action="store_true", help="无头模式（不显示浏览器窗口）")
     parser.add_argument("--no_auto_title", action="store_true", help="禁用字幕自动标题，使用传入/文件名标题")
     parser.add_argument("--interval", type=float, default=10.0, help="批量上传间隔秒数")
@@ -4647,6 +4880,10 @@ def main():
         cover_title=args.cover_title,
         attribution=args.attribution,
         collection=args.collection,
+        replace_existing=args.replace_existing,
+        prev_desc=args.prev_desc,
+        prev_title=args.prev_title,
+        draft_time=args.draft_time,
     ))
     sys.exit(0 if ok else 1)
 
