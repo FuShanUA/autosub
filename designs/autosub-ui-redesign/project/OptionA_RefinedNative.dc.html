@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>方案 A · 01 任务</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+      color: #1D1D1F;
+      background: #F5F5F7;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: #F5F5F7; display: flex; flex-direction: column; overflow: hidden; color: #1D1D1F; font-size: 13px;">
+  <!-- Compact 56px Top Bar -->
+  <div style="height: 56px; background: #FFFFFF; border-bottom: 1px solid #E5E5EA; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 18px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 32px; height: 32px; border-radius: 7px; object-fit: cover;">
+        <span style="font-size: 16px; font-weight: 700; color: #1D1D1F;">AutoSub Pro</span>
+      </div>
+      <div style="width: 1px; height: 20px; background: #E5E5EA;"></div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="display: inline-flex; background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionA_RefinedNative.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: #FFFFFF; color: {{accent}}; font-size: 13px; font-weight: 700; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); display: inline-flex; align-items: center;">任务</a>
+          <a href="OptionA_Log.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">日志</a>
+          <a href="OptionA_History.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">历史</a>
+        </div>
+        <div style="width: 1px; height: 16px; background: #D2D2D7;"></div>
+        <div style="display: inline-flex; background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionA_Style.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">样式</a>
+          <a href="OptionA_Output.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">分发</a>
+          <a href="OptionA_Model.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">模型</a>
+        </div>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <span style="font-size: 12px; color: #5F6368;">Alibaba · glm-5.2</span>
+      <span style="background: #E8F0FF; color: #005FCC; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;">空闲待命</span>
+    </div>
+  </div>
+
+  <!-- Main Workspace -->
+  <div style="flex: 1; min-height: 0; padding: {{bodyPad}}; display: flex; gap: {{colGap}}; align-items: stretch;">
+    <!-- Left Column -->
+    <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: {{cardGap}};">
+      <!-- Card 1: 媒体来源 -->
+      <div style="background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: {{cardPad}}; display: flex; flex-direction: column; gap: 10px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 14px; font-weight: 700; color: #1D1D1F;">媒体来源</span>
+          <span style="font-size: 12px; color: #5F6368;">支持本地视频、YouTube、X 与 Bilibili 链接</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <label for="optA-source" style="font-size: 12px; font-weight: 600; color: #5F6368; width: 48px; flex-shrink: 0;">输入源</label>
+          <input id="optA-source" type="text" value="/Users/shanfu/Downloads/OpenXiaZai/clips/00_CleanCut_卑微的甲方_01m24s.mp4" style="flex: 1; height: 36px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 12px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;" readonly>
+          <button type="button" style="height: 36px; padding: 0 14px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px; font-weight: 600; cursor: pointer; flex-shrink: 0;">选择文件...</button>
+          <div style="display: flex; align-items: center; gap: 6px; background: #F5F5F7; border: 1px solid #E5E5EA; border-radius: 8px; padding: 0 10px; height: 36px; flex-shrink: 0;">
+            <label for="optA-cookies" style="font-size: 12px; color: #5F6368;">Cookies</label>
+            <select id="optA-cookies" style="border: none; background: transparent; font-size: 12px; font-weight: 600; color: #1D1D1F; outline: none;">
+              <option>Chrome</option>
+              <option>Safari</option>
+              <option>不使用</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- Card 2: 流水线步骤 -->
+      <div style="background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: {{cardPad}}; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 14px; font-weight: 700; color: #1D1D1F;">流水线步骤</span>
+          <span style="font-size: 12px; color: #5F6368;">点击步骤卡片可直接启停（已选 {{activeCount}} / 6）</span>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;">
+          <sc-for list="{{ stages }}" as="st" hint-placeholder-count="6">
+            <button type="button" onClick="{{ st.toggle }}" style="text-align: left; padding: 10px; border-radius: 10px; border: 1.5px solid {{st.borderColor}}; background: {{st.bgColor}}; display: flex; flex-direction: column; gap: 6px; cursor: pointer; min-height: 84px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
+                <span style="font-size: 11px; font-weight: 700; color: {{st.indexColor}};">{{st.stepNum}}</span>
+                <span style="width: 18px; height: 18px; border-radius: 5px; background: {{st.checkBg}}; border: 1px solid {{st.checkBorder}}; display: inline-flex; align-items: center; justify-content: center;">
+                  <sc-if value="{{ st.enabled }}" hint-placeholder-val="{{ true }}">
+                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path d="M2.5 6.2L5 8.7L9.5 3.5" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </sc-if>
+                </span>
+              </div>
+              <span style="font-size: 13px; font-weight: 700; color: {{st.titleColor}};">{{st.label}}</span>
+              <span style="font-size: 11px; color: {{st.metaColor}}; line-height: 1.3;">{{st.summary}}</span>
+            </button>
+          </sc-for>
+        </div>
+      </div>
+
+      <!-- Card 3: 压制与剪辑参数 -->
+      <div style="flex: 1; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: {{cardPad}}; display: flex; flex-direction: column; gap: 14px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 14px; font-weight: 700; color: #1D1D1F;">压制与剪辑参数</span>
+          <span style="font-size: 12px; color: #5F6368;">剪辑参数仅在勾选“剪广告 / 剪敏感”时展开</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 14px;">
+          <span style="font-size: 13px; font-weight: 600; color: #1D1D1F; width: 64px; flex-shrink: 0;">压制画质</span>
+          <div style="display: inline-flex; background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 4px;">
+            <sc-for list="{{ qualityOptions }}" as="q" hint-placeholder-count="3">
+              <button type="button" onClick="{{ q.pick }}" style="height: 30px; padding: 0 16px; border: none; border-radius: 6px; background: {{q.bg}}; color: {{q.fg}}; font-size: 13px; font-weight: 600; cursor: pointer;">{{q.label}}</button>
+            </sc-for>
+          </div>
+          <span style="font-size: 12px; color: #5F6368;">当前输出：1080p H.264 硬件加速</span>
+        </div>
+
+        <sc-if value="{{ showCutParams }}" hint-placeholder-val="{{ false }}">
+          <div style="background: #F8F9FB; border: 1px solid #E5E5EA; border-radius: 10px; padding: 12px 14px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;">
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <label for="optA-ad" style="font-size: 12px; font-weight: 600; color: #5F6368;">广告检测策略</label>
+              <select id="optA-ad" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px;">
+                <option>自动识别</option>
+                <option>画面特征检测</option>
+                <option>大模型语义检测</option>
+              </select>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <label for="optA-sens" style="font-size: 12px; font-weight: 600; color: #5F6368;">政审过滤标准</label>
+              <select id="optA-sens" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px;">
+                <option>平衡</option>
+                <option>严格</option>
+                <option>宽松</option>
+              </select>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <label for="optA-cut" style="font-size: 12px; font-weight: 600; color: #5F6368;">时间轴剪切方式</label>
+              <select id="optA-cut" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px;">
+                <option>自动</option>
+                <option>精确重编码</option>
+                <option>无损关键帧</option>
+              </select>
+            </div>
+          </div>
+        </sc-if>
+
+        <sc-if value="{{ hideCutParams }}" hint-placeholder-val="{{ true }}">
+          <div style="background: #F5F5F7; border: 1px dashed #D2D2D7; border-radius: 10px; padding: 14px; font-size: 12px; color: #5F6368; display: flex; align-items: center; gap: 8px;">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.5" stroke="#5F6368" stroke-width="1.3"/>
+              <path d="M8 7V11M8 5V5.5" stroke="#5F6368" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <span>未启用剪辑环节，跳过广告与政审参数（点击上方“剪广告”或“剪敏感”可展开配置）</span>
+          </div>
+        </sc-if>
+      </div>
+    </div>
+
+    <!-- Right Column: 视频预览与片段 -->
+    <div style="width: 520px; flex-shrink: 0; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: {{cardPad}}; display: flex; flex-direction: column; gap: 12px;">
+      <div style="display: flex; align-items: center; justify-content: space-between;">
+        <span style="font-size: 14px; font-weight: 700; color: #1D1D1F;">视频预览与片段</span>
+        <span style="font-size: 12px; color: #5F6368; background: #F2F2F7; padding: 3px 8px; border-radius: 6px;">12fps 实时流 · 双击时间轴清空</span>
+      </div>
+
+      <div style="flex: 1; min-height: 280px; background: #14161C; border-radius: 10px; overflow: hidden; position: relative; display: flex; align-items: center; justify-content: center;">
+        <img src="/_blob/6d4a4ca57a75284ecc1c2483cfdd4ab7" alt="视频预览底图" style="width: 100%; height: 100%; object-fit: cover; opacity: 0.78;">
+        <div style="position: absolute; top: 10px; left: 12px; background: rgba(20, 22, 28, 0.78); color: #F5F5F7; font-size: 11px; padding: 4px 8px; border-radius: 6px;">00_CleanCut_卑微的甲方...mp4</div>
+        <button type="button" onClick="{{ togglePlay }}" aria-label="播放或暂停预览" style="position: absolute; width: 56px; height: 56px; border-radius: 999px; border: none; background: rgba(29, 29, 31, 0.75); display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);">
+          <sc-if value="{{ playing }}" hint-placeholder-val="{{ false }}">
+            <svg width="18" height="20" viewBox="0 0 18 20" fill="none" aria-hidden="true">
+              <rect x="3" y="2" width="4" height="16" rx="1" fill="#FFFFFF"/>
+              <rect x="11" y="2" width="4" height="16" rx="1" fill="#FFFFFF"/>
+            </svg>
+          </sc-if>
+          <sc-if value="{{ paused }}" hint-placeholder-val="{{ true }}">
+            <svg width="18" height="20" viewBox="0 0 18 20" fill="none" aria-hidden="true">
+              <path d="M3 2L16 10L3 18V2Z" fill="#FFFFFF"/>
+            </svg>
+          </sc-if>
+        </button>
+      </div>
+
+      <!-- Scrubber with range labels above handles -->
+      <div style="background: #F5F5F7; border: 1px solid #E5E5EA; border-radius: 8px; padding: 8px 12px; display: flex; flex-direction: column; gap: 4px;">
+        <div style="position: relative; height: 14px; font-size: 10px; font-weight: 700; color: {{accent}}; font-variant-numeric: tabular-nums;">
+          <span style="position: absolute; left: 19%;">00:01:30</span>
+          <span style="position: absolute; left: 56%;">00:03:00</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span style="font-size: 11px; color: #5F6368; font-variant-numeric: tabular-nums;">00:00:00</span>
+          <div style="flex: 1; height: 10px; background: #E5E5EA; border-radius: 999px; position: relative;">
+            <div style="position: absolute; left: 18%; width: 42%; height: 10px; background: {{accent}}; opacity: 0.45; border-radius: 999px;"></div>
+            <div style="position: absolute; left: 18%; top: -3px; width: 6px; height: 16px; background: {{accent}}; border-radius: 3px;"></div>
+            <div style="position: absolute; left: 60%; top: -3px; width: 6px; height: 16px; background: {{accent}}; border-radius: 3px;"></div>
+          </div>
+          <span style="font-size: 11px; color: #5F6368; font-variant-numeric: tabular-nums;">00:01:24</span>
+        </div>
+      </div>
+
+      <!-- Docked Start / End / Reset bar -->
+      <div style="display: flex; align-items: center; gap: 8px; background: #F8F9FB; border: 1px solid #E5E5EA; border-radius: 8px; padding: 8px 10px;">
+        <label for="optA-start" style="font-size: 12px; font-weight: 600; color: #5F6368;">起点</label>
+        <input id="optA-start" type="text" value="00:01:30" style="width: 96px; height: 32px; border: 1px solid #D2D2D7; border-radius: 6px; padding: 0 8px; font-size: 12px; color: #1D1D1F; background: #FFFFFF; font-variant-numeric: tabular-nums;" readonly>
+        <label for="optA-end" style="font-size: 12px; font-weight: 600; color: #5F6368; margin-left: 4px;">终点</label>
+        <input id="optA-end" type="text" value="00:03:00" style="width: 96px; height: 32px; border: 1px solid #D2D2D7; border-radius: 6px; padding: 0 8px; font-size: 12px; color: #1D1D1F; background: #FFFFFF; font-variant-numeric: tabular-nums;" readonly>
+        <span style="flex: 1;"></span>
+        <button type="button" style="height: 32px; padding: 0 12px; border: 1px solid #D2D2D7; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 12px; font-weight: 600; cursor: pointer;">重置片段</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <div style="height: 60px; background: #FFFFFF; border-top: 1px solid #E5E5EA; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 12px;">
+      <button type="button" style="height: 34px; padding: 0 14px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px; font-weight: 600; cursor: pointer;">保存设置</button>
+      <button type="button" style="height: 34px; padding: 0 10px; border: none; border-radius: 8px; background: transparent; color: #5F6368; font-size: 13px; cursor: pointer;">退出</button>
+      <div style="width: 1px; height: 18px; background: #E5E5EA;"></div>
+      <span style="font-size: 12px; color: #5F6368;">预设输出：B站草稿 + 微信视频号草稿 + Google Drive 同步</span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <button type="button" disabled style="height: 38px; padding: 0 18px; border: 1px solid #E5E5EA; border-radius: 8px; background: #F5F5F7; color: #5F6368; font-size: 13px; font-weight: 600;">中止</button>
+      <button type="button" style="height: 38px; padding: 0 24px; border: none; border-radius: 8px; background: {{accent}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer;">{{ctaLabel}}</button>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#007AFF","options":["#007AFF","#2563EB","#0F766E","#C2410C"]},"density":{"editor":"enum","default":"comfortable","options":["comfortable","compact"]},"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      transcription: true,
+      translation: true,
+      burn: true,
+      removeAds: false,
+      removeSensitive: false,
+      upload: true,
+      quality: 'high',
+      playing: false
+    };
+  }
+
+  renderVals() {
+    var accent = this.props.accent ?? '#007AFF';
+    var compact = (this.props.density ?? 'comfortable') === 'compact';
+    var s = this.state;
+
+    var defs = [
+      { key: 'transcription', stepNum: '01', label: '转录', onSummary: 'large-v2', offSummary: '跳过转录' },
+      { key: 'translation', stepNum: '02', label: '翻译', onSummary: 'glm-5.2 · 平衡', offSummary: '跳过翻译' },
+      { key: 'burn', stepNum: '03', label: '烧制', onSummary: '双语 · 金黑框', offSummary: '不压制' },
+      { key: 'removeAds', stepNum: '04', label: '剪广告', onSummary: '自动检测', offSummary: '未开启' },
+      { key: 'removeSensitive', stepNum: '05', label: '剪敏感', onSummary: '平衡标准', offSummary: '未开启' },
+      { key: 'upload', stepNum: '06', label: '上传', onSummary: 'B站 + 视频号', offSummary: '仅本地' }
+    ];
+
+    var activeCount = 0;
+    var stages = defs.map((item) => {
+      var enabled = Boolean(s[item.key]);
+      if (enabled) activeCount += 1;
+      return {
+        stepNum: item.stepNum,
+        label: item.label,
+        enabled: enabled,
+        summary: enabled ? item.onSummary : item.offSummary,
+        borderColor: enabled ? accent : '#E5E5EA',
+        bgColor: enabled ? '#F4F8FF' : '#FAFAFC',
+        indexColor: enabled ? accent : '#5F6368',
+        titleColor: enabled ? '#1D1D1F' : '#5F6368',
+        metaColor: enabled ? '#3C4043' : '#5F6368',
+        checkBg: enabled ? accent : '#FFFFFF',
+        checkBorder: enabled ? accent : '#C7C7CC',
+        toggle: () => {
+          var next = {};
+          next[item.key] = !this.state[item.key];
+          this.setState(next);
+        }
+      };
+    });
+
+    var qualityDefs = [
+      { key: 'standard', label: '标准' },
+      { key: 'high', label: '高画质' },
+      { key: 'lossless', label: '无损' }
+    ];
+    var qualityOptions = qualityDefs.map((q) => {
+      var active = s.quality === q.key;
+      return {
+        label: q.label,
+        bg: active ? '#FFFFFF' : 'transparent',
+        fg: active ? accent : '#5F6368',
+        pick: () => this.setState({ quality: q.key })
+      };
+    });
+
+    var showCutParams = Boolean(s.removeAds || s.removeSensitive);
+    var playing = Boolean(s.playing);
+
+    return {
+      accent: accent,
+      bodyPad: compact ? '12px 16px' : '16px 20px',
+      colGap: compact ? '14px' : '18px',
+      cardGap: compact ? '10px' : '14px',
+      cardPad: compact ? '12px 14px' : '16px 18px',
+      stages: stages,
+      activeCount: activeCount,
+      qualityOptions: qualityOptions,
+      showCutParams: showCutParams,
+      hideCutParams: !showCutParams,
+      playing: playing,
+      paused: !playing,
+      togglePlay: () => this.setState({ playing: !this.state.playing }),
+      ctaLabel: '开始执行（' + activeCount + ' 个环节）'
+    };
+  }
+}
+</script>
+</body>
+</html>

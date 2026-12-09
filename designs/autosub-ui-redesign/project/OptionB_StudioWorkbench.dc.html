@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>方案 B · 01 新建任务</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: {{appBg}}; color: {{textMain}}; display: flex; flex-direction: column; overflow: hidden; font-size: 13px;">
+  <!-- Compact 56px Top Bar (Option A grouped menu style, light/dark theme-aware) -->
+  <div style="height: 56px; background: {{panelBg}}; border-bottom: 1px solid {{borderCol}}; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 18px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 32px; height: 32px; border-radius: 7px; object-fit: cover;">
+        <span style="font-size: 16px; font-weight: 700; color: {{textMain}};">AutoSub Pro</span>
+      </div>
+      <div style="width: 1px; height: 20px; background: {{borderCol}};"></div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="display: inline-flex; background: {{subSurface}}; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionB_StudioWorkbench.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: {{panelBg}}; color: {{navActiveFg}}; font-size: 13px; font-weight: 700; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); display: inline-flex; align-items: center;">任务</a>
+          <a href="OptionB_Log.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">日志</a>
+          <a href="OptionB_History.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">历史</a>
+        </div>
+        <div style="width: 1px; height: 16px; background: {{borderCol}};"></div>
+        <div style="display: inline-flex; background: {{subSurface}}; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionB_Style.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">样式</a>
+          <a href="OptionB_Output.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">分发</a>
+          <a href="OptionB_Model.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">模型</a>
+        </div>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <span style="font-size: 12px; color: {{textMuted}};">Alibaba · glm-5.2</span>
+      <span style="background: {{navActiveBg}}; color: {{navActiveFg}}; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;">空闲待命</span>
+    </div>
+  </div>
+
+  <!-- Main Content Row: Center Media Stage + Right Inspector Drawer -->
+  <div style="flex: 1; min-height: 0; display: flex; overflow: hidden;">
+
+  <!-- Center Media Stage -->
+  <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 16px 18px; gap: 12px;">
+    <div style="background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 8px 10px; display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+      <span style="font-size: 12px; font-weight: 700; color: {{textMuted}}; padding: 0 4px;">输入</span>
+      <input type="text" aria-label="视频地址或本地路径" value="/Users/shanfu/Downloads/OpenXiaZai/clips/00_CleanCut_卑微的甲方_01m24s.mp4" style="flex: 1; height: 34px; border: 1px solid {{borderCol}}; border-radius: 7px; padding: 0 10px; background: {{subSurface}}; color: {{textMain}}; font-size: 12px;" readonly>
+      <button type="button" style="height: 34px; padding: 0 12px; border: 1px solid {{borderCol}}; border-radius: 7px; background: {{panelBg}}; color: {{textMain}}; font-size: 12px; font-weight: 600; cursor: pointer;">选择文件</button>
+      <div style="height: 34px; padding: 0 10px; border: 1px solid {{borderCol}}; border-radius: 7px; background: {{subSurface}}; display: flex; align-items: center; gap: 6px; font-size: 12px; color: {{textMain}};">
+        <span style="color: {{textMuted}};">Cookies</span>
+        <span style="font-weight: 600;">Chrome</span>
+      </div>
+    </div>
+
+    <div style="flex: 1; min-height: 0; background: #101218; border: 1px solid {{borderCol}}; border-radius: 12px; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;">
+      <img src="/_blob/6d4a4ca57a75284ecc1c2483cfdd4ab7" alt="视频舞台预览" style="width: 100%; height: 100%; object-fit: cover; opacity: 0.82;">
+      <div style="position: absolute; top: 12px; left: 14px; right: 14px; display: flex; align-items: center; justify-content: space-between;">
+        <span style="background: rgba(16, 18, 24, 0.78); color: #F3F4F6; font-size: 11px; padding: 4px 10px; border-radius: 6px;">00_CleanCut_卑微的甲方...mp4 · 12fps 实时流</span>
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <button type="button" onClick="{{ toggleSubOverlay }}" style="background: rgba(16, 18, 24, 0.82); color: #F3F4F6; border: 1px solid rgba(255, 255, 255, 0.22); font-size: 11px; padding: 4px 10px; border-radius: 6px; cursor: pointer;">{{subOverlayBtnText}}</button>
+          <span style="background: rgba(16, 18, 24, 0.78); color: #F3F4F6; font-size: 11px; padding: 4px 10px; border-radius: 6px; font-variant-numeric: tabular-nums;">00:01:24</span>
+        </div>
+      </div>
+
+      <button type="button" onClick="{{ togglePlay }}" aria-label="播放或暂停预览" style="position: absolute; width: 58px; height: 58px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(16, 18, 24, 0.72); display: flex; align-items: center; justify-content: center; cursor: pointer;">
+        <sc-if value="{{ playing }}" hint-placeholder-val="{{ false }}">
+          <svg width="18" height="20" viewBox="0 0 18 20" fill="none" aria-hidden="true">
+            <rect x="3" y="2" width="4" height="16" rx="1" fill="#FFFFFF"/>
+            <rect x="11" y="2" width="4" height="16" rx="1" fill="#FFFFFF"/>
+          </svg>
+        </sc-if>
+        <sc-if value="{{ paused }}" hint-placeholder-val="{{ true }}">
+          <svg width="18" height="20" viewBox="0 0 18 20" fill="none" aria-hidden="true">
+            <path d="M3 2L16 10L3 18V2Z" fill="#FFFFFF"/>
+          </svg>
+        </sc-if>
+      </button>
+
+      <sc-if value="{{ showSubPreview }}" hint-placeholder-val="{{ true }}">
+        <div style="position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); background: rgba(0, 0, 0, 0.78); padding: 8px 18px; border-radius: 6px; display: flex; flex-direction: column; align-items: center; gap: 3px; max-width: 86%;">
+          <span style="font-size: 20px; font-weight: 700; color: #F5C542; line-height: 1.25;">数据要素正在成为新的生产资料</span>
+          <span style="font-size: 13px; color: #FFFFFF; line-height: 1.25;">Data is becoming a factor of production</span>
+        </div>
+      </sc-if>
+    </div>
+
+    <div style="background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;">
+      <div style="position: relative; height: 14px; font-size: 10px; font-weight: 700; color: {{navActiveFg}}; font-variant-numeric: tabular-nums;">
+        <span style="position: absolute; left: 19%;">00:01:30</span>
+        <span style="position: absolute; left: 57%;">00:03:00</span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <span style="font-size: 11px; color: {{textMuted}}; font-variant-numeric: tabular-nums;">00:00:00</span>
+        <div style="flex: 1; height: 10px; background: {{subSurface}}; border: 1px solid {{borderCol}}; border-radius: 999px; position: relative;">
+          <div style="position: absolute; left: 18%; width: 42%; height: 8px; background: {{accent}}; opacity: 0.45; border-radius: 999px;"></div>
+          <div style="position: absolute; left: 18%; top: -4px; width: 7px; height: 16px; background: {{accent}}; border-radius: 3px;"></div>
+          <div style="position: absolute; left: 60%; top: -4px; width: 7px; height: 16px; background: {{accent}}; border-radius: 3px;"></div>
+        </div>
+        <span style="font-size: 11px; color: {{textMuted}}; font-variant-numeric: tabular-nums;">00:01:24</span>
+      </div>
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <label for="optB-in" style="font-size: 12px; color: {{textMuted}};">入点</label>
+          <input id="optB-in" type="text" value="00:01:30" style="width: 86px; height: 28px; border: 1px solid {{borderCol}}; border-radius: 6px; padding: 0 8px; background: {{subSurface}}; color: {{textMain}}; font-size: 12px; font-variant-numeric: tabular-nums;" readonly>
+          <label for="optB-out" style="font-size: 12px; color: {{textMuted}}; margin-left: 6px;">出点</label>
+          <input id="optB-out" type="text" value="00:03:00" style="width: 86px; height: 28px; border: 1px solid {{borderCol}}; border-radius: 6px; padding: 0 8px; background: {{subSurface}}; color: {{textMain}}; font-size: 12px; font-variant-numeric: tabular-nums;" readonly>
+          <span style="font-size: 12px; color: {{textMuted}}; margin-left: 6px;">片段时长 01:30</span>
+        </div>
+        <button type="button" style="height: 28px; padding: 0 10px; border: 1px solid {{borderCol}}; border-radius: 6px; background: {{panelBg}}; color: {{textMain}}; font-size: 12px; cursor: pointer;">清除选区</button>
+      </div>
+    </div>
+
+    <div style="background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 10px 14px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+        <span style="font-size: 12px; font-weight: 700; color: {{textMuted}};">输出目标</span>
+        <span style="font-size: 12px; background: {{subSurface}}; border: 1px solid {{borderCol}}; color: {{textMain}}; padding: 3px 10px; border-radius: 999px;">Bilibili · 草稿</span>
+        <span style="font-size: 12px; background: {{subSurface}}; border: 1px solid {{borderCol}}; color: {{textMain}}; padding: 3px 10px; border-radius: 999px;">微信视频号 · 草稿</span>
+        <span style="font-size: 12px; background: {{subSurface}}; border: 1px solid {{borderCol}}; color: {{textMain}}; padding: 3px 10px; border-radius: 999px;">Google Drive · 同步</span>
+      </div>
+      <a href="OptionB_Output.dc.html" style="color: {{navActiveFg}}; font-size: 12px; font-weight: 700;">前往平台分发</a>
+    </div>
+  </div>
+
+  <!-- Right Inspector Drawer (356px) -->
+  <div style="width: 356px; flex-shrink: 0; background: {{panelBg}}; border-left: 1px solid {{borderCol}}; display: flex; flex-direction: column; justify-content: space-between; padding: 16px;">
+    <div style="display: flex; flex-direction: column; gap: 16px; overflow: hidden;">
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 14px; font-weight: 700; color: {{textMain}};">流水线清单</span>
+          <span style="font-size: 12px; color: {{textMuted}};">已启用 {{activeCount}} 项</span>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <sc-for list="{{ stages }}" as="st" hint-placeholder-count="6">
+            <button type="button" onClick="{{ st.toggle }}" style="height: 44px; padding: 0 12px; border: 1px solid {{st.border}}; border-radius: 9px; background: {{st.bg}}; display: flex; align-items: center; justify-content: space-between; cursor: pointer;">
+              <div style="display: flex; align-items: center; gap: 10px;">
+                <span style="width: 30px; height: 18px; border-radius: 999px; background: {{st.switchBg}}; position: relative; display: inline-block; flex-shrink: 0;">
+                  <span style="position: absolute; top: 2px; left: {{st.knobLeft}}; width: 14px; height: 14px; border-radius: 999px; background: #FFFFFF;"></span>
+                </span>
+                <span style="font-size: 13px; font-weight: 700; color: {{st.titleColor}};">{{st.label}}</span>
+              </div>
+              <span style="font-size: 12px; color: {{st.metaColor}};">{{st.tag}}</span>
+            </button>
+          </sc-for>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <span style="font-size: 13px; font-weight: 700; color: {{textMain}};">输出画质</span>
+        <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); background: {{subSurface}}; border: 1px solid {{borderCol}}; padding: 3px; border-radius: 8px; gap: 4px;">
+          <sc-for list="{{ qualityOptions }}" as="q" hint-placeholder-count="3">
+            <button type="button" onClick="{{ q.pick }}" style="height: 30px; border: none; border-radius: 6px; background: {{q.bg}}; color: {{q.fg}}; font-size: 12px; font-weight: 700; cursor: pointer;">{{q.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+
+      <sc-if value="{{ showCutParams }}" hint-placeholder-val="{{ false }}">
+        <div style="background: {{subSurface}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px;">
+          <span style="font-size: 13px; font-weight: 700; color: {{textMain}};">剪辑策略</span>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <label for="optB-ad" style="font-size: 12px; color: {{textMuted}};">广告检测</label>
+            <select id="optB-ad" style="width: 170px; height: 30px; border: 1px solid {{borderCol}}; border-radius: 6px; background: {{panelBg}}; color: {{textMain}}; font-size: 12px; padding: 0 6px;">
+              <option>自动识别</option>
+              <option>画面特征检测</option>
+              <option>大模型检测</option>
+            </select>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <label for="optB-sens" style="font-size: 12px; color: {{textMuted}};">政审标准</label>
+            <select id="optB-sens" style="width: 170px; height: 30px; border: 1px solid {{borderCol}}; border-radius: 6px; background: {{panelBg}}; color: {{textMain}}; font-size: 12px; padding: 0 6px;">
+              <option>平衡</option>
+              <option>严格</option>
+              <option>宽松</option>
+            </select>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <label for="optB-cut" style="font-size: 12px; color: {{textMuted}};">剪切方式</label>
+            <select id="optB-cut" style="width: 170px; height: 30px; border: 1px solid {{borderCol}}; border-radius: 6px; background: {{panelBg}}; color: {{textMain}}; font-size: 12px; padding: 0 6px;">
+              <option>自动</option>
+              <option>精确重编码</option>
+            </select>
+          </div>
+        </div>
+      </sc-if>
+    </div>
+
+    <div style="border-top: 1px solid {{borderCol}}; padding-top: 14px; display: flex; flex-direction: column; gap: 8px;">
+      <button type="button" style="width: 100%; height: 42px; border: none; border-radius: 9px; background: {{accent}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer;">{{ctaLabel}}</button>
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+        <button type="button" disabled style="height: 34px; border: 1px solid {{borderCol}}; border-radius: 8px; background: {{subSurface}}; color: {{textMuted}}; font-size: 13px; font-weight: 600;">中止</button>
+        <button type="button" style="height: 34px; border: 1px solid {{borderCol}}; border-radius: 8px; background: {{panelBg}}; color: {{textMain}}; font-size: 13px; font-weight: 600; cursor: pointer;">保存设置</button>
+      </div>
+    </div>
+  </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","default":"light","options":["light","dark"]},"accent":{"editor":"color","default":"#2563EB","options":["#2563EB","#007AFF","#0F766E","#D97757"]},"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      transcription: true,
+      translation: true,
+      burn: true,
+      removeAds: false,
+      removeSensitive: false,
+      upload: true,
+      quality: 'high',
+      playing: false,
+      showSubPreview: true
+    };
+  }
+
+  renderVals() {
+    var dark = (this.props.theme ?? 'light') === 'dark';
+    var accent = this.props.accent ?? '#2563EB';
+    var s = this.state;
+
+    var appBg = dark ? '#0F1115' : '#F3F4F6';
+    var panelBg = dark ? '#181B22' : '#FFFFFF';
+    var subSurface = dark ? '#20242D' : '#F8F9FA';
+    var borderCol = dark ? '#2D3340' : '#E5E7EB';
+    var textMain = dark ? '#F3F4F6' : '#111827';
+    var textMuted = dark ? '#A1A7B5' : '#4B5563';
+    var navActiveBg = dark ? '#242D3F' : '#EFF6FF';
+    var navActiveFg = dark ? '#93C5FD' : accent;
+
+    var stageDefs = [
+      { key: 'transcription', label: '语音转录', onTag: 'Whisper large-v2', offTag: '已跳过' },
+      { key: 'translation', label: 'AI 翻译', onTag: 'glm-5.2 · 平衡', offTag: '已跳过' },
+      { key: 'burn', label: '字幕烧制', onTag: '双语 · 高画质', offTag: '仅输出 SRT' },
+      { key: 'removeAds', label: '剪除广告', onTag: '自动检测', offTag: '关闭' },
+      { key: 'removeSensitive', label: '剪除敏感', onTag: '平衡标准', offTag: '关闭' },
+      { key: 'upload', label: '自动上传', onTag: '2 个平台', offTag: '仅本地' }
+    ];
+
+    var activeCount = 0;
+    var stages = stageDefs.map((item) => {
+      var on = Boolean(s[item.key]);
+      if (on) activeCount += 1;
+      return {
+        label: item.label,
+        tag: on ? item.onTag : item.offTag,
+        border: on ? accent : borderCol,
+        bg: on ? (dark ? '#1C2433' : '#F8FAFF') : subSurface,
+        switchBg: on ? accent : (dark ? '#3B4252' : '#CBD5E1'),
+        knobLeft: on ? '14px' : '2px',
+        titleColor: on ? textMain : textMuted,
+        metaColor: on ? (dark ? '#C7D2FE' : '#374151') : textMuted,
+        toggle: () => {
+          var next = {};
+          next[item.key] = !this.state[item.key];
+          this.setState(next);
+        }
+      };
+    });
+
+    var qualityDefs = [
+      { key: 'standard', label: '标准' },
+      { key: 'high', label: '高画质' },
+      { key: 'lossless', label: '无损' }
+    ];
+    var qualityOptions = qualityDefs.map((q) => {
+      var active = s.quality === q.key;
+      return {
+        label: q.label,
+        bg: active ? panelBg : 'transparent',
+        fg: active ? navActiveFg : textMuted,
+        pick: () => this.setState({ quality: q.key })
+      };
+    });
+
+    var showCutParams = Boolean(s.removeAds || s.removeSensitive);
+    var playing = Boolean(s.playing);
+    var showSubPreview = Boolean(s.showSubPreview);
+
+    return {
+      appBg: appBg,
+      panelBg: panelBg,
+      subSurface: subSurface,
+      borderCol: borderCol,
+      textMain: textMain,
+      textMuted: textMuted,
+      navActiveBg: navActiveBg,
+      navActiveFg: navActiveFg,
+      accent: accent,
+      stages: stages,
+      activeCount: activeCount,
+      qualityOptions: qualityOptions,
+      showCutParams: showCutParams,
+      playing: playing,
+      paused: !playing,
+      togglePlay: () => this.setState({ playing: !this.state.playing }),
+      showSubPreview: showSubPreview,
+      subOverlayBtnText: showSubPreview ? '隐藏字幕预览' : '显示字幕预览',
+      toggleSubOverlay: () => this.setState({ showSubPreview: !this.state.showSubPreview }),
+      ctaLabel: '开始处理 · ' + activeCount + ' 个环节'
+    };
+  }
+}
+</script>
+</body>
+</html>

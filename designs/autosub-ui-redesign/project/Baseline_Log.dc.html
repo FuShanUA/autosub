@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>现状 · 05 日志</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+      color: #1D1D1F;
+      background: #F5F5F7;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: #F5F5F7; display: flex; flex-direction: column; overflow: hidden; color: #1D1D1F; font-size: 13px;">
+  <!-- Header -->
+  <div style="height: 72px; background: #FFFFFF; border-bottom: 1px solid #E5E5EA; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 12px;">
+      <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 40px; height: 40px; border-radius: 8px; object-fit: cover;">
+      <div style="display: flex; flex-direction: column; gap: 2px;">
+        <span style="font-size: 17px; font-weight: 700; color: #1D1D1F; line-height: 1.2;">AutoSub Pro</span>
+        <span style="font-size: 11px; color: #5F6368; line-height: 1.2;">视频字幕流水线</span>
+      </div>
+    </div>
+    <span style="background: #E8F0FF; color: #005FCC; font-size: 11px; font-weight: 700; padding: 5px 12px; border-radius: 6px;">运行中</span>
+  </div>
+
+  <!-- Body -->
+  <div style="flex: 1; min-height: 0; padding: 14px 18px 10px 18px; display: flex; flex-direction: column;">
+    <div style="flex: 1; min-height: 0; background: #FFFFFF; border: 1px solid #D9D9DE; border-radius: 10px; display: flex; flex-direction: column; padding: 10px 14px 14px 14px;">
+      <!-- Top Segmented Tabs -->
+      <div style="display: flex; align-items: center; margin-bottom: 12px;">
+        <div style="display: inline-flex; background: #E9E9EB; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="Main.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">任务</a>
+          <a href="Baseline_Style.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">样式</a>
+          <a href="Baseline_Output.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">输出</a>
+          <a href="Baseline_Model.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">模型</a>
+          <a href="Baseline_Log.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #D6E4FF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">日志</a>
+          <a href="Baseline_History.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">历史</a>
+        </div>
+      </div>
+
+      <!-- 执行状态 Card -->
+      <div style="flex: 1; min-height: 0; position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 30px 14px 14px 14px; display: flex; flex-direction: column; gap: 8px;">
+        <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700;">执行状态</span>
+
+        <!-- Progress Bar -->
+        <div style="width: 100%; height: 8px; background: #E5E5EA; border-radius: 4px; overflow: hidden;">
+          <div style="width: 62%; height: 8px; background: #007AFF; border-radius: 4px;"></div>
+        </div>
+        <div style="text-align: center; font-size: 13px; color: #5F6368; padding: 2px 0;">Smart-translating... (62%)</div>
+
+        <!-- Monospace Log Textbox -->
+        <div style="flex: 1; min-height: 0; border: 1px solid #E5E5EA; border-radius: 8px; background: #FFFFFF; padding: 12px 14px; font-family: Menlo, Consolas, monospace; font-size: 12px; line-height: 1.65; color: #1D1D1F; overflow: hidden; white-space: pre-wrap;">[09:00:12] [AutoSub] Task started: 00_CleanCut_卑微的甲方_01m24s.mp4
+[09:00:13] [Download] Local file detected, clipping range 00:01:30 - 00:03:00
+[09:00:15] [Transcribing] Loading faster-whisper model: large-v2 (float16)
+[09:00:24] [Transcribing] Detected language: en (prob=0.98), segments=28
+[09:00:25] [Transcribing] Saved English SRT: Projects/CleanCut/sub_en.srt
+[09:00:26] [Smart-translating] Provider: Alibaba (Bailian) | Model: glm-5.2 | Mode: balanced
+[09:00:28] [Smart-translating] Chunk 1/4 translated (8 lines), verifying sync... OK
+[09:00:31] [Smart-translating] Chunk 2/4 translated (7 lines), verifying sync... OK
+[09:00:34] [Smart-translating] Chunk 3/4 in progress...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <div style="height: 64px; background: #FFFFFF; border-top: 1px solid #E5E5EA; padding: 0 18px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <button type="button" style="height: 34px; padding: 0 16px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px;">保存设置</button>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <button type="button" style="width: 120px; height: 40px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700;">暂停</button>
+      <button type="button" style="width: 120px; height: 40px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700;">中止</button>
+      <button type="button" style="width: 120px; height: 40px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700;">退出</button>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>现状 · 03 输出</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+      color: #1D1D1F;
+      background: #F5F5F7;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: #F5F5F7; display: flex; flex-direction: column; overflow: hidden; color: #1D1D1F; font-size: 13px;">
+  <!-- Header -->
+  <div style="height: 72px; background: #FFFFFF; border-bottom: 1px solid #E5E5EA; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 12px;">
+      <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 40px; height: 40px; border-radius: 8px; object-fit: cover;">
+      <div style="display: flex; flex-direction: column; gap: 2px;">
+        <span style="font-size: 17px; font-weight: 700; color: #1D1D1F; line-height: 1.2;">AutoSub Pro</span>
+        <span style="font-size: 11px; color: #5F6368; line-height: 1.2;">视频字幕流水线</span>
+      </div>
+    </div>
+    <span style="background: #E8F0FF; color: #005FCC; font-size: 11px; font-weight: 700; padding: 5px 12px; border-radius: 6px;">空闲</span>
+  </div>
+
+  <!-- Body -->
+  <div style="flex: 1; min-height: 0; padding: 14px 18px 10px 18px; display: flex; flex-direction: column;">
+    <div style="flex: 1; min-height: 0; background: #FFFFFF; border: 1px solid #D9D9DE; border-radius: 10px; display: flex; flex-direction: column; padding: 10px 14px 14px 14px;">
+      <!-- Top Segmented Tabs -->
+      <div style="display: flex; align-items: center; margin-bottom: 12px;">
+        <div style="display: inline-flex; background: #E9E9EB; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="Main.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">任务</a>
+          <a href="Baseline_Style.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">样式</a>
+          <a href="Baseline_Output.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #D6E4FF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">输出</a>
+          <a href="Baseline_Model.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">模型</a>
+          <a href="Baseline_Log.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">日志</a>
+          <a href="Baseline_History.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">历史</a>
+        </div>
+      </div>
+
+      <!-- Output Sections -->
+      <div style="flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 14px;">
+        <!-- 项目根目录 -->
+        <div style="position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 14px 12px 14px; display: flex; align-items: center; gap: 8px;">
+          <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700; color: #1D1D1F;">项目根目录</span>
+          <label for="bo-root" style="width: 90px; text-align: right;">项目根目录</label>
+          <input id="bo-root" type="text" placeholder="留空则保存在视频同级或默认 Projects 目录" style="flex: 1; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+          <button type="button" style="width: 100px; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; cursor: pointer;">选择...</button>
+        </div>
+
+        <!-- Three Equal Upload Panels -->
+        <div style="flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;">
+          <!-- Bilibili -->
+          <div style="position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 12px 12px 12px; display: flex; flex-direction: column; gap: 7px;">
+            <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700;">Bilibili</span>
+            <label style="display: flex; align-items: center; gap: 6px;"><input type="checkbox" checked style="accent-color: #007AFF;">默认上传到 Bilibili</label>
+            <label style="display: flex; align-items: center; gap: 6px;"><input type="checkbox" style="accent-color: #007AFF;">公开发布（不勾选则仅自己可见，等同草稿箱）</label>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 130px; text-align: right; font-size: 12px;">表单标题 (留空自动)</span><input type="text" aria-label="B站表单标题" style="flex: 1; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px;" readonly></div>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 130px; text-align: right; font-size: 12px;">封面标题 (留空自动)</span><input type="text" aria-label="B站封面标题" style="flex: 1; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px;" readonly></div>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 130px; text-align: right; font-size: 12px;">标签 (逗号/顿号分隔)</span><input type="text" aria-label="B站标签" style="flex: 1; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px;" readonly></div>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 130px; text-align: right; font-size: 12px;">合集名称 (新建/选择)</span><select aria-label="B站合集" style="width: 170px; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px; background: #FFFFFF;"><option>自动选择</option></select></div>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 130px; text-align: right; font-size: 12px;">分区</span><select aria-label="B站分区" style="width: 170px; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px; background: #FFFFFF;"><option>智能识别 (Auto)</option></select></div>
+          </div>
+
+          <!-- 微信视频号 -->
+          <div style="position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 12px 12px 12px; display: flex; flex-direction: column; gap: 7px;">
+            <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700;">微信视频号</span>
+            <label style="display: flex; align-items: center; gap: 6px;"><input type="checkbox" checked style="accent-color: #007AFF;">上传到微信视频号</label>
+            <label style="display: flex; align-items: center; gap: 6px;"><input type="checkbox" style="accent-color: #007AFF;">公开发布（不勾选则保存草稿）</label>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 138px; text-align: right; font-size: 12px;">表单标题 (留空自动, ≤16字)</span><input type="text" aria-label="视频号表单标题" style="flex: 1; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px;" readonly></div>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 138px; text-align: right; font-size: 12px;">封面标题 (留空自动)</span><input type="text" aria-label="视频号封面标题" style="flex: 1; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px;" readonly></div>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 138px; text-align: right; font-size: 12px;">标签 (逗号/顿号分隔)</span><input type="text" aria-label="视频号标签" style="flex: 1; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px;" readonly></div>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 138px; text-align: right; font-size: 12px;">合集名称 (新建/选择)</span><select aria-label="视频号合集" style="width: 140px; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px; background: #FFFFFF;"><option>自动选择</option></select><button type="button" style="width: 54px; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px; background: #FFFFFF;">刷新</button></div>
+          </div>
+
+          <!-- 小红书 -->
+          <div style="position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 12px 12px 12px; display: flex; flex-direction: column; gap: 7px;">
+            <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700;">小红书</span>
+            <label style="display: flex; align-items: center; gap: 6px;"><input type="checkbox" style="accent-color: #007AFF;">上传到小红书</label>
+            <label style="display: flex; align-items: center; gap: 6px;"><input type="checkbox" style="accent-color: #007AFF;">公开发布（不勾选则保存草稿）</label>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 138px; text-align: right; font-size: 12px;">表单标题 (留空自动, ≤20字)</span><input type="text" aria-label="小红书表单标题" style="flex: 1; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px;" readonly></div>
+            <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 138px; text-align: right; font-size: 12px;">标签 (逗号/顿号分隔)</span><input type="text" aria-label="小红书标签" style="flex: 1; height: 30px; border: 1px solid #D2D2D7; border-radius: 7px;" readonly></div>
+          </div>
+        </div>
+
+        <!-- Google Drive -->
+        <div style="position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 14px 12px 14px; display: flex; align-items: center; gap: 12px;">
+          <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700;">Google Drive</span>
+          <label style="display: inline-flex; align-items: center; gap: 6px;"><input type="checkbox" checked style="accent-color: #007AFF;">自动同步到 Google Drive</label>
+          <label for="bo-gdrive" style="margin-left: 12px;">文件夹 ID</label>
+          <input id="bo-gdrive" type="text" value="18iAFFSuHQmZlxVN0dri1Gbje9SmpS96f" style="width: 360px; height: 32px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <div style="height: 64px; background: #FFFFFF; border-top: 1px solid #E5E5EA; padding: 0 18px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <button type="button" style="height: 34px; padding: 0 16px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px;">保存设置</button>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <button type="button" style="width: 120px; height: 40px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700;">开始</button>
+      <button type="button" disabled style="width: 120px; height: 40px; border: 1px solid #E5E5EA; border-radius: 8px; background: #F5F5F7; color: #5F6368; font-size: 14px; font-weight: 700;">中止</button>
+      <button type="button" style="width: 120px; height: 40px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700;">退出</button>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>方案 B · 06 任务历史</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: {{appBg}}; color: {{textMain}}; display: flex; flex-direction: column; overflow: hidden; font-size: 13px;">
+  <!-- Compact 56px Top Bar -->
+  <div style="height: 56px; background: {{panelBg}}; border-bottom: 1px solid {{borderCol}}; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 18px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 32px; height: 32px; border-radius: 7px; object-fit: cover;">
+        <span style="font-size: 16px; font-weight: 700; color: {{textMain}};">AutoSub Pro</span>
+      </div>
+      <div style="width: 1px; height: 20px; background: {{borderCol}};"></div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="display: inline-flex; background: {{subSurface}}; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionB_StudioWorkbench.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">任务</a>
+          <a href="OptionB_Log.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">日志</a>
+          <a href="OptionB_History.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: {{panelBg}}; color: {{navActiveFg}}; font-size: 13px; font-weight: 700; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); display: inline-flex; align-items: center;">历史</a>
+        </div>
+        <div style="width: 1px; height: 16px; background: {{borderCol}};"></div>
+        <div style="display: inline-flex; background: {{subSurface}}; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionB_Style.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">样式</a>
+          <a href="OptionB_Output.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">分发</a>
+          <a href="OptionB_Model.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">模型</a>
+        </div>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <span style="font-size: 12px; color: {{textMuted}};">共 4 条记录 · 2 条待补全</span>
+      <span style="background: {{navActiveBg}}; color: {{navActiveFg}}; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;">历史索引</span>
+    </div>
+  </div>
+
+  <!-- Main Content Row: Center Table + Right Inspector -->
+  <div style="flex: 1; min-height: 0; display: flex; overflow: hidden;">
+
+  <!-- Center Searchable Table -->
+  <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 16px 18px; gap: 12px;">
+    <div style="background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;">
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <input type="text" aria-label="搜索任务名称" placeholder="搜索项目或 URL..." style="width: 240px; height: 32px; border: 1px solid {{borderCol}}; border-radius: 7px; padding: 0 10px; background: {{subSurface}}; color: {{textMain}}; font-size: 12px;" readonly>
+        <div style="display: inline-flex; background: {{subSurface}}; border: 1px solid {{borderCol}}; padding: 2px; border-radius: 7px; gap: 2px;">
+          <sc-for list="{{ filterOptions }}" as="fl" hint-placeholder-count="3">
+            <button type="button" onClick="{{ fl.pick }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{fl.bg}}; color: {{fl.fg}}; font-size: 12px; font-weight: 700; cursor: pointer;">{{fl.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+      <button type="button" style="height: 32px; padding: 0 12px; border: 1px solid {{borderCol}}; border-radius: 7px; background: {{panelBg}}; color: {{textMain}}; font-size: 12px; font-weight: 600; cursor: pointer;">刷新列表</button>
+    </div>
+
+    <div style="flex: 1; min-height: 0; background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column;">
+      <div style="display: grid; grid-template-columns: 105px 1fr 140px; background: {{subSurface}}; border-bottom: 1px solid {{borderCol}}; padding: 10px 14px; font-size: 12px; font-weight: 700; color: {{textMuted}};">
+        <span>最近更新</span>
+        <span>视频项目</span>
+        <span>完成状态</span>
+      </div>
+      <div style="flex: 1; display: flex; flex-direction: column;">
+        <sc-for list="{{ rows }}" as="row" hint-placeholder-count="4">
+          <button type="button" onClick="{{ row.pick }}" style="text-align: left; border: none; border-bottom: 1px solid {{borderCol}}; background: {{row.bg}}; padding: 12px 14px; display: grid; grid-template-columns: 105px 1fr 140px; align-items: center; gap: 8px; cursor: pointer;">
+            <span style="font-size: 12px; color: {{textMuted}}; font-variant-numeric: tabular-nums;">{{row.time}}</span>
+            <div style="display: flex; flex-direction: column; gap: 2px; min-width: 0;">
+              <span style="font-size: 13px; font-weight: 700; color: {{textMain}};">{{row.name}}</span>
+              <span style="font-size: 11px; color: {{textMuted}};">{{row.source}}</span>
+            </div>
+            <span style="font-size: 11px; font-weight: 700; color: {{row.badgeFg}}; background: {{row.badgeBg}}; padding: 3px 8px; border-radius: 999px; justify-self: start;">{{row.statusBadge}}</span>
+          </button>
+        </sc-for>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right Inspector Drawer (356px): Selected Task Detail -->
+  <div style="width: 356px; flex-shrink: 0; background: {{panelBg}}; border-left: 1px solid {{borderCol}}; display: flex; flex-direction: column; justify-content: space-between; padding: 16px;">
+    <div style="display: flex; flex-direction: column; gap: 14px;">
+      <div style="display: flex; flex-direction: column; gap: 4px;">
+        <span style="font-size: 11px; font-weight: 700; color: {{navActiveFg}};">选中项目详情</span>
+        <span style="font-size: 15px; font-weight: 700; color: {{textMain}}; line-height: 1.35;">{{sel.name}}</span>
+        <span style="font-size: 12px; color: {{textMuted}};">最近更新：{{sel.time}}</span>
+      </div>
+
+      <div style="background: {{subSurface}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px;">
+        <span style="font-size: 11px; font-weight: 700; color: {{textMuted}};">输入源</span>
+        <span style="font-size: 12px; color: {{textMain}}; word-break: break-all;">{{sel.fullSource}}</span>
+      </div>
+
+      <div style="background: {{subSurface}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px;">
+        <span style="font-size: 11px; font-weight: 700; color: {{textMuted}};">已完成环节</span>
+        <span style="font-size: 12px; font-weight: 700; color: #16A34A;">{{sel.done}}</span>
+      </div>
+
+      <div style="background: {{subSurface}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px;">
+        <span style="font-size: 11px; font-weight: 700; color: {{textMuted}};">待补全环节</span>
+        <span style="font-size: 12px; font-weight: 700; color: {{sel.missColor}};">{{sel.missing}}</span>
+      </div>
+    </div>
+
+    <div style="border-top: 1px solid {{borderCol}}; padding-top: 14px; display: flex; flex-direction: column; gap: 8px;">
+      <button type="button" style="width: 100%; height: 42px; border: none; border-radius: 9px; background: {{accent}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer;">续跑未完成环节</button>
+      <a href="OptionB_StudioWorkbench.dc.html" style="height: 34px; border: 1px solid {{borderCol}}; border-radius: 8px; background: {{panelBg}}; color: {{textMain}}; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center;">载入到新建任务</a>
+    </div>
+  </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","default":"light","options":["light","dark"]},"accent":{"editor":"color","default":"#2563EB","options":["#2563EB","#007AFF","#0F766E","#D97757"]},"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      filter: 'all',
+      selectedId: 'r1'
+    };
+  }
+
+  renderVals() {
+    var dark = (this.props.theme ?? 'light') === 'dark';
+    var accent = this.props.accent ?? '#2563EB';
+    var s = this.state;
+
+    var appBg = dark ? '#0F1115' : '#F3F4F6';
+    var panelBg = dark ? '#181B22' : '#FFFFFF';
+    var subSurface = dark ? '#20242D' : '#F8F9FA';
+    var borderCol = dark ? '#2D3340' : '#E5E7EB';
+    var textMain = dark ? '#F3F4F6' : '#111827';
+    var textMuted = dark ? '#A1A7B5' : '#4B5563';
+    var navActiveBg = dark ? '#242D3F' : '#EFF6FF';
+    var navActiveFg = dark ? '#93C5FD' : accent;
+
+    var allRows = [
+      { id: 'r1', time: '12-06 08:42', name: '00_CleanCut_卑微的甲方-苹果库克_01m24s', source: '/Users/shanfu/Downloads/OpenXiaZai/...', fullSource: '/Users/shanfu/Downloads/OpenXiaZai/clips/00_CleanCut_卑微的甲方-苹果库克-AMD苏姿丰_01m24s.mp4', done: '下载 · 转录 · 翻译 · 烧制', missing: '上传（B站 / 微信视频号）', pending: true, statusBadge: '待上传' },
+      { id: 'r2', time: '12-05 21:15', name: 'Palantir AIPCon 5 Keynote', source: 'https://youtube.com/watch?v=9xK2...', fullSource: 'https://youtube.com/watch?v=9xK2demoAIPCon5', done: '下载 · 转录 · 翻译 · 烧制 · 上传', missing: '无（全部完成）', pending: false, statusBadge: '已完成' },
+      { id: 'r3', time: '12-04 18:04', name: 'NVIDIA GTC AI Factory Deep Dive', source: 'https://youtube.com/watch?v=m4Q8...', fullSource: 'https://youtube.com/watch?v=m4Q8demoGTC', done: '下载 · 转录', missing: '翻译 · 烧制 · 上传', pending: true, statusBadge: '待翻译' },
+      { id: 'r4', time: '12-02 14:30', name: 'Anthropic Building Effective Agents', source: 'https://youtube.com/watch?v=zL7p...', fullSource: 'https://youtube.com/watch?v=zL7pAgents', done: '下载 · 转录 · 翻译 · 烧制 · 上传', missing: '无（全部完成）', pending: false, statusBadge: '已完成' }
+    ];
+
+    var filtered = allRows.filter((r) => {
+      if (s.filter === 'all') return true;
+      if (s.filter === 'done') return !r.pending;
+      return r.pending;
+    });
+
+    var rows = filtered.map((r) => {
+      var active = s.selectedId === r.id;
+      return {
+        time: r.time,
+        name: r.name,
+        source: r.source,
+        statusBadge: r.statusBadge,
+        badgeBg: r.pending ? (dark ? '#3B2F18' : '#FEF3C7') : (dark ? '#173423' : '#DCFCE7'),
+        badgeFg: r.pending ? (dark ? '#FCD34D' : '#92400E') : (dark ? '#86EFAC' : '#166534'),
+        bg: active ? navActiveBg : panelBg,
+        pick: () => this.setState({ selectedId: r.id })
+      };
+    });
+
+    var sel = allRows.find((r) => r.id === s.selectedId) || allRows[0];
+
+    var filterOptions = [
+      { id: 'all', label: '全部' },
+      { id: 'done', label: '已完成' },
+      { id: 'pending', label: '待补全' }
+    ].map((f) => {
+      var active = s.filter === f.id;
+      return {
+        label: f.label,
+        bg: active ? panelBg : 'transparent',
+        fg: active ? navActiveFg : textMuted,
+        pick: () => this.setState({ filter: f.id })
+      };
+    });
+
+    return {
+      appBg: appBg, panelBg: panelBg, subSurface: subSurface, borderCol: borderCol,
+      textMain: textMain, textMuted: textMuted, navActiveBg: navActiveBg, navActiveFg: navActiveFg, accent: accent,
+      filterOptions: filterOptions,
+      rows: rows,
+      sel: {
+        name: sel.name,
+        time: sel.time,
+        fullSource: sel.fullSource,
+        done: sel.done,
+        missing: sel.missing,
+        missColor: sel.pending ? '#D97706' : textMuted
+      }
+    };
+  }
+}
+</script>
+</body>
+</html>

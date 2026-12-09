@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>方案 A · 02 样式</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+      color: #1D1D1F;
+      background: #F5F5F7;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: #F5F5F7; display: flex; flex-direction: column; overflow: hidden; color: #1D1D1F; font-size: 13px;">
+  <!-- Compact 56px Top Bar -->
+  <div style="height: 56px; background: #FFFFFF; border-bottom: 1px solid #E5E5EA; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 18px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 32px; height: 32px; border-radius: 7px; object-fit: cover;">
+        <span style="font-size: 16px; font-weight: 700; color: #1D1D1F;">AutoSub Pro</span>
+      </div>
+      <div style="width: 1px; height: 20px; background: #E5E5EA;"></div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="display: inline-flex; background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionA_RefinedNative.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">任务</a>
+          <a href="OptionA_Log.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">日志</a>
+          <a href="OptionA_History.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">历史</a>
+        </div>
+        <div style="width: 1px; height: 16px; background: #D2D2D7;"></div>
+        <div style="display: inline-flex; background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionA_Style.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: #FFFFFF; color: {{accent}}; font-size: 13px; font-weight: 700; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); display: inline-flex; align-items: center;">样式</a>
+          <a href="OptionA_Output.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">分发</a>
+          <a href="OptionA_Model.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">模型</a>
+        </div>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <span style="font-size: 12px; color: #5F6368;">字幕样式 · 分轨聚焦模式</span>
+      <span style="background: #E8F0FF; color: #005FCC; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;">空闲待命</span>
+    </div>
+  </div>
+
+  <!-- Body: Left Controls (520px) + Right Large Preview -->
+  <div style="flex: 1; min-height: 0; padding: 16px 20px; display: flex; gap: 20px; align-items: stretch;">
+    <div style="width: 520px; flex-shrink: 0; display: flex; flex-direction: column; gap: 12px;">
+      <!-- Card 1: 全局布局与预设 -->
+      <div style="background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 14px; font-weight: 700; color: #1D1D1F;">全局布局与预设</span>
+          <span style="font-size: 11px; color: #5F6368;">一键套用风格或微调</span>
+        </div>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 12px; font-weight: 600; color: #5F6368;">布局</span>
+            <div style="display: inline-flex; background: #F2F2F7; padding: 2px; border-radius: 7px; gap: 2px;">
+              <sc-for list="{{ layoutOptions }}" as="lo" hint-placeholder-count="3">
+                <button type="button" onClick="{{ lo.pick }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{lo.bg}}; color: {{lo.fg}}; font-size: 12px; font-weight: 600; cursor: pointer;">{{lo.label}}</button>
+              </sc-for>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 12px; font-weight: 600; color: #5F6368;">首选</span>
+            <div style="display: inline-flex; background: #F2F2F7; padding: 2px; border-radius: 7px; gap: 2px;">
+              <sc-for list="{{ mainLangOptions }}" as="ml" hint-placeholder-count="2">
+                <button type="button" onClick="{{ ml.pick }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{ml.bg}}; color: {{ml.fg}}; font-size: 12px; font-weight: 600; cursor: pointer;">{{ml.label}}</button>
+              </sc-for>
+            </div>
+          </div>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;">
+          <sc-for list="{{ presetOptions }}" as="pr" hint-placeholder-count="3">
+            <button type="button" onClick="{{ pr.pick }}" style="height: 32px; border: 1.5px solid {{pr.border}}; border-radius: 8px; background: {{pr.bg}}; color: {{pr.fg}}; font-size: 12px; font-weight: 700; cursor: pointer;">{{pr.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+
+      <!-- Card 2: 分轨字体与配色 -->
+      <div style="background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 14px; font-weight: 700; color: #1D1D1F;">分轨字体与配色</span>
+          <span style="font-size: 11px; color: #5F6368;">聚焦单轨调节，告别 20 个下拉框拥挤</span>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 4px;">
+          <sc-for list="{{ trackTabs }}" as="tt" hint-placeholder-count="4">
+            <button type="button" onClick="{{ tt.pick }}" style="height: 30px; border: none; border-radius: 6px; background: {{tt.bg}}; color: {{tt.fg}}; font-size: 12px; font-weight: 700; cursor: pointer;">{{tt.label}}</button>
+          </sc-for>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <div style="flex: 1; display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 12px; font-weight: 600; color: #5F6368;">字体家族</span>
+            <div style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px; display: flex; align-items: center; justify-content: space-between; background: #FFFFFF;">
+              <span style="font-size: 13px; font-weight: 600; color: #1D1D1F;">{{activeTrack.font}}</span>
+              <span style="font-size: 11px; color: #5F6368;">系统字体</span>
+            </div>
+          </div>
+          <div style="width: 146px; display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 12px; font-weight: 600; color: #5F6368;">字号（px）</span>
+            <div style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 4px; display: flex; align-items: center; justify-content: space-between; background: #FFFFFF;">
+              <button type="button" onClick="{{ sizeMinus }}" aria-label="减小字号" style="width: 28px; height: 26px; border: none; border-radius: 6px; background: #F2F2F7; color: #1D1D1F; font-size: 14px; font-weight: 700; cursor: pointer;">-</button>
+              <span style="font-size: 13px; font-weight: 700; color: #1D1D1F; font-variant-numeric: tabular-nums;">{{activeTrack.size}}</span>
+              <button type="button" onClick="{{ sizePlus }}" aria-label="增大字号" style="width: 28px; height: 26px; border: none; border-radius: 6px; background: #F2F2F7; color: #1D1D1F; font-size: 14px; font-weight: 700; cursor: pointer;">+</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <span style="font-size: 12px; font-weight: 600; color: #5F6368;">字型样式</span>
+          <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px;">
+            <sc-for list="{{ styleWeightOptions }}" as="sw" hint-placeholder-count="4">
+              <button type="button" onClick="{{ sw.pick }}" style="height: 30px; border: 1px solid {{sw.border}}; border-radius: 7px; background: {{sw.bg}}; color: {{sw.fg}}; font-size: 12px; font-weight: 600; cursor: pointer;">{{sw.label}}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;">
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 12px; font-weight: 600; color: #5F6368;">字体颜色</span>
+            <div style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px; display: flex; align-items: center; gap: 8px; background: #FFFFFF;">
+              <span style="width: 16px; height: 16px; border-radius: 4px; background: {{activeTrack.colorHex}}; border: 1px solid #D2D2D7; flex-shrink: 0;"></span>
+              <span style="font-size: 13px; color: #1D1D1F; font-weight: 600;">{{activeTrack.colorLabel}}</span>
+            </div>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 12px; font-weight: 600; color: #5F6368;">描边颜色</span>
+            <div style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px; display: flex; align-items: center; gap: 8px; background: #FFFFFF;">
+              <span style="width: 16px; height: 16px; border-radius: 4px; background: {{activeTrack.outlineHex}}; border: 1px solid #D2D2D7; flex-shrink: 0;"></span>
+              <span style="font-size: 13px; color: #1D1D1F; font-weight: 600;">{{activeTrack.outlineLabel}}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Card 3: 背景框与垂直位置 -->
+      <div style="flex: 1; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;">
+        <span style="font-size: 14px; font-weight: 700; color: #1D1D1F;">背景框与垂直位置</span>
+        <div style="background: #F8F9FB; border: 1px solid #E5E5EA; border-radius: 9px; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between;">
+          <button type="button" onClick="{{ toggleSubBox }}" style="border: none; background: transparent; padding: 0; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: #1D1D1F; font-size: 13px; font-weight: 700;">
+            <span style="width: 18px; height: 18px; border-radius: 5px; background: {{subBoxCheckBg}}; border: 1px solid {{subBoxCheckBorder}}; display: inline-flex; align-items: center; justify-content: center;">
+              <sc-if value="{{ subBoxEnabled }}" hint-placeholder-val="{{ true }}">
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M2.5 6.2L5 8.7L9.5 3.5" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </sc-if>
+            </span>
+            <span>字幕背景框</span>
+          </button>
+          <span style="font-size: 12px; color: #5F6368;">不透明度 80% · 背景黑 · 边框无 · 距底 3.5%</span>
+        </div>
+
+        <div style="background: #F8F9FB; border: 1px solid #E5E5EA; border-radius: 9px; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between;">
+          <button type="button" onClick="{{ toggleNotePreview }}" style="border: none; background: transparent; padding: 0; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: #1D1D1F; font-size: 13px; font-weight: 700;">
+            <span style="width: 18px; height: 18px; border-radius: 5px; background: {{noteCheckBg}}; border: 1px solid {{noteCheckBorder}}; display: inline-flex; align-items: center; justify-content: center;">
+              <sc-if value="{{ showNote }}" hint-placeholder-val="{{ true }}">
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M2.5 6.2L5 8.7L9.5 3.5" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </sc-if>
+            </span>
+            <span>顶部术语注释预览</span>
+          </button>
+          <span style="font-size: 12px; color: #5F6368;">距顶 12% · 雅痞 50px · 边框无</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Column: Large 16:9 Live Preview -->
+    <div style="flex: 1; min-width: 0; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px;">
+      <div style="display: flex; align-items: center; justify-content: space-between;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span style="font-size: 15px; font-weight: 700; color: #1D1D1F;">实时烧制预览</span>
+          <span style="background: #F2F2F7; color: #5F6368; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px;">16:9 画幅</span>
+          <span style="background: #E8F0FF; color: #005FCC; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px;">{{activePresetLabel}}</span>
+        </div>
+        <div style="display: inline-flex; background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 3px;">
+          <button type="button" onClick="{{ setDarkBackdrop }}" style="height: 26px; padding: 0 12px; border: none; border-radius: 6px; background: {{darkBtnBg}}; color: {{darkBtnFg}}; font-size: 12px; font-weight: 700; cursor: pointer;">暗背景</button>
+          <button type="button" onClick="{{ setLightBackdrop }}" style="height: 26px; padding: 0 12px; border: none; border-radius: 6px; background: {{lightBtnBg}}; color: {{lightBtnFg}}; font-size: 12px; font-weight: 700; cursor: pointer;">亮背景</button>
+        </div>
+      </div>
+
+      <div style="flex: 1; min-height: 416px; background: #14161C; border: 1px solid #D9D9DE; border-radius: 10px; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;">
+        <sc-if value="{{ isDarkBackdrop }}" hint-placeholder-val="{{ true }}">
+          <img src="/_blob/6d4a4ca57a75284ecc1c2483cfdd4ab7" alt="暗色视频背景预览" style="width: 100%; height: 100%; object-fit: cover;">
+        </sc-if>
+        <sc-if value="{{ isLightBackdrop }}" hint-placeholder-val="{{ false }}">
+          <img src="/_blob/c4fdf5d62cb2df3ea33dc595117735e0" alt="亮色视频背景预览" style="width: 100%; height: 100%; object-fit: cover;">
+        </sc-if>
+
+        <sc-if value="{{ showNote }}" hint-placeholder-val="{{ true }}">
+          <div style="position: absolute; top: 36px; left: 50%; transform: translateX(-50%); background: rgba(0, 0, 0, 0.56); padding: 6px 16px; border-radius: 6px; max-width: 88%;">
+            <span style="font-size: 16px; font-style: italic; font-weight: 700; color: #FF5A5F; text-shadow: 0 1px 3px #FFFFFF;">数据要素：数据作为生产不可或缺的元素</span>
+          </div>
+        </sc-if>
+
+        <div style="position: absolute; bottom: 26px; left: 50%; transform: translateX(-50%); background: {{previewBoxBg}}; border: {{previewBoxBorder}}; padding: 10px 22px; border-radius: 8px; display: flex; flex-direction: column; align-items: center; gap: 4px; max-width: 90%;">
+          <sc-if value="{{ showCnLine }}" hint-placeholder-val="{{ true }}">
+            <span style="font-size: {{previewCnFontSize}}; font-weight: 700; color: {{previewCnColor}}; text-shadow: 0 2px 4px rgba(0, 0, 0, 0.85); line-height: 1.25;">数据要素正在成为新的生产资料</span>
+          </sc-if>
+          <sc-if value="{{ showEnLine }}" hint-placeholder-val="{{ true }}">
+            <span style="font-size: {{previewEnFontSize}}; font-weight: 500; color: {{previewEnColor}}; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85); line-height: 1.25;">Data is becoming a factor of production</span>
+          </sc-if>
+        </div>
+      </div>
+
+      <div style="background: #F8F9FB; border: 1px solid #E5E5EA; border-radius: 9px; padding: 10px 14px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;">
+        <sc-for list="{{ specSummary }}" as="sp" hint-placeholder-count="4">
+          <div style="display: flex; flex-direction: column; gap: 2px;">
+            <span style="font-size: 11px; font-weight: 700; color: #5F6368;">{{sp.name}}</span>
+            <span style="font-size: 12px; font-weight: 600; color: #1D1D1F;">{{sp.spec}}</span>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <div style="height: 60px; background: #FFFFFF; border-top: 1px solid #E5E5EA; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 12px;">
+      <button type="button" style="height: 34px; padding: 0 14px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px; font-weight: 600; cursor: pointer;">保存设置</button>
+      <button type="button" style="height: 34px; padding: 0 10px; border: none; border-radius: 8px; background: transparent; color: #5F6368; font-size: 13px; cursor: pointer;">退出</button>
+      <div style="width: 1px; height: 18px; background: #E5E5EA;"></div>
+      <span style="font-size: 12px; color: #5F6368;">已加载 4 轨独立样式配置</span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <button type="button" disabled style="height: 38px; padding: 0 18px; border: 1px solid #E5E5EA; border-radius: 8px; background: #F5F5F7; color: #5F6368; font-size: 13px; font-weight: 600;">中止</button>
+      <button type="button" style="height: 38px; padding: 0 24px; border: none; border-radius: 8px; background: {{accent}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer;">应用样式并返回</button>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#007AFF","options":["#007AFF","#2563EB","#0F766E"]},"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      activeTrack: 'cn',
+      layout: 'bilingual',
+      mainLang: 'cn',
+      preset: 'gold-box',
+      backdrop: 'dark',
+      subBox: true,
+      showNote: true,
+      cnSize: 64,
+      enSize: 36,
+      jpSize: 36,
+      noteSize: 50,
+      cnWeight: 'bold',
+      enWeight: 'normal',
+      jpWeight: 'normal',
+      noteWeight: 'italic'
+    };
+  }
+
+  renderVals() {
+    var accent = this.props.accent ?? '#007AFF';
+    var s = this.state;
+
+    var layoutDefs = [
+      { id: 'bilingual', label: '双语' },
+      { id: 'cn', label: '仅中文' },
+      { id: 'en', label: '仅英文' }
+    ];
+    var layoutOptions = layoutDefs.map((item) => {
+      var active = s.layout === item.id;
+      return {
+        label: item.label,
+        bg: active ? '#FFFFFF' : 'transparent',
+        fg: active ? accent : '#5F6368',
+        pick: () => this.setState({ layout: item.id })
+      };
+    });
+
+    var mainDefs = [
+      { id: 'cn', label: '中文' },
+      { id: 'en', label: '英文' }
+    ];
+    var mainLangOptions = mainDefs.map((item) => {
+      var active = s.mainLang === item.id;
+      return {
+        label: item.label,
+        bg: active ? '#FFFFFF' : 'transparent',
+        fg: active ? accent : '#5F6368',
+        pick: () => this.setState({ mainLang: item.id })
+      };
+    });
+
+    var presetDefs = [
+      { id: 'gold-box', label: '科普金字黑框', subBox: true, cnColor: '#F5C542', enColor: '#FFFFFF', cnLabel: '金', enLabel: '白' },
+      { id: 'minimal-outline', label: '极简白字描边', subBox: false, cnColor: '#FFFFFF', enColor: '#E5E7EB', cnLabel: '白', enLabel: '浅灰' },
+      { id: 'cinema-contrast', label: '高对比影院', subBox: true, cnColor: '#FACC15', enColor: '#93C5FD', cnLabel: '亮黄', enLabel: '浅蓝' }
+    ];
+    var activePreset = presetDefs.find((p) => p.id === s.preset) || presetDefs[0];
+    var presetOptions = presetDefs.map((p) => {
+      var active = s.preset === p.id;
+      return {
+        label: p.label,
+        border: active ? accent : '#D2D2D7',
+        bg: active ? '#E8F0FF' : '#FFFFFF',
+        fg: active ? '#005FCC' : '#1D1D1F',
+        pick: () => this.setState({ preset: p.id, subBox: p.subBox })
+      };
+    });
+
+    var trackDefs = [
+      { id: 'cn', label: '中文字幕', font: 'STKaiti（华文楷体）', sizeKey: 'cnSize', weightKey: 'cnWeight', colorHex: activePreset.cnColor, colorLabel: activePreset.cnLabel, outlineHex: '#000000', outlineLabel: '黑' },
+      { id: 'en', label: '英文字幕', font: 'Calibri', sizeKey: 'enSize', weightKey: 'enWeight', colorHex: activePreset.enColor, colorLabel: activePreset.enLabel, outlineHex: '#000000', outlineLabel: '黑' },
+      { id: 'jp', label: '日文字幕', font: 'Hiragino Maru Gothic ProN', sizeKey: 'jpSize', weightKey: 'jpWeight', colorHex: '#FFFFFF', colorLabel: '白', outlineHex: '#000000', outlineLabel: '黑' },
+      { id: 'note', label: '术语注释', font: 'Yuppy SC（雅痞）', sizeKey: 'noteSize', weightKey: 'noteWeight', colorHex: '#EF4444', colorLabel: '红', outlineHex: '#FFFFFF', outlineLabel: '白' }
+    ];
+
+    var trackTabs = trackDefs.map((t) => {
+      var active = s.activeTrack === t.id;
+      return {
+        label: t.label,
+        bg: active ? '#FFFFFF' : 'transparent',
+        fg: active ? accent : '#5F6368',
+        pick: () => this.setState({ activeTrack: t.id })
+      };
+    });
+
+    var currentTrackDef = trackDefs.find((t) => t.id === s.activeTrack) || trackDefs[0];
+    var activeSize = s[currentTrackDef.sizeKey];
+    var activeWeight = s[currentTrackDef.weightKey];
+
+    var weightDefs = [
+      { id: 'normal', label: '正常' },
+      { id: 'bold', label: '加粗' },
+      { id: 'italic', label: '斜体' },
+      { id: 'outline', label: '描边' }
+    ];
+    var styleWeightOptions = weightDefs.map((w) => {
+      var active = activeWeight === w.id;
+      return {
+        label: w.label,
+        border: active ? accent : '#D2D2D7',
+        bg: active ? '#E8F0FF' : '#FFFFFF',
+        fg: active ? '#005FCC' : '#1D1D1F',
+        pick: () => {
+          var next = {};
+          next[currentTrackDef.weightKey] = w.id;
+          this.setState(next);
+        }
+      };
+    });
+
+    var isDark = s.backdrop === 'dark';
+    var showCnLine = s.layout !== 'en';
+    var showEnLine = s.layout !== 'cn';
+    var cnPreviewPx = Math.max(18, Math.min(34, Math.round(s.cnSize * 0.42)));
+    var enPreviewPx = Math.max(12, Math.min(22, Math.round(s.enSize * 0.42)));
+
+    var specSummary = [
+      { name: '中文字幕', spec: '华文楷体 · ' + s.cnSize + 'px · ' + activePreset.cnLabel },
+      { name: '英文字幕', spec: 'Calibri · ' + s.enSize + 'px · ' + activePreset.enLabel },
+      { name: '日文字幕', spec: 'Hiragino · ' + s.jpSize + 'px · 白' },
+      { name: '术语注释', spec: '雅痞 SC · ' + s.noteSize + 'px · 红' }
+    ];
+
+    return {
+      accent: accent,
+      layoutOptions: layoutOptions,
+      mainLangOptions: mainLangOptions,
+      presetOptions: presetOptions,
+      activePresetLabel: activePreset.label,
+      trackTabs: trackTabs,
+      activeTrack: {
+        font: currentTrackDef.font,
+        size: activeSize,
+        colorHex: currentTrackDef.colorHex,
+        colorLabel: currentTrackDef.colorLabel,
+        outlineHex: currentTrackDef.outlineHex,
+        outlineLabel: currentTrackDef.outlineLabel
+      },
+      sizeMinus: () => {
+        var next = {};
+        next[currentTrackDef.sizeKey] = Math.max(16, s[currentTrackDef.sizeKey] - 2);
+        this.setState(next);
+      },
+      sizePlus: () => {
+        var next = {};
+        next[currentTrackDef.sizeKey] = Math.min(96, s[currentTrackDef.sizeKey] + 2);
+        this.setState(next);
+      },
+      styleWeightOptions: styleWeightOptions,
+      subBoxEnabled: Boolean(s.subBox),
+      subBoxCheckBg: s.subBox ? accent : '#FFFFFF',
+      subBoxCheckBorder: s.subBox ? accent : '#C7C7CC',
+      toggleSubBox: () => this.setState({ subBox: !this.state.subBox }),
+      showNote: Boolean(s.showNote),
+      noteCheckBg: s.showNote ? accent : '#FFFFFF',
+      noteCheckBorder: s.showNote ? accent : '#C7C7CC',
+      toggleNotePreview: () => this.setState({ showNote: !this.state.showNote }),
+      isDarkBackdrop: isDark,
+      isLightBackdrop: !isDark,
+      darkBtnBg: isDark ? '#FFFFFF' : 'transparent',
+      darkBtnFg: isDark ? accent : '#5F6368',
+      lightBtnBg: !isDark ? '#FFFFFF' : 'transparent',
+      lightBtnFg: !isDark ? accent : '#5F6368',
+      setDarkBackdrop: () => this.setState({ backdrop: 'dark' }),
+      setLightBackdrop: () => this.setState({ backdrop: 'light' }),
+      previewBoxBg: s.subBox ? 'rgba(0, 0, 0, 0.80)' : 'transparent',
+      previewBoxBorder: s.subBox ? '1px solid rgba(255, 255, 255, 0.14)' : 'none',
+      showCnLine: showCnLine,
+      showEnLine: showEnLine,
+      previewCnFontSize: cnPreviewPx + 'px',
+      previewEnFontSize: enPreviewPx + 'px',
+      previewCnColor: activePreset.cnColor,
+      previewEnColor: activePreset.enColor,
+      specSummary: specSummary
+    };
+  }
+}
+</script>
+</body>
+</html>

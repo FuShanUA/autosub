@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>现状 · 01 任务</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+      color: #1D1D1F;
+      background: #F5F5F7;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: #F5F5F7; display: flex; flex-direction: column; overflow: hidden; color: #1D1D1F; font-size: 13px;">
+  <!-- Header -->
+  <div style="height: 72px; background: #FFFFFF; border-bottom: 1px solid #E5E5EA; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 12px;">
+      <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 40px; height: 40px; border-radius: 8px; object-fit: cover;">
+      <div style="display: flex; flex-direction: column; gap: 2px;">
+        <span style="font-size: 17px; font-weight: 700; color: #1D1D1F; line-height: 1.2;">AutoSub Pro</span>
+        <span style="font-size: 11px; color: #5F6368; line-height: 1.2;">视频字幕流水线</span>
+      </div>
+    </div>
+    <span style="background: #E8F0FF; color: #005FCC; font-size: 11px; font-weight: 700; padding: 5px 12px; border-radius: 6px;">空闲</span>
+  </div>
+
+  <!-- Body -->
+  <div style="flex: 1; min-height: 0; padding: 14px 18px 10px 18px; display: flex; flex-direction: column;">
+    <div style="flex: 1; min-height: 0; background: #FFFFFF; border: 1px solid #D9D9DE; border-radius: 10px; display: flex; flex-direction: column; padding: 10px 14px 14px 14px;">
+      <!-- Top Segmented Tabs -->
+      <div style="display: flex; align-items: center; margin-bottom: 12px;">
+        <div style="display: inline-flex; background: #E9E9EB; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="Main.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #D6E4FF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">任务</a>
+          <a href="Baseline_Style.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">样式</a>
+          <a href="Baseline_Output.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">输出</a>
+          <a href="Baseline_Model.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">模型</a>
+          <a href="Baseline_Log.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">日志</a>
+          <a href="Baseline_History.dc.html" style="height: 30px; padding: 0 18px; border-radius: 6px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; display: inline-flex; align-items: center;">历史</a>
+        </div>
+      </div>
+
+      <!-- Task Tab Content: Two Columns -->
+      <div style="flex: 1; min-height: 0; display: flex; gap: 20px; align-items: stretch;">
+        <!-- Left Column: 3 Section Cards (with inside-card top legends matching commit 2bea2550) -->
+        <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px;">
+          <!-- Card 1: 影片地址 -->
+          <div style="position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 14px 14px 14px; display: flex; flex-direction: column; gap: 10px;">
+            <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700; color: #1D1D1F; line-height: 20px;">影片地址</span>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <label for="main-input-url" style="width: 72px; text-align: right; font-size: 13px; color: #1D1D1F; flex-shrink: 0;">视频/URL</label>
+              <div style="flex: 1; position: relative; display: flex; align-items: center;">
+                <input id="main-input-url" type="text" value="/Users/shanfu/Downloads/OpenXiaZai/clips/00_CleanCut_卑微的甲方_01m24s.mp4" style="width: 100%; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 28px 0 10px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;" readonly>
+                <span style="position: absolute; right: 8px; color: #5F6368; font-size: 14px; line-height: 1;">×</span>
+              </div>
+              <button type="button" style="width: 100px; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px; cursor: pointer; flex-shrink: 0;">选择...</button>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <label for="main-start" style="width: 72px; text-align: right; font-size: 13px; color: #1D1D1F; flex-shrink: 0;">起止时间</label>
+              <input id="main-start" type="text" value="00:01:30" style="flex: 1; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;" readonly>
+              <label for="main-end" style="width: 24px; text-align: right; font-size: 13px; color: #5F6368; flex-shrink: 0;">至</label>
+              <input id="main-end" type="text" value="00:03:00" style="flex: 1; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;" readonly>
+              <div style="width: 100px; flex-shrink: 0;"></div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <label for="main-cookies" style="width: 72px; text-align: right; font-size: 13px; color: #1D1D1F; flex-shrink: 0;">Cookies</label>
+              <select id="main-cookies" aria-label="Cookies 模式" style="width: 130px; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;">
+                <option>chrome</option>
+              </select>
+              <input type="text" aria-label="Cookies 文件路径" placeholder="选择 chrome 浏览器读取" style="flex: 1; height: 34px; border: 1px solid #E5E5EA; border-radius: 8px; padding: 0 10px; font-size: 13px; color: #5F6368; background: #F5F5F7;" readonly>
+              <div style="width: 100px; flex-shrink: 0;"></div>
+            </div>
+          </div>
+
+          <!-- Card 2: 执行环节 -->
+          <div style="position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 16px 14px 16px;">
+            <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700; color: #1D1D1F; line-height: 20px;">执行环节</span>
+            <div style="display: flex; align-items: center; gap: 22px; flex-wrap: wrap;">
+              <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: #1D1D1F;"><input type="checkbox" checked style="width: 16px; height: 16px; accent-color: #007AFF;">转录</label>
+              <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: #1D1D1F;"><input type="checkbox" checked style="width: 16px; height: 16px; accent-color: #007AFF;">翻译</label>
+              <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: #1D1D1F;"><input type="checkbox" checked style="width: 16px; height: 16px; accent-color: #007AFF;">烧制</label>
+              <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: #1D1D1F;"><input type="checkbox" style="width: 16px; height: 16px; accent-color: #007AFF;">剪除广告</label>
+              <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: #1D1D1F;"><input type="checkbox" style="width: 16px; height: 16px; accent-color: #007AFF;">剪除敏感</label>
+              <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: #1D1D1F;"><input type="checkbox" checked style="width: 16px; height: 16px; accent-color: #007AFF;">上传</label>
+            </div>
+          </div>
+
+          <!-- Card 3: 影片处理 -->
+          <div style="flex: 1; position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 16px 16px 16px; display: flex; flex-direction: column; gap: 12px;">
+            <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700; color: #1D1D1F; line-height: 20px;">影片处理</span>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <label for="main-quality" style="width: 68px; text-align: right; font-size: 13px; color: #1D1D1F;">压制画质</label>
+              <select id="main-quality" style="width: 145px; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;">
+                <option>高画质</option>
+              </select>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <label for="main-ad" style="width: 68px; text-align: right; font-size: 13px; color: #1D1D1F; flex-shrink: 0;">广告检测</label>
+              <select id="main-ad" style="width: 145px; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;">
+                <option>自动</option>
+              </select>
+              <label for="main-sensitive" style="width: 66px; text-align: right; font-size: 13px; color: #1D1D1F; flex-shrink: 0;">政审标准</label>
+              <select id="main-sensitive" style="width: 145px; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;">
+                <option>平衡</option>
+              </select>
+              <label for="main-cut" style="width: 66px; text-align: right; font-size: 13px; color: #1D1D1F; flex-shrink: 0;">剪切方式</label>
+              <select id="main-cut" style="width: 145px; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; font-size: 13px; color: #1D1D1F; background: #FFFFFF;">
+                <option>自动</option>
+              </select>
+            </div>
+            <div style="font-size: 12px; color: #5F6368; padding-left: 76px; padding-top: 4px;">点击预览画面任意位置可播放/暂停（12fps），双击时间轴可清除起止选区</div>
+          </div>
+        </div>
+
+        <!-- Right Column: 视频预览 -->
+        <div style="width: 560px; flex-shrink: 0; position: relative; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 28px 14px 12px 14px; display: flex; flex-direction: column; gap: 8px;">
+          <span style="position: absolute; top: 6px; left: 28px; background: #FFFFFF; padding: 0 6px; font-size: 13px; font-weight: 700; color: #1D1D1F; line-height: 20px;">视频预览</span>
+          <div style="flex: 1; min-height: 300px; background: #14161C; border-radius: 8px; overflow: hidden; position: relative; display: flex; align-items: center; justify-content: center;">
+            <img src="/_blob/6d4a4ca57a75284ecc1c2483cfdd4ab7" alt="视频预览底图" style="width: 100%; height: 100%; object-fit: cover; opacity: 0.72;">
+            <div style="position: absolute; width: 56px; height: 56px; border-radius: 999px; background: rgba(142, 142, 147, 0.92); display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);">
+              <svg width="20" height="22" viewBox="0 0 20 22" fill="none" aria-hidden="true">
+                <path d="M3 2L18 11L3 20V2Z" fill="#FFFFFF"/>
+              </svg>
+            </div>
+          </div>
+          <!-- Timeline Bar with range handles above playhead -->
+          <div style="height: 54px; background: #F5F5F7; border: 1px solid #E5E5EA; border-radius: 8px; padding: 6px 12px; display: flex; flex-direction: column; justify-content: center; gap: 4px;">
+            <div style="position: relative; height: 14px; width: 100%; font-size: 10px; font-weight: 600; color: #005FCC; font-variant-numeric: tabular-nums;">
+              <span style="position: absolute; left: 19%;">00:01:30</span>
+              <span style="position: absolute; left: 56%;">00:03:00</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span style="font-size: 11px; color: #5F6368; font-variant-numeric: tabular-nums;">00:00:00</span>
+              <div style="flex: 1; height: 8px; background: #E5E5EA; border-radius: 999px; position: relative;">
+                <div style="position: absolute; left: 18%; width: 42%; height: 8px; background: #8EBBFF; border-radius: 999px;"></div>
+                <div style="position: absolute; left: 18%; top: -4px; width: 6px; height: 16px; background: #007AFF; border-radius: 3px;"></div>
+                <div style="position: absolute; left: 60%; top: -4px; width: 6px; height: 16px; background: #007AFF; border-radius: 3px;"></div>
+              </div>
+              <span style="font-size: 11px; color: #5F6368; font-variant-numeric: tabular-nums;">00:01:24</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <div style="height: 64px; background: #FFFFFF; border-top: 1px solid #E5E5EA; padding: 0 18px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <button type="button" style="height: 34px; padding: 0 16px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px; cursor: pointer;">保存设置</button>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <button type="button" style="width: 120px; height: 40px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; cursor: pointer;">开始</button>
+      <button type="button" disabled style="width: 120px; height: 40px; border: 1px solid #E5E5EA; border-radius: 8px; background: #F5F5F7; color: #5F6368; font-size: 14px; font-weight: 700;">中止</button>
+      <button type="button" style="width: 120px; height: 40px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 14px; font-weight: 700; cursor: pointer;">退出</button>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

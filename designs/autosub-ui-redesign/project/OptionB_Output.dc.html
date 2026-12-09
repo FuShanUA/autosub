@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>方案 B · 03 平台分发</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: {{appBg}}; color: {{textMain}}; display: flex; flex-direction: column; overflow: hidden; font-size: 13px;">
+  <!-- Compact 56px Top Bar -->
+  <div style="height: 56px; background: {{panelBg}}; border-bottom: 1px solid {{borderCol}}; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 18px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 32px; height: 32px; border-radius: 7px; object-fit: cover;">
+        <span style="font-size: 16px; font-weight: 700; color: {{textMain}};">AutoSub Pro</span>
+      </div>
+      <div style="width: 1px; height: 20px; background: {{borderCol}};"></div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="display: inline-flex; background: {{subSurface}}; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionB_StudioWorkbench.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">任务</a>
+          <a href="OptionB_Log.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">日志</a>
+          <a href="OptionB_History.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">历史</a>
+        </div>
+        <div style="width: 1px; height: 16px; background: {{borderCol}};"></div>
+        <div style="display: inline-flex; background: {{subSurface}}; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionB_Style.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">样式</a>
+          <a href="OptionB_Output.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: {{panelBg}}; color: {{navActiveFg}}; font-size: 13px; font-weight: 700; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); display: inline-flex; align-items: center;">分发</a>
+          <a href="OptionB_Model.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">模型</a>
+        </div>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <span style="font-size: 12px; color: {{textMuted}};">已启用 {{enabledCount}} 个平台 · Google Drive 同步</span>
+      <span style="background: {{navActiveBg}}; color: {{navActiveFg}}; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;">分发就绪</span>
+    </div>
+  </div>
+
+  <!-- Main Content Row: Center Workspace + Right Inspector -->
+  <div style="flex: 1; min-height: 0; display: flex; overflow: hidden;">
+
+  <!-- Center Workspace -->
+  <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 16px 18px; gap: 14px;">
+    <!-- Top Storage & Google Drive Card -->
+    <div style="background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; flex-shrink: 0;">
+      <span style="font-size: 14px; font-weight: 700; color: {{textMain}};">本地输出与云端同步</span>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <label for="ob-root" style="width: 82px; font-size: 12px; font-weight: 600; color: {{textMuted}};">项目根目录</label>
+        <input id="ob-root" type="text" placeholder="留空则保存至默认 Projects 目录" style="flex: 1; height: 34px; border: 1px solid {{borderCol}}; border-radius: 8px; padding: 0 10px; background: {{subSurface}}; color: {{textMain}};" readonly>
+        <button type="button" style="height: 34px; padding: 0 12px; border: 1px solid {{borderCol}}; border-radius: 8px; background: {{panelBg}}; color: {{textMain}}; font-weight: 600; cursor: pointer;">浏览...</button>
+      </div>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <span style="width: 82px; font-size: 12px; font-weight: 600; color: {{textMuted}};">Google Drive</span>
+        <input type="text" aria-label="Google Drive 文件夹 ID" value="18iAFFSuHQmZlxVN0dri1Gbje9SmpS96f" style="flex: 1; height: 34px; border: 1px solid {{borderCol}}; border-radius: 8px; padding: 0 10px; background: {{subSurface}}; color: {{textMain}}; font-size: 12px;" readonly>
+        <button type="button" onClick="{{ toggleGdrive }}" style="height: 34px; padding: 0 14px; border: 1px solid {{borderCol}}; border-radius: 8px; background: {{gdriveBtnBg}}; color: {{gdriveBtnFg}}; font-size: 12px; font-weight: 700; cursor: pointer;">{{gdriveBtnText}}</button>
+      </div>
+    </div>
+
+    <!-- Focused Platform Editor (Tabs replace 3-column cramped squeeze) -->
+    <div style="flex: 1; min-height: 0; background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 14px;">
+      <div style="display: flex; align-items: center; justify-content: space-between;">
+        <div style="display: inline-flex; background: {{subSurface}}; border: 1px solid {{borderCol}}; padding: 3px; border-radius: 8px; gap: 4px;">
+          <sc-for list="{{ platformTabs }}" as="pt" hint-placeholder-count="3">
+            <button type="button" onClick="{{ pt.pick }}" style="height: 30px; padding: 0 14px; border: none; border-radius: 6px; background: {{pt.bg}}; color: {{pt.fg}}; font-size: 13px; font-weight: 700; cursor: pointer;">{{pt.label}}</button>
+          </sc-for>
+        </div>
+        <div style="display: inline-flex; background: {{subSurface}}; border: 1px solid {{borderCol}}; padding: 2px; border-radius: 7px; gap: 2px;">
+          <button type="button" onClick="{{ setDraftMode }}" style="height: 28px; padding: 0 12px; border: none; border-radius: 5px; background: {{draftBg}}; color: {{draftFg}}; font-size: 12px; font-weight: 700; cursor: pointer;">保存草稿</button>
+          <button type="button" onClick="{{ setPublicMode }}" style="height: 28px; padding: 0 12px; border: none; border-radius: 5px; background: {{pubBg}}; color: {{pubFg}}; font-size: 12px; font-weight: 700; cursor: pointer;">公开发布</button>
+        </div>
+      </div>
+
+      <!-- Focused Platform Form -->
+      <div style="display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; color: {{textMuted}};">
+            <label for="ob-plat-title">表单标题（留空则由 AI 自动总结）</label>
+            <span>{{activePlat.titleLimit}}</span>
+          </div>
+          <input id="ob-plat-title" type="text" placeholder="{{activePlat.titleHint}}" style="height: 36px; border: 1px solid {{borderCol}}; border-radius: 8px; padding: 0 12px; background: {{subSurface}}; color: {{textMain}};" readonly>
+        </div>
+
+        <sc-if value="{{ activePlat.hasCoverTitle }}" hint-placeholder-val="{{ true }}">
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <label for="ob-plat-cover" style="font-size: 12px; color: {{textMuted}};">封面标题（留空自动提取金句）</label>
+            <input id="ob-plat-cover" type="text" placeholder="自动排版双行居中封面字" style="height: 36px; border: 1px solid {{borderCol}}; border-radius: 8px; padding: 0 12px; background: {{subSurface}}; color: {{textMain}};" readonly>
+          </div>
+        </sc-if>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <label for="ob-plat-tags" style="font-size: 12px; color: {{textMuted}};">标签（逗号或顿号分隔）</label>
+          <input id="ob-plat-tags" type="text" placeholder="AI, 科技商业, 供应链" style="height: 36px; border: 1px solid {{borderCol}}; border-radius: 8px; padding: 0 12px; background: {{subSurface}}; color: {{textMain}};" readonly>
+        </div>
+
+        <sc-if value="{{ activePlat.hasCollection }}" hint-placeholder-val="{{ true }}">
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <label for="ob-plat-col" style="font-size: 12px; color: {{textMuted}};">合集名称（新建或选择）</label>
+              <div style="display: flex; gap: 6px;">
+                <select id="ob-plat-col" style="flex: 1; height: 36px; border: 1px solid {{borderCol}}; border-radius: 8px; padding: 0 8px; background: {{subSurface}}; color: {{textMain}};"><option>自动选择</option></select>
+                <button type="button" style="height: 36px; padding: 0 12px; border: 1px solid {{borderCol}}; border-radius: 8px; background: {{panelBg}}; color: {{textMain}}; font-weight: 600; cursor: pointer;">刷新</button>
+              </div>
+            </div>
+            <sc-if value="{{ activePlat.hasPartition }}" hint-placeholder-val="{{ true }}">
+              <div style="display: flex; flex-direction: column; gap: 4px;">
+                <label for="ob-plat-tid" style="font-size: 12px; color: {{textMuted}};">内容分区</label>
+                <select id="ob-plat-tid" style="height: 36px; border: 1px solid {{borderCol}}; border-radius: 8px; padding: 0 8px; background: {{subSurface}}; color: {{textMain}};"><option>智能识别 (Auto)</option><option>科技-计算机技术 (231)</option></select>
+              </div>
+            </sc-if>
+          </div>
+        </sc-if>
+      </div>
+
+      <div style="margin-top: auto; background: {{subSurface}}; border: 1px solid {{borderCol}}; border-radius: 8px; padding: 10px 12px; font-size: 12px; color: {{textMuted}};">当前编辑平台：{{activePlat.name}} · {{activePlat.cookieNote}}</div>
+    </div>
+  </div>
+
+  <!-- Right Inspector Drawer (356px) -->
+  <div style="width: 356px; flex-shrink: 0; background: {{panelBg}}; border-left: 1px solid {{borderCol}}; display: flex; flex-direction: column; justify-content: space-between; padding: 16px;">
+    <div style="display: flex; flex-direction: column; gap: 14px;">
+      <div style="display: flex; align-items: center; justify-content: space-between;">
+        <span style="font-size: 14px; font-weight: 700; color: {{textMain}};">发布总览清单</span>
+        <span style="font-size: 12px; color: {{textMuted}};">点击切换启停</span>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <sc-for list="{{ platformRows }}" as="pr" hint-placeholder-count="3">
+          <button type="button" onClick="{{ pr.toggle }}" style="padding: 12px; border: 1px solid {{pr.border}}; border-radius: 10px; background: {{pr.bg}}; display: flex; align-items: center; justify-content: space-between; cursor: pointer; text-align: left;">
+            <div style="display: flex; flex-direction: column; gap: 3px;">
+              <span style="font-size: 13px; font-weight: 700; color: {{textMain}};">{{pr.name}}</span>
+              <span style="font-size: 11px; color: {{textMuted}};">{{pr.sub}}</span>
+            </div>
+            <span style="width: 34px; height: 20px; border-radius: 999px; background: {{pr.switchBg}}; position: relative; display: inline-block; flex-shrink: 0;">
+              <span style="position: absolute; top: 3px; left: {{pr.knobLeft}}; width: 14px; height: 14px; border-radius: 999px; background: #FFFFFF;"></span>
+            </span>
+          </button>
+        </sc-for>
+      </div>
+
+      <div style="background: {{subSurface}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px;">
+        <span style="font-size: 12px; font-weight: 700; color: {{textMain}};">自动兜底策略</span>
+        <span style="font-size: 12px; color: {{textMuted}}; line-height: 1.5;">标题或标签留空时，按各平台字数上限（视频号 ≤16 字、小红书 ≤20 字、B站 ≤80 字）自动截断并润色。</span>
+      </div>
+    </div>
+
+    <div style="border-top: 1px solid {{borderCol}}; padding-top: 14px; display: flex; flex-direction: column; gap: 8px;">
+      <button type="button" style="width: 100%; height: 42px; border: none; border-radius: 9px; background: {{accent}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer;">保存分发配置</button>
+      <a href="OptionB_StudioWorkbench.dc.html" style="height: 34px; border: 1px solid {{borderCol}}; border-radius: 8px; background: {{panelBg}}; color: {{textMain}}; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center;">返回新建任务</a>
+    </div>
+  </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","default":"light","options":["light","dark"]},"accent":{"editor":"color","default":"#2563EB","options":["#2563EB","#007AFF","#0F766E","#D97757"]},"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      activeTab: 'bili',
+      biliOn: true, biliPub: false,
+      wxOn: true, wxPub: false,
+      xhsOn: false, xhsPub: false,
+      gdrive: true
+    };
+  }
+
+  renderVals() {
+    var dark = (this.props.theme ?? 'light') === 'dark';
+    var accent = this.props.accent ?? '#2563EB';
+    var s = this.state;
+
+    var appBg = dark ? '#0F1115' : '#F3F4F6';
+    var panelBg = dark ? '#181B22' : '#FFFFFF';
+    var subSurface = dark ? '#20242D' : '#F8F9FA';
+    var borderCol = dark ? '#2D3340' : '#E5E7EB';
+    var textMain = dark ? '#F3F4F6' : '#111827';
+    var textMuted = dark ? '#A1A7B5' : '#4B5563';
+    var navActiveBg = dark ? '#242D3F' : '#EFF6FF';
+    var navActiveFg = dark ? '#93C5FD' : accent;
+
+    var defs = [
+      { id: 'bili', name: 'Bilibili', onKey: 'biliOn', pubKey: 'biliPub', titleLimit: '0 / 80 字', titleHint: '留空自动生成 B 站标题', hasCoverTitle: true, hasCollection: true, hasPartition: true, cookieNote: '使用 Bilibili 登录会话自动上传' },
+      { id: 'wx', name: '微信视频号', onKey: 'wxOn', pubKey: 'wxPub', titleLimit: '0 / 16 字', titleHint: '留空自动提炼 ≤16 字短标题', hasCoverTitle: true, hasCollection: true, hasPartition: false, cookieNote: '使用持久化 Playwright 会话并缓存合集列表' },
+      { id: 'xhs', name: '小红书', onKey: 'xhsOn', pubKey: 'xhsPub', titleLimit: '0 / 20 字', titleHint: '留空自动生成 ≤20 字笔记标题', hasCoverTitle: false, hasCollection: false, hasPartition: false, cookieNote: '使用本地 Cookies 自动上传图文视频' }
+    ];
+
+    var activePlat = defs.find((d) => d.id === s.activeTab) || defs[0];
+    var isPub = Boolean(s[activePlat.pubKey]);
+
+    var platformTabs = defs.map((d) => {
+      var active = s.activeTab === d.id;
+      return {
+        label: d.name,
+        bg: active ? panelBg : 'transparent',
+        fg: active ? navActiveFg : textMuted,
+        pick: () => this.setState({ activeTab: d.id })
+      };
+    });
+
+    var enabledCount = 0;
+    var platformRows = defs.map((d) => {
+      var on = Boolean(s[d.onKey]);
+      var pub = Boolean(s[d.pubKey]);
+      if (on) enabledCount += 1;
+      return {
+        name: d.name,
+        sub: on ? (pub ? '已开启 · 公开发布' : '已开启 · 保存草稿') : '已停用',
+        border: on ? accent : borderCol,
+        bg: on ? (dark ? '#1C2433' : '#F8FAFF') : subSurface,
+        switchBg: on ? accent : (dark ? '#3B4252' : '#CBD5E1'),
+        knobLeft: on ? '16px' : '3px',
+        toggle: () => {
+          var next = {};
+          next[d.onKey] = !this.state[d.onKey];
+          this.setState(next);
+        }
+      };
+    });
+
+    return {
+      appBg: appBg, panelBg: panelBg, subSurface: subSurface, borderCol: borderCol,
+      textMain: textMain, textMuted: textMuted, navActiveBg: navActiveBg, navActiveFg: navActiveFg, accent: accent,
+      enabledCount: enabledCount,
+      gdriveBtnBg: s.gdrive ? navActiveBg : subSurface,
+      gdriveBtnFg: s.gdrive ? navActiveFg : textMuted,
+      gdriveBtnText: s.gdrive ? '已开启自动同步' : '已关闭同步',
+      toggleGdrive: () => this.setState({ gdrive: !this.state.gdrive }),
+      platformTabs: platformTabs,
+      activePlat: activePlat,
+      draftBg: !isPub ? panelBg : 'transparent',
+      draftFg: !isPub ? navActiveFg : textMuted,
+      pubBg: isPub ? panelBg : 'transparent',
+      pubFg: isPub ? navActiveFg : textMuted,
+      setDraftMode: () => {
+        var next = {};
+        next[activePlat.pubKey] = false;
+        this.setState(next);
+      },
+      setPublicMode: () => {
+        var next = {};
+        next[activePlat.pubKey] = true;
+        this.setState(next);
+      },
+      platformRows: platformRows
+    };
+  }
+}
+</script>
+</body>
+</html>

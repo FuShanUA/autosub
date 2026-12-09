@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>方案 B · 05 运行日志</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: {{appBg}}; color: {{textMain}}; display: flex; flex-direction: column; overflow: hidden; font-size: 13px;">
+  <!-- Compact 56px Top Bar -->
+  <div style="height: 56px; background: {{panelBg}}; border-bottom: 1px solid {{borderCol}}; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 18px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 32px; height: 32px; border-radius: 7px; object-fit: cover;">
+        <span style="font-size: 16px; font-weight: 700; color: {{textMain}};">AutoSub Pro</span>
+      </div>
+      <div style="width: 1px; height: 20px; background: {{borderCol}};"></div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="display: inline-flex; background: {{subSurface}}; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionB_StudioWorkbench.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">任务</a>
+          <a href="OptionB_Log.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: {{panelBg}}; color: {{navActiveFg}}; font-size: 13px; font-weight: 700; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); display: inline-flex; align-items: center;">日志</a>
+          <a href="OptionB_History.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">历史</a>
+        </div>
+        <div style="width: 1px; height: 16px; background: {{borderCol}};"></div>
+        <div style="display: inline-flex; background: {{subSurface}}; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionB_Style.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">样式</a>
+          <a href="OptionB_Output.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">分发</a>
+          <a href="OptionB_Model.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: {{textMuted}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">模型</a>
+        </div>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <span style="font-size: 12px; color: {{textMuted}};">已用时 00:22 · CleanCut_卑微的甲方</span>
+      <span style="background: {{navActiveBg}}; color: {{navActiveFg}}; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;">翻译中 62%</span>
+    </div>
+  </div>
+
+  <!-- Main Content Row: Center Terminal Console + Right Inspector -->
+  <div style="flex: 1; min-height: 0; display: flex; overflow: hidden;">
+
+  <!-- Center Terminal Console -->
+  <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 16px 18px; gap: 12px;">
+    <div style="background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 10px; padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;">
+      <div style="display: inline-flex; background: {{subSurface}}; border: 1px solid {{borderCol}}; padding: 2px; border-radius: 7px; gap: 2px;">
+        <sc-for list="{{ filterOptions }}" as="fl" hint-placeholder-count="3">
+          <button type="button" onClick="{{ fl.pick }}" style="height: 28px; padding: 0 12px; border: none; border-radius: 5px; background: {{fl.bg}}; color: {{fl.fg}}; font-size: 12px; font-weight: 700; cursor: pointer;">{{fl.label}}</button>
+        </sc-for>
+      </div>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <input type="text" aria-label="过滤日志关键字" placeholder="过滤关键字..." style="width: 190px; height: 30px; border: 1px solid {{borderCol}}; border-radius: 7px; padding: 0 10px; background: {{subSurface}}; color: {{textMain}}; font-size: 12px;" readonly>
+        <button type="button" style="height: 30px; padding: 0 12px; border: 1px solid {{borderCol}}; border-radius: 7px; background: {{panelBg}}; color: {{textMain}}; font-size: 12px; font-weight: 600; cursor: pointer;">复制日志</button>
+      </div>
+    </div>
+
+    <div style="flex: 1; min-height: 0; background: {{panelBg}}; border: 1px solid {{borderCol}}; border-radius: 12px; padding: 14px 16px; font-family: Menlo, Consolas, monospace; font-size: 12px; display: flex; flex-direction: column; gap: 8px; overflow: hidden;">
+      <sc-for list="{{ visibleLogs }}" as="lg" hint-placeholder-count="7">
+        <div style="display: flex; align-items: baseline; gap: 10px; line-height: 1.55;">
+          <span style="color: {{textMuted}}; flex-shrink: 0;">{{lg.ts}}</span>
+          <span style="padding: 1px 6px; border-radius: 4px; background: {{lg.tagBg}}; color: {{lg.tagFg}}; font-size: 11px; font-weight: 700; flex-shrink: 0;">{{lg.level}}</span>
+          <span style="color: {{textMain}};">{{lg.msg}}</span>
+        </div>
+      </sc-for>
+    </div>
+  </div>
+
+  <!-- Right Inspector Drawer (356px): Vertical 6-Stage Timeline -->
+  <div style="width: 356px; flex-shrink: 0; background: {{panelBg}}; border-left: 1px solid {{borderCol}}; display: flex; flex-direction: column; justify-content: space-between; padding: 16px;">
+    <div style="display: flex; flex-direction: column; gap: 14px; overflow: hidden;">
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 14px; font-weight: 700; color: {{textMain}};">执行进度</span>
+          <span style="font-size: 13px; font-weight: 700; color: {{navActiveFg}}; font-variant-numeric: tabular-nums;">62%</span>
+        </div>
+        <div style="width: 100%; height: 8px; background: {{subSurface}}; border: 1px solid {{borderCol}}; border-radius: 999px; overflow: hidden;">
+          <div style="width: 62%; height: 8px; background: {{accent}}; border-radius: 999px;"></div>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 7px;">
+        <span style="font-size: 13px; font-weight: 700; color: {{textMain}};">流水线时间轴</span>
+        <sc-for list="{{ timeline }}" as="tm" hint-placeholder-count="6">
+          <div style="padding: 10px 12px; border: 1px solid {{tm.border}}; border-radius: 9px; background: {{tm.bg}}; display: flex; align-items: center; justify-content: space-between;">
+            <div style="display: flex; flex-direction: column; gap: 2px;">
+              <span style="font-size: 13px; font-weight: 700; color: {{tm.titleFg}};">{{tm.name}}</span>
+              <span style="font-size: 11px; color: {{tm.subFg}};">{{tm.desc}}</span>
+            </div>
+            <span style="font-size: 11px; font-weight: 700; color: {{tm.titleFg}}; font-variant-numeric: tabular-nums;">{{tm.dur}}</span>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+
+    <div style="border-top: 1px solid {{borderCol}}; padding-top: 14px; display: flex; flex-direction: column; gap: 8px;">
+      <button type="button" style="width: 100%; height: 42px; border: none; border-radius: 9px; background: {{accent}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer;">暂停执行</button>
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+        <button type="button" style="height: 34px; border: 1px solid #FCA5A5; border-radius: 8px; background: #FEF2F2; color: #B91C1C; font-size: 13px; font-weight: 700; cursor: pointer;">中止任务</button>
+        <button type="button" style="height: 34px; border: 1px solid {{borderCol}}; border-radius: 8px; background: {{panelBg}}; color: {{textMain}}; font-size: 13px; font-weight: 600; cursor: pointer;">打开目录</button>
+      </div>
+    </div>
+  </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","default":"light","options":["light","dark"]},"accent":{"editor":"color","default":"#2563EB","options":["#2563EB","#007AFF","#0F766E","#D97757"]},"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      filter: 'all'
+    };
+  }
+
+  renderVals() {
+    var dark = (this.props.theme ?? 'light') === 'dark';
+    var accent = this.props.accent ?? '#2563EB';
+    var s = this.state;
+
+    var appBg = dark ? '#0F1115' : '#F3F4F6';
+    var panelBg = dark ? '#181B22' : '#FFFFFF';
+    var subSurface = dark ? '#20242D' : '#F8F9FA';
+    var borderCol = dark ? '#2D3340' : '#E5E7EB';
+    var textMain = dark ? '#F3F4F6' : '#111827';
+    var textMuted = dark ? '#A1A7B5' : '#4B5563';
+    var navActiveBg = dark ? '#242D3F' : '#EFF6FF';
+    var navActiveFg = dark ? '#93C5FD' : accent;
+
+    var allLogs = [
+      { ts: '09:00:12', level: 'INFO', cat: 'info', tagBg: '#E5E7EB', tagFg: '#374151', msg: 'Task started: 00_CleanCut_卑微的甲方_01m24s.mp4 (Range 00:01:30 - 00:03:00)' },
+      { ts: '09:00:15', level: 'STEP', cat: 'step', tagBg: '#DBEAFE', tagFg: '#1D4ED8', msg: '[Transcribing] Loading faster-whisper large-v2 (float16)' },
+      { ts: '09:00:24', level: 'STEP', cat: 'step', tagBg: '#DBEAFE', tagFg: '#1D4ED8', msg: '[Transcribing] Language en (prob=0.98), 28 cues saved' },
+      { ts: '09:00:26', level: 'INFO', cat: 'info', tagBg: '#E5E7EB', tagFg: '#374151', msg: '[Smart-translating] Provider Alibaba (Bailian) / glm-5.2' },
+      { ts: '09:00:29', level: 'WARN', cat: 'warn', tagBg: '#FEF3C7', tagFg: '#92400E', msg: '[Smart-translating] Cue #14 wrapped for bilingual max width' },
+      { ts: '09:00:31', level: 'STEP', cat: 'step', tagBg: '#DBEAFE', tagFg: '#1D4ED8', msg: '[Smart-translating] Chunk 2/4 synced (15/28 lines)' },
+      { ts: '09:00:34', level: 'STEP', cat: 'step', tagBg: '#DBEAFE', tagFg: '#1D4ED8', msg: '[Smart-translating] Chunk 3/4 in progress...' }
+    ];
+
+    var visibleLogs = allLogs.filter((lg) => {
+      if (s.filter === 'all') return true;
+      if (s.filter === 'step') return lg.cat === 'step';
+      return lg.cat === 'warn';
+    });
+
+    var filterOptions = [
+      { id: 'all', label: '全部' },
+      { id: 'step', label: '关键阶段' },
+      { id: 'warn', label: '警告与错误' }
+    ].map((f) => {
+      var active = s.filter === f.id;
+      return {
+        label: f.label,
+        bg: active ? panelBg : 'transparent',
+        fg: active ? navActiveFg : textMuted,
+        pick: () => this.setState({ filter: f.id })
+      };
+    });
+
+    var timeline = [
+      { name: '01 下载 / 片段截取', desc: '已完成区间 00:01:30 - 00:03:00', dur: '00:02', border: borderCol, bg: subSurface, titleFg: textMain, subFg: textMuted },
+      { name: '02 Whisper 语音转录', desc: 'large-v2 · 28 条英文时间轴', dur: '00:11', border: borderCol, bg: subSurface, titleFg: textMain, subFg: textMuted },
+      { name: '03 AI 智能翻译', desc: 'glm-5.2 · 正在同步 Chunk 3/4', dur: '00:09', border: accent, bg: navActiveBg, titleFg: navActiveFg, subFg: navActiveFg },
+      { name: '04 字幕烧制', desc: '待命 · 双语金字黑框', dur: '--', border: borderCol, bg: subSurface, titleFg: textMuted, subFg: textMuted },
+      { name: '05 剪除广告 / 敏感', desc: '未开启 · 自动跳过', dur: '--', border: borderCol, bg: subSurface, titleFg: textMuted, subFg: textMuted },
+      { name: '06 多平台上传', desc: '待命 · B站 + 微信视频号', dur: '--', border: borderCol, bg: subSurface, titleFg: textMuted, subFg: textMuted }
+    ];
+
+    return {
+      appBg: appBg, panelBg: panelBg, subSurface: subSurface, borderCol: borderCol,
+      textMain: textMain, textMuted: textMuted, navActiveBg: navActiveBg, navActiveFg: navActiveFg, accent: accent,
+      filterOptions: filterOptions,
+      visibleLogs: visibleLogs,
+      timeline: timeline
+    };
+  }
+}
+</script>
+</body>
+</html>

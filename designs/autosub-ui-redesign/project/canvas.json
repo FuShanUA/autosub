@@ -1,0 +1,196 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-05T15:20:00Z"
+  },
+  "title": "AutoSub Pro 界面改版对比",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1360,
+      "h": 780,
+      "title": "现状 · 01 任务"
+    },
+    "Baseline_Style.dc.html": {
+      "x": 1440,
+      "y": 0,
+      "w": 1360,
+      "h": 780,
+      "title": "现状 · 02 样式"
+    },
+    "Baseline_Output.dc.html": {
+      "x": 2880,
+      "y": 0,
+      "w": 1360,
+      "h": 780,
+      "title": "现状 · 03 输出"
+    },
+    "Baseline_Model.dc.html": {
+      "x": 4320,
+      "y": 0,
+      "w": 1360,
+      "h": 780,
+      "title": "现状 · 04 模型"
+    },
+    "Baseline_Log.dc.html": {
+      "x": 5760,
+      "y": 0,
+      "w": 1360,
+      "h": 780,
+      "title": "现状 · 05 日志"
+    },
+    "Baseline_History.dc.html": {
+      "x": 7200,
+      "y": 0,
+      "w": 1360,
+      "h": 780,
+      "title": "现状 · 06 历史"
+    },
+    "OptionA_RefinedNative.dc.html": {
+      "x": 0,
+      "y": 1140,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 A · 01 任务",
+      "is_interactive": true
+    },
+    "OptionA_Style.dc.html": {
+      "x": 1440,
+      "y": 1140,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 A · 02 样式",
+      "is_interactive": true
+    },
+    "OptionA_Output.dc.html": {
+      "x": 2880,
+      "y": 1140,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 A · 03 分发与输出",
+      "is_interactive": true
+    },
+    "OptionA_Model.dc.html": {
+      "x": 4320,
+      "y": 1140,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 A · 04 模型与翻译",
+      "is_interactive": true
+    },
+    "OptionA_Log.dc.html": {
+      "x": 5760,
+      "y": 1140,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 A · 05 运行日志",
+      "is_interactive": true
+    },
+    "OptionA_History.dc.html": {
+      "x": 7200,
+      "y": 1140,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 A · 06 任务历史",
+      "is_interactive": true
+    },
+    "OptionB_StudioWorkbench.dc.html": {
+      "x": 0,
+      "y": 2280,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 B · 01 新建任务",
+      "is_interactive": true
+    },
+    "OptionB_Style.dc.html": {
+      "x": 1440,
+      "y": 2280,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 B · 02 字幕样式",
+      "is_interactive": true
+    },
+    "OptionB_Output.dc.html": {
+      "x": 2880,
+      "y": 2280,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 B · 03 平台分发",
+      "is_interactive": true
+    },
+    "OptionB_Model.dc.html": {
+      "x": 4320,
+      "y": 2280,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 B · 04 模型与密钥",
+      "is_interactive": true
+    },
+    "OptionB_Log.dc.html": {
+      "x": 5760,
+      "y": 2280,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 B · 05 运行日志",
+      "is_interactive": true
+    },
+    "OptionB_History.dc.html": {
+      "x": 7200,
+      "y": 2280,
+      "w": 1360,
+      "h": 780,
+      "title": "方案 B · 06 任务历史",
+      "is_interactive": true
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "Baseline_Style.dc.html",
+    "Baseline_Output.dc.html",
+    "Baseline_Model.dc.html",
+    "Baseline_Log.dc.html",
+    "Baseline_History.dc.html",
+    "OptionA_RefinedNative.dc.html",
+    "OptionA_Style.dc.html",
+    "OptionA_Output.dc.html",
+    "OptionA_Model.dc.html",
+    "OptionA_Log.dc.html",
+    "OptionA_History.dc.html",
+    "OptionB_StudioWorkbench.dc.html",
+    "OptionB_Style.dc.html",
+    "OptionB_Output.dc.html",
+    "OptionB_Model.dc.html",
+    "OptionB_Log.dc.html",
+    "OptionB_History.dc.html"
+  ],
+  "notes": {
+    "row1_title": {
+      "x": 0,
+      "y": -260,
+      "text": "现状复刻 · 当前 AutoSub Pro（6 页全量 · 含最新改动）",
+      "kind": "title1",
+      "maxW": 8560
+    },
+    "row2_title": {
+      "x": 0,
+      "y": 880,
+      "text": "方案 A · 轻量精修（CustomTkinter 直接可落地 · 6 页全量）",
+      "kind": "title1",
+      "maxW": 8560
+    },
+    "row3_title": {
+      "x": 0,
+      "y": 2020,
+      "text": "方案 B · 剪辑工作台（顶部导航 + 明暗双主题 · 6 页全量）",
+      "kind": "title1",
+      "maxW": 8560
+    }
+  },
+  "designSystems": []
+}

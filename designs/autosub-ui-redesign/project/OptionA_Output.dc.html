@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>方案 A · 03 分发与输出</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+      color: #1D1D1F;
+      background: #F5F5F7;
+    }
+    * { box-sizing: border-box; }
+    a { text-decoration: none; }
+    button, input, select { font-family: inherit; }
+  </style>
+</helmet>
+<div style="width: 1360px; height: 780px; background: #F5F5F7; display: flex; flex-direction: column; overflow: hidden; color: #1D1D1F; font-size: 13px;">
+  <!-- Compact 56px Top Bar -->
+  <div style="height: 56px; background: #FFFFFF; border-bottom: 1px solid #E5E5EA; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 18px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <img src="/_blob/e2839337f072f0875f018ff01429efad" alt="AutoSub Pro Logo" style="width: 32px; height: 32px; border-radius: 7px; object-fit: cover;">
+        <span style="font-size: 16px; font-weight: 700; color: #1D1D1F;">AutoSub Pro</span>
+      </div>
+      <div style="width: 1px; height: 20px; background: #E5E5EA;"></div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="display: inline-flex; background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionA_RefinedNative.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">任务</a>
+          <a href="OptionA_Log.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">日志</a>
+          <a href="OptionA_History.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">历史</a>
+        </div>
+        <div style="width: 1px; height: 16px; background: #D2D2D7;"></div>
+        <div style="display: inline-flex; background: #F2F2F7; padding: 3px; border-radius: 8px; gap: 2px;">
+          <a href="OptionA_Style.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">样式</a>
+          <a href="OptionA_Output.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: #FFFFFF; color: {{accent}}; font-size: 13px; font-weight: 700; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); display: inline-flex; align-items: center;">分发</a>
+          <a href="OptionA_Model.dc.html" style="height: 28px; padding: 0 14px; border-radius: 6px; background: transparent; color: #5F6368; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;">模型</a>
+        </div>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <span style="font-size: 12px; color: #5F6368;">已开启 {{enabledPlatforms}} 个平台</span>
+      <span style="background: #E8F0FF; color: #005FCC; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;">空闲待命</span>
+    </div>
+  </div>
+
+  <!-- Body -->
+  <div style="flex: 1; min-height: 0; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px;">
+    <!-- Top Compact Storage & Cloud Sync Bar -->
+    <div style="background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; padding: 12px 16px; display: flex; align-items: center; gap: 14px; flex-shrink: 0;">
+      <div style="flex: 1; display: flex; align-items: center; gap: 8px;">
+        <label for="oa-root" style="font-size: 13px; font-weight: 700; color: #1D1D1F; flex-shrink: 0;">项目根目录</label>
+        <input id="oa-root" type="text" placeholder="留空则保存至默认 Projects 目录" style="flex: 1; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px; background: #FFFFFF;" readonly>
+        <button type="button" style="height: 34px; padding: 0 12px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-weight: 600; cursor: pointer;">浏览...</button>
+      </div>
+      <div style="width: 1px; height: 24px; background: #E5E5EA;"></div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <button type="button" onClick="{{ toggleGdrive }}" style="border: none; background: transparent; padding: 0; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 700; color: #1D1D1F;">
+          <span style="width: 32px; height: 18px; border-radius: 999px; background: {{gdriveBg}}; position: relative; display: inline-block;">
+            <span style="position: absolute; top: 2px; left: {{gdriveKnob}}; width: 14px; height: 14px; border-radius: 999px; background: #FFFFFF;"></span>
+          </span>
+          <span>Google Drive</span>
+        </button>
+        <input type="text" aria-label="Google Drive 文件夹 ID" value="18iAFFSuHQmZlxVN0dri1Gbje9SmpS96f" style="width: 240px; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px; font-size: 12px; color: #5F6368; background: #F8F9FB;" readonly>
+      </div>
+    </div>
+
+    <!-- Three Platform Cards -->
+    <div style="flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px;">
+      <!-- Bilibili -->
+      <div style="background: #FFFFFF; border: 1.5px solid {{biliBorder}}; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; opacity: {{biliOpacity}};">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid #EFEFF2;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 15px; font-weight: 700; color: #1D1D1F;">Bilibili</span>
+            <span style="font-size: 11px; padding: 2px 8px; border-radius: 999px; background: {{biliBadgeBg}}; color: {{biliBadgeFg}}; font-weight: 700;">{{biliStatus}}</span>
+          </div>
+          <button type="button" onClick="{{ toggleBili }}" aria-label="开关 Bilibili 上传" style="width: 38px; height: 22px; border: none; border-radius: 999px; background: {{biliSwitchBg}}; position: relative; cursor: pointer;">
+            <span style="position: absolute; top: 3px; left: {{biliKnob}}; width: 16px; height: 16px; border-radius: 999px; background: #FFFFFF;"></span>
+          </button>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 12px; font-weight: 600; color: #5F6368;">发布方式</span>
+          <div style="display: inline-flex; background: #F2F2F7; padding: 2px; border-radius: 7px; gap: 2px;">
+            <button type="button" onClick="{{ setBiliDraft }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{biliDraftBg}}; color: {{biliDraftFg}}; font-size: 12px; font-weight: 600; cursor: pointer;">草稿箱 / 仅自己可见</button>
+            <button type="button" onClick="{{ setBiliPub }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{biliPubBg}}; color: {{biliPubFg}}; font-size: 12px; font-weight: 600; cursor: pointer;">公开发布</button>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; color: #5F6368;"><label for="oa-bili-title">表单标题（留空自动）</label><span>0 / 80</span></div>
+          <input id="oa-bili-title" type="text" placeholder="自动使用 AI 摘要标题" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <label for="oa-bili-cover" style="font-size: 12px; color: #5F6368;">封面标题（留空自动）</label>
+          <input id="oa-bili-cover" type="text" placeholder="自动提取核心金句" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <label for="oa-bili-tags" style="font-size: 12px; color: #5F6368;">标签（逗号或顿号分隔）</label>
+          <input id="oa-bili-tags" type="text" placeholder="AI, 芯片, 供应链" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <label for="oa-bili-season" style="font-size: 12px; color: #5F6368;">合集名称</label>
+            <select id="oa-bili-season" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; background: #FFFFFF;"><option>自动选择</option></select>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <label for="oa-bili-tid" style="font-size: 12px; color: #5F6368;">内容分区</label>
+            <select id="oa-bili-tid" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; background: #FFFFFF;"><option>智能识别 (Auto)</option></select>
+          </div>
+        </div>
+      </div>
+
+      <!-- 微信视频号 -->
+      <div style="background: #FFFFFF; border: 1.5px solid {{wxBorder}}; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; opacity: {{wxOpacity}};">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid #EFEFF2;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 15px; font-weight: 700; color: #1D1D1F;">微信视频号</span>
+            <span style="font-size: 11px; padding: 2px 8px; border-radius: 999px; background: {{wxBadgeBg}}; color: {{wxBadgeFg}}; font-weight: 700;">{{wxStatus}}</span>
+          </div>
+          <button type="button" onClick="{{ toggleWx }}" aria-label="开关微信视频号上传" style="width: 38px; height: 22px; border: none; border-radius: 999px; background: {{wxSwitchBg}}; position: relative; cursor: pointer;">
+            <span style="position: absolute; top: 3px; left: {{wxKnob}}; width: 16px; height: 16px; border-radius: 999px; background: #FFFFFF;"></span>
+          </button>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 12px; font-weight: 600; color: #5F6368;">发布方式</span>
+          <div style="display: inline-flex; background: #F2F2F7; padding: 2px; border-radius: 7px; gap: 2px;">
+            <button type="button" onClick="{{ setWxDraft }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{wxDraftBg}}; color: {{wxDraftFg}}; font-size: 12px; font-weight: 600; cursor: pointer;">保存草稿</button>
+            <button type="button" onClick="{{ setWxPub }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{wxPubBg}}; color: {{wxPubFg}}; font-size: 12px; font-weight: 600; cursor: pointer;">公开发布</button>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; color: #5F6368;"><label for="oa-wx-title">表单标题（限 16 字）</label><span>0 / 16</span></div>
+          <input id="oa-wx-title" type="text" placeholder="留空自动生成短标题" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <label for="oa-wx-cover" style="font-size: 12px; color: #5F6368;">封面标题（留空自动）</label>
+          <input id="oa-wx-cover" type="text" placeholder="自动居中双行封面" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <label for="oa-wx-tags" style="font-size: 12px; color: #5F6368;">标签（逗号或顿号分隔）</label>
+          <input id="oa-wx-tags" type="text" placeholder="科技商业, 数据治理" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <label for="oa-wx-col" style="font-size: 12px; color: #5F6368;">合集名称（新建 / 选择）</label>
+          <div style="display: flex; gap: 6px;">
+            <select id="oa-wx-col" style="flex: 1; height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 8px; background: #FFFFFF;"><option>自动选择</option></select>
+            <button type="button" style="height: 34px; padding: 0 12px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; font-weight: 600; cursor: pointer;">刷新</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 小红书 -->
+      <div style="background: #FFFFFF; border: 1.5px solid {{xhsBorder}}; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; opacity: {{xhsOpacity}};">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid #EFEFF2;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 15px; font-weight: 700; color: #1D1D1F;">小红书</span>
+            <span style="font-size: 11px; padding: 2px 8px; border-radius: 999px; background: {{xhsBadgeBg}}; color: {{xhsBadgeFg}}; font-weight: 700;">{{xhsStatus}}</span>
+          </div>
+          <button type="button" onClick="{{ toggleXhs }}" aria-label="开关小红书上传" style="width: 38px; height: 22px; border: none; border-radius: 999px; background: {{xhsSwitchBg}}; position: relative; cursor: pointer;">
+            <span style="position: absolute; top: 3px; left: {{xhsKnob}}; width: 16px; height: 16px; border-radius: 999px; background: #FFFFFF;"></span>
+          </button>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 12px; font-weight: 600; color: #5F6368;">发布方式</span>
+          <div style="display: inline-flex; background: #F2F2F7; padding: 2px; border-radius: 7px; gap: 2px;">
+            <button type="button" onClick="{{ setXhsDraft }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{xhsDraftBg}}; color: {{xhsDraftFg}}; font-size: 12px; font-weight: 600; cursor: pointer;">保存草稿</button>
+            <button type="button" onClick="{{ setXhsPub }}" style="height: 26px; padding: 0 10px; border: none; border-radius: 5px; background: {{xhsPubBg}}; color: {{xhsPubFg}}; font-size: 12px; font-weight: 600; cursor: pointer;">公开发布</button>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; color: #5F6368;"><label for="oa-xhs-title">表单标题（限 20 字）</label><span>0 / 20</span></div>
+          <input id="oa-xhs-title" type="text" placeholder="留空自动生成笔记标题" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <label for="oa-xhs-tags" style="font-size: 12px; color: #5F6368;">标签（逗号或顿号分隔）</label>
+          <input id="oa-xhs-tags" type="text" placeholder="科普, 职场认知" style="height: 34px; border: 1px solid #D2D2D7; border-radius: 8px; padding: 0 10px;" readonly>
+        </div>
+
+        <div style="margin-top: auto; background: #F8F9FB; border: 1px dashed #D2D2D7; border-radius: 8px; padding: 10px 12px; font-size: 12px; color: #5F6368;">封面复用硬字幕视频首帧或自动生成封面图，无需重复填写封面标题。</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <div style="height: 60px; background: #FFFFFF; border-top: 1px solid #E5E5EA; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+    <div style="display: flex; align-items: center; gap: 12px;">
+      <button type="button" style="height: 34px; padding: 0 14px; border: 1px solid #D2D2D7; border-radius: 8px; background: #FFFFFF; color: #1D1D1F; font-size: 13px; font-weight: 600; cursor: pointer;">保存设置</button>
+      <button type="button" style="height: 34px; padding: 0 10px; border: none; border-radius: 8px; background: transparent; color: #5F6368; font-size: 13px; cursor: pointer;">退出</button>
+      <div style="width: 1px; height: 18px; background: #E5E5EA;"></div>
+      <span style="font-size: 12px; color: #5F6368;">修改后自动同步至任务页“上传”步骤摘要</span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <button type="button" disabled style="height: 38px; padding: 0 18px; border: 1px solid #E5E5EA; border-radius: 8px; background: #F5F5F7; color: #5F6368; font-size: 13px; font-weight: 600;">中止</button>
+      <button type="button" style="height: 38px; padding: 0 24px; border: none; border-radius: 8px; background: {{accent}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer;">保存分发设置</button>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#007AFF","options":["#007AFF","#2563EB","#0F766E"]},"$preview":{"width":1360,"height":780}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      bili: true,
+      biliPub: false,
+      wx: true,
+      wxPub: false,
+      xhs: false,
+      xhsPub: false,
+      gdrive: true
+    };
+  }
+
+  renderVals() {
+    var accent = this.props.accent ?? '#007AFF';
+    var s = this.state;
+    var count = (s.bili ? 1 : 0) + (s.wx ? 1 : 0) + (s.xhs ? 1 : 0);
+
+    var cardState = (on, pub) => ({
+      border: on ? accent : '#E5E5EA',
+      opacity: on ? '1' : '0.72',
+      badgeBg: on ? '#E8F0FF' : '#F2F2F7',
+      badgeFg: on ? '#005FCC' : '#5F6368',
+      status: on ? (pub ? '已启用 · 公开' : '已启用 · 草稿') : '已关闭',
+      switchBg: on ? accent : '#C7C7CC',
+      knob: on ? '19px' : '3px',
+      draftBg: !pub ? '#FFFFFF' : 'transparent',
+      draftFg: !pub ? accent : '#5F6368',
+      pubBg: pub ? '#FFFFFF' : 'transparent',
+      pubFg: pub ? accent : '#5F6368'
+    });
+
+    var b = cardState(s.bili, s.biliPub);
+    var w = cardState(s.wx, s.wxPub);
+    var x = cardState(s.xhs, s.xhsPub);
+
+    return {
+      accent: accent,
+      enabledPlatforms: count,
+      gdriveBg: s.gdrive ? accent : '#C7C7CC',
+      gdriveKnob: s.gdrive ? '16px' : '2px',
+      toggleGdrive: () => this.setState({ gdrive: !this.state.gdrive }),
+      biliBorder: b.border, biliOpacity: b.opacity, biliBadgeBg: b.badgeBg, biliBadgeFg: b.badgeFg, biliStatus: b.status,
+      biliSwitchBg: b.switchBg, biliKnob: b.knob, biliDraftBg: b.draftBg, biliDraftFg: b.draftFg, biliPubBg: b.pubBg, biliPubFg: b.pubFg,
+      toggleBili: () => this.setState({ bili: !this.state.bili }),
+      setBiliDraft: () => this.setState({ biliPub: false }),
+      setBiliPub: () => this.setState({ biliPub: true }),
+      wxBorder: w.border, wxOpacity: w.opacity, wxBadgeBg: w.badgeBg, wxBadgeFg: w.badgeFg, wxStatus: w.status,
+      wxSwitchBg: w.switchBg, wxKnob: w.knob, wxDraftBg: w.draftBg, wxDraftFg: w.draftFg, wxPubBg: w.pubBg, wxPubFg: w.pubFg,
+      toggleWx: () => this.setState({ wx: !this.state.wx }),
+      setWxDraft: () => this.setState({ wxPub: false }),
+      setWxPub: () => this.setState({ wxPub: true }),
+      xhsBorder: x.border, xhsOpacity: x.opacity, xhsBadgeBg: x.badgeBg, xhsBadgeFg: x.badgeFg, xhsStatus: x.status,
+      xhsSwitchBg: x.switchBg, xhsKnob: x.knob, xhsDraftBg: x.draftBg, xhsDraftFg: x.draftFg, xhsPubBg: x.pubBg, xhsPubFg: x.pubFg,
+      toggleXhs: () => this.setState({ xhs: !this.state.xhs }),
+      setXhsDraft: () => this.setState({ xhsPub: false }),
+      setXhsPub: () => this.setState({ xhsPub: true })
+    };
+  }
+}
+</script>
+</body>
+</html>
