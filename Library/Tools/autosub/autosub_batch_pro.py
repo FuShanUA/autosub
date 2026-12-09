@@ -2604,7 +2604,7 @@ class BatchEngine:
                             cmd.extend(["--llm-provider", provider])
                 elif "TL" in task.status:
                     stage = "TL"
-                    srts = [f for f in os.listdir(workdir) if f.endswith(".srt") and not re.search(r'(\.zh|\.cn|\.bi)\.srt$', f)]
+                    srts = [f for f in os.listdir(workdir) if f.endswith(".srt") and not re.search(r'(\.zh|\.cn|\.bi|\.notes)\.srt$', f)]
                     settings = self._load_global_settings()
                     model = settings.get("llm_model", DEFAULTS.get("llm_model", "glm-5.3"))
                     style = settings.get("style", "auto")
@@ -2614,7 +2614,9 @@ class BatchEngine:
                         cmd += ["--notes-level", str(notes_level)]
                 elif "MR" in task.status:
                     stage = "MR"
-                    en = [f for f in os.listdir(workdir) if f.endswith(".srt") and not re.search(r'(\.zh|\.cn|\.bi)\.srt$', f)][0]
+                    # Glossary overlays (*.notes.srt) must never be mistaken for
+                    # the source track; listdir order is not deterministic.
+                    en = [f for f in os.listdir(workdir) if f.endswith(".srt") and not re.search(r'(\.zh|\.cn|\.bi|\.notes)\.srt$', f)][0]
                     zh = [f for f in os.listdir(workdir) if re.search(r'(\.cn|\.zh)\.srt$', f)][0]
                     quality_reason = validate_translation_srt(
                         os.path.join(workdir, zh), bilingual=False
@@ -2625,7 +2627,23 @@ class BatchEngine:
                     cmd = list(SUBTRANSLATOR_CMD) + ["merge", os.path.join(workdir, en), "--translated-file", os.path.join(workdir, zh)]
                 elif "BR" in task.status:
                     stage = "BR"
-                    bi = [f for f in os.listdir(workdir) if ".bi.srt" in f][0]
+                    bi = [f for f in os.listdir(workdir) if f.endswith(".bi.srt") and not f.endswith(".notes.bi.srt")][0]
+                    # Guard: a bilingual track far shorter than the Chinese track
+                    # means the wrong file was selected; stop before burning.
+                    zh_files = [f for f in os.listdir(workdir) if re.search(r'(\.cn|\.zh)\.srt$', f)]
+                    if zh_files:
+                        try:
+                            n_bi = len(srt_utils.parse_srt(os.path.join(workdir, bi)))
+                            n_zh = len(srt_utils.parse_srt(os.path.join(workdir, zh_files[0])))
+                        except Exception as exc:
+                            n_bi, n_zh = 0, 0
+                            logger.warning(f"Task {task.uid} | BR | cue-count guard skipped: {exc}")
+                        if n_zh and n_bi < n_zh * 0.9:
+                            self._fail_translation_quality(
+                                task,
+                                f"双语字幕条数异常：{bi} 仅 {n_bi} 条，中文轨 {n_zh} 条，疑似选错字幕文件",
+                            )
+                            break
                     vid = [f for f in os.listdir(workdir) if f.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".ts")) and "_hardsub" not in f][0]
                     ass = bi.replace(".srt", ".ass")
                     out = os.path.splitext(vid)[0] + "_hardsub.mp4"
