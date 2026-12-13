@@ -67,13 +67,37 @@ YTDLP_EXE = find_ytdlp()
 _YTDLP_FOUND = YTDLP_EXE != "yt-dlp"
 
 
+def _checkout_root(start):
+    """Return the nearest ancestor of start that looks like a checkout root."""
+    current = start
+    while True:
+        marker = os.path.join(current, ".git")
+        if os.path.isdir(marker) or os.path.isfile(marker):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+
 def _cookie_file_candidates():
-    """Return cookie files from this checkout and its parent checkouts."""
+    """Return cookie files belonging to this checkout.
+
+    The upward walk stops at the checkout root. This app runs from a checkout
+    nested inside an unrelated tree, and continuing past the root picked up a
+    stale cookies.txt left there by another tool. yt-dlp then authenticated as
+    an expired account and failed with "Could not authenticate you" instead of
+    falling back to the guest access that public videos need.
+    """
     candidates = [os.path.join(os.path.expanduser("~"), "Downloads", "cookies.txt")]
-    current = os.path.dirname(os.path.abspath(__file__))
+    start = os.path.dirname(os.path.abspath(__file__))
+    root = _checkout_root(start)
+    current = start
     while True:
         candidates.append(os.path.join(current, "cookies.txt"))
         candidates.append(os.path.join(current, "vdown", "cookies.txt"))
+        if root is not None and current == root:
+            break
         parent = os.path.dirname(current)
         if parent == current:
             break
@@ -180,6 +204,31 @@ def normalize_ytdlp_line(line):
 
 def is_twitter_url(url):
     return any(domain in url for domain in ("twitter.com", "x.com"))
+
+def system_proxy_env():
+    """Return proxy variables Python resolves from the OS, for child processes.
+
+    yt-dlp inherits the macOS system proxy because urllib reads it, but the
+    ffmpeg it spawns for --download-sections does not. On a network where the
+    CDN is only reachable through the proxy, ffmpeg's TLS handshake is reset
+    and yt-dlp reports "ffmpeg exited with code 251". Forwarding the same
+    proxy keeps both downloaders on one path.
+    """
+    proxies = {}
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return {}
+    env = {}
+    # ffmpeg only understands http_proxy; https_proxy covers other tools.
+    for scheme in ("http", "https"):
+        value = proxies.get(scheme)
+        if value:
+            env[f"{scheme}_proxy"] = value
+    no_proxy = proxies.get("no")
+    if no_proxy:
+        env["no_proxy"] = no_proxy
+    return env
 
 def get_youtube_args(url):
     """Returns necessary yt-dlp arguments for resolving YouTube challenges."""
@@ -545,7 +594,9 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
             def run_ytdlp(extra_args=None):
                 local_cmd = list(cmd)
                 if extra_args:
-                    local_cmd = list(extra_args) + local_cmd
+                    # local_cmd[0] is the yt-dlp executable, so retry options
+                    # have to be inserted after it rather than prepended.
+                    local_cmd = [local_cmd[0]] + list(extra_args) + local_cmd[1:]
 
                 # Ensure node.js path is available for n-challenge solving
                 current_env = os.environ.copy()
@@ -555,6 +606,9 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
                     if p not in path_list:
                         path_list.insert(0, p)
                 current_env["PATH"] = os.pathsep.join(path_list)
+                for key, value in system_proxy_env().items():
+                    current_env.setdefault(key, value)
+                    current_env.setdefault(key.upper(), value)
 
                 log(f"   Full Command: {' '.join(local_cmd)}")
                 return subprocess.Popen(
@@ -662,9 +716,16 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
                 return True
             write_publish_date_metadata(target_dir)
 
-            if bot_detected or (process.returncode != 0 and "403" in "".join(output_lines)):
+            joined_output = "".join(output_lines)
+            # An expired cookies.txt makes yt-dlp authenticate as a dead account
+            # and hard-fail, while the same video downloads fine anonymously.
+            # Treat that as a cookie problem rather than a dead URL.
+            cookies_rejected = "could not authenticate you" in joined_output.lower()
+
+            if bot_detected or cookies_rejected or (process.returncode != 0 and "403" in joined_output):
                 if resolved_cookies and resolved_cookies != "NONE":
-                    log("⚠️  403 Forbidden or Bot detection detected with cookies. Retrying WITHOUT cookies...")
+                    reason = "Cookies rejected" if cookies_rejected else "403 Forbidden or Bot detection detected"
+                    log(f"⚠️  {reason} with cookies. Retrying WITHOUT cookies...")
                     return download_video(url, custom_cookies="NONE", out_dir=out_dir, title=title, start_time=start_time, end_time=end_time, **kwargs)
                 log(f"❌ Bot detection triggered. Please verify your cookies.txt or try setting cookies to 'chrome'")
             else:

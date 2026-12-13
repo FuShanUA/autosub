@@ -32,6 +32,21 @@ from autosub_gui_studio import (
 )
 
 
+class _IsolatedSettings:
+    """Keep GUI tests from writing the user's real settings.json."""
+
+    def _isolate_settings(self):
+        self._settings_dir = tempfile.TemporaryDirectory()
+        patcher = patch.object(
+            autosub_gui,
+            "SETTINGS_FILE",
+            os.path.join(self._settings_dir.name, "settings.json"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._settings_dir.cleanup)
+
+
 class TestDualUIModeResolution(unittest.TestCase):
     def test_normalize_and_strip_helpers(self):
         self.assertEqual(normalize_ui_mode("studio"), "studio")
@@ -68,8 +83,9 @@ class TestDualUIModeResolution(unittest.TestCase):
             self.assertEqual(resolve_ui_mode(["--ui=studio"], cfg), "studio")
 
 
-class TestClassicModeSwitcher(unittest.TestCase):
+class TestClassicModeSwitcher(_IsolatedSettings, unittest.TestCase):
     def setUp(self):
+        self._isolate_settings()
         self.root = tk.Tk()
         self.root.withdraw()
         with patch.object(AutoSubGUI, "restore_pending_input", lambda _s: None), \
@@ -117,7 +133,10 @@ class TestClassicModeSwitcher(unittest.TestCase):
                 self.assertEqual(saved["ui_mode"], "studio")
 
 
-class TestAutoSubStudioGUI(unittest.TestCase):
+class TestAutoSubStudioGUI(_IsolatedSettings, unittest.TestCase):
+    def setUp(self):
+        self._isolate_settings()
+
     def _build_studio(self, studio_theme="light"):
         root = tk.Tk()
         root.withdraw()

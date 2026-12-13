@@ -41,6 +41,7 @@ from autosub_gui import (
     SUB_BOTTOM_DEFAULT,
     SUB_BOTTOM_MAX,
     SUB_BOTTOM_MIN,
+    SUB_POSITIONS,
     TRANSCRIPTION_MODEL_CHOICES,
     TYPE_LABELS,
     VIDEO_PREVIEW_HEIGHT,
@@ -1288,6 +1289,9 @@ class AutoSubStudioGUI(AutoSubGUI):
         self.note_box_var = tk.BooleanVar(
             value=bool(self.settings.get("note_box", False))
         )
+        if "char_pop_mode" not in self.settings and self.settings.get("char_pop"):
+            self.settings["char_pop_mode"] = "bounce"
+        self.char_pop_fade_var = tk.StringVar(value=str(self.settings.get("char_pop_fade", 120)))
         backdrop_val = str(self.settings.get("preview_backdrop", "dark"))
         if backdrop_val not in PREVIEW_BACKDROPS:
             backdrop_val = "dark"
@@ -1335,6 +1339,18 @@ class AutoSubStudioGUI(AutoSubGUI):
         self.xhs_form_title_var = tk.StringVar(value="")
         self._limit_entry(self.xhs_form_title_var, 20)
         self.xhs_tags_var = tk.StringVar(value="")
+        self.force_upload_var = tk.BooleanVar(
+            value=bool(self.settings.get("force_upload", False))
+        )
+        self.force_bili_var = tk.BooleanVar(
+            value=bool(self.settings.get("force_bili", False))
+        )
+        self.force_wechat_var = tk.BooleanVar(
+            value=bool(self.settings.get("force_wechat", False))
+        )
+        self.force_xhs_var = tk.BooleanVar(
+            value=bool(self.settings.get("force_xhs", False))
+        )
 
         self.gdrive_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("gdrive_enabled", True))
@@ -2445,6 +2461,15 @@ class AutoSubStudioGUI(AutoSubGUI):
             scroll, text="背景框与位置", text_color=pal["text_main"],
             font=(self.ui_font[0], 13, "bold"),
         ).pack(anchor="w", pady=(0, 6))
+        pos_row = ctk.CTkFrame(scroll, fg_color="transparent")
+        pos_row.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(
+            pos_row, text="字幕位置", text_color=pal["text_muted"],
+            font=(self.ui_font[0], 12),
+        ).pack(side="left")
+        self._s_choice_combo(pos_row, "sub_position", list(SUB_POSITIONS), width=76).pack(
+            side="left", padx=(4, 0)
+        )
         box_values = list(ass_box_color_map()) or ["Black"]
         box_map = {BOX_COLOR_LABELS.get(c, c): c for c in box_values}
         box_choices = [BOX_NONE_LABEL] + list(box_map)
@@ -2455,15 +2480,41 @@ class AutoSubStudioGUI(AutoSubGUI):
             "bg_opacity", 81, "bg_color", box_map,
             "sub_border_color", box_choices, box_full_map,
             "sub_bottom", (SUB_BOTTOM_MIN, SUB_BOTTOM_MAX),
-            _clamp_sub_bottom, SUB_BOTTOM_DEFAULT, "距底",
+            _clamp_sub_bottom, SUB_BOTTOM_DEFAULT, "距边缘",
         )
         self._build_studio_box_card(
             scroll, "注释背景框", self.note_box_var,
             "note_box_opacity", 62, "note_box_color", box_map,
             "note_border_color", box_choices, box_full_map,
             "note_top", (NOTE_TOP_MIN, NOTE_TOP_MAX),
-            _clamp_note_top, NOTE_TOP_DEFAULT, "距顶",
+            _clamp_note_top, NOTE_TOP_DEFAULT, "距边缘",
         )
+        self._init_sub_offsets()
+        self._bind_sub_position_offsets()
+
+        # Per-character pop-in reveal: toggle plus the two timing knobs.
+        ctk.CTkLabel(
+            scroll, text="逐字弹出", text_color=pal["text_main"],
+            font=(self.ui_font[0], 13, "bold"),
+        ).pack(anchor="w", pady=(14, 6))
+        pop_row = ctk.CTkFrame(scroll, fg_color="transparent")
+        pop_row.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(
+            pop_row, text="效果", text_color=pal["text_muted"],
+            font=(self.ui_font[0], 12),
+        ).pack(side="left")
+        self._s_choice_combo(pop_row, "char_pop_mode", ["off", "bounce", "fade"], width=76).pack(
+            side="left", padx=(4, 12)
+        )
+        ctk.CTkLabel(
+            pop_row, text="弹出", text_color=pal["text_muted"],
+            font=(self.ui_font[0], 12),
+        ).pack(side="left", padx=(0, 4))
+        self._s_entry(pop_row, textvariable=self.char_pop_fade_var, width=56).pack(side="left")
+        ctk.CTkLabel(
+            pop_row, text="ms", text_color=pal["text_muted"],
+            font=(self.ui_font[0], 12),
+        ).pack(side="left", padx=(4, 0))
 
         # Sticky Footer
         self._s_button(
@@ -2642,6 +2693,8 @@ class AutoSubStudioGUI(AutoSubGUI):
         ctk.CTkLabel(op_row, text="透明", text_color=pal["text_muted"], font=(self.ui_font[0], 11)).pack(side="left")
         op_wrap = self._slider_control(op_row, opacity_var, 0, 100, 1, lambda v: f"{v:.0f}%")
         op_wrap.pack(side="right")
+        setattr(self, opacity_key + "_slider", op_wrap.slider)
+        setattr(self, opacity_key + "_value", op_wrap.value)
 
         margin_var = tk.DoubleVar(value=margin_clamp(self.settings.get(margin_key, margin_default)))
         setattr(self, margin_key + "_var", margin_var)
@@ -2653,8 +2706,12 @@ class AutoSubStudioGUI(AutoSubGUI):
             lambda v, c=margin_clamp: f"{c(v):.1f}%",
         )
         mg_wrap.pack(side="right")
+        setattr(self, margin_key + "_slider", mg_wrap.slider)
+        setattr(self, margin_key + "_value", mg_wrap.value)
 
-        editable = [op_wrap.slider, mg_wrap.slider, color_combo, border_combo]
+        # The vertical offset positions the text itself, so unlike the box
+        # controls it stays editable whether or not a box is drawn.
+        editable = [op_wrap.slider, color_combo, border_combo]
 
         def _sync(*_a):
             st = "normal" if box_var.get() else "disabled"
@@ -2932,6 +2989,30 @@ class AutoSubStudioGUI(AutoSubGUI):
             self._studio_platform_cards[key] = (card, sw, sub, en_var, pub_var)
             en_var.trace_add("write", lambda *_a: self._sync_studio_output_ui())
             pub_var.trace_add("write", lambda *_a: self._sync_studio_output_ui())
+
+        force_row = ctk.CTkFrame(body, fg_color="transparent")
+        force_row.pack(fill="x", pady=(2, 8))
+        self._checkbox_sized(
+            force_row,
+            "强制重传全部平台",
+            self.force_upload_var,
+            checkbox_width=16,
+            checkbox_height=16,
+            font=(self.ui_font[0], 12),
+        ).pack(side="left")
+        for text, var in (
+            ("Bilibili", self.force_bili_var),
+            ("微信视频号", self.force_wechat_var),
+            ("小红书", self.force_xhs_var),
+        ):
+            self._checkbox_sized(
+                force_row,
+                text,
+                var,
+                checkbox_width=16,
+                checkbox_height=16,
+                font=(self.ui_font[0], 12),
+            ).pack(side="left", padx=(18, 0))
 
         self.gdrive_enabled_var.trace_add("write", lambda *_a: self._sync_studio_output_ui())
 

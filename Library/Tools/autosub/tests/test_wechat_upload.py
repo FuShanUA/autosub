@@ -1881,6 +1881,21 @@ class TestWechatUploadTitle(unittest.TestCase):
             self.assertTrue(asyncio.run(module._draft_exists_for("page", "mine")))
             self.assertFalse(asyncio.run(module._draft_exists_for("page", "other")))
 
+    def test_draft_exists_for_reports_unverified_as_none(self):
+        module = self.module
+
+        async def fake_open_failed(_page):
+            return False
+
+        async def fake_open_raises(_page):
+            raise RuntimeError("net::ERR_INTERNET_DISCONNECTED")
+
+        # A draft box that could not be opened is not evidence of absence.
+        with patch.object(module, "_open_draft_list", fake_open_failed):
+            self.assertIsNone(asyncio.run(module._draft_exists_for("page", "mine")))
+        with patch.object(module, "_open_draft_list", fake_open_raises):
+            self.assertIsNone(asyncio.run(module._draft_exists_for("page", "mine")))
+
     def test_record_draft_reference_refuses_duplicates(self):
         module = self.module
 
@@ -2433,6 +2448,9 @@ class TestWechatUploadTitle(unittest.TestCase):
             async def new_page(self):
                 return object()
 
+            async def close(self):
+                return None
+
         class FakeChromium:
             async def launch_persistent_context(self, **kwargs):
                 launch_kwargs.update(kwargs)
@@ -2459,6 +2477,71 @@ class TestWechatUploadTitle(unittest.TestCase):
         self.assertTrue(launch_kwargs["headless"])
         self.assertIn("--no-proxy-server", launch_kwargs["args"])
         self.assertNotIn("HeadlessChrome", launch_kwargs["user_agent"])
+
+    def test_headless_recovery_pops_visible_login(self):
+        module = self.module
+        seen = {}
+
+        class FakeLock:
+            async def release(self):
+                seen["released"] = True
+
+        class FakeContext:
+            async def close(self):
+                seen["closed"] = True
+
+        async def fake_launch(_playwright, headless=False):
+            seen["probe_headless"] = headless
+            return FakeContext(), object(), FakeLock()
+
+        async def fake_probe(_page):
+            return False  # the create page bounced to the login page
+
+        with patch.object(module, "_launch_browser", fake_launch), \
+             patch.object(module, "_probe_session", fake_probe), \
+             patch.object(module, "subprocess") as mock_sp, \
+             patch.object(module, "_SESSION_OK_UNTIL", 0.0):
+            mock_sp.run.return_value = SimpleNamespace(returncode=0)
+            asyncio.run(module._recover_expired_session(True, object()))
+
+        self.assertTrue(seen.get("closed"), "probe browser must close before login")
+        self.assertTrue(seen.get("released"), "profile lock must be free for login")
+        cmd = mock_sp.run.call_args.args[0]
+        self.assertEqual(cmd[0], sys.executable)
+        self.assertIn("--login", cmd)
+        self.assertGreater(mock_sp.run.call_args.kwargs["timeout"], 600)
+
+    def test_live_session_does_not_pop_login(self):
+        module = self.module
+
+        class FakeLock:
+            async def release(self):
+                return None
+
+        class FakeContext:
+            async def close(self):
+                return None
+
+        async def fake_launch(_playwright, headless=False):
+            return FakeContext(), object(), FakeLock()
+
+        async def fake_probe(_page):
+            return True
+
+        with patch.object(module, "_launch_browser", fake_launch), \
+             patch.object(module, "_probe_session", fake_probe), \
+             patch.object(module, "subprocess") as mock_sp, \
+             patch.object(module, "_SESSION_OK_UNTIL", 0.0):
+            asyncio.run(module._recover_expired_session(True, object()))
+        mock_sp.run.assert_not_called()
+
+    def test_headed_run_never_pops_login(self):
+        module = self.module
+        with patch.object(module, "_launch_browser") as mock_launch, \
+             patch.object(module, "subprocess") as mock_sp:
+            asyncio.run(module._recover_expired_session(False, object()))
+        mock_launch.assert_not_called()
+        mock_sp.run.assert_not_called()
 
     def test_verify_cover_preview_matches_rejects_wrong_ratio_video_frame(self):
         async def fake_loaded_video_frame(_page, _selector):

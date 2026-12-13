@@ -11,6 +11,7 @@ if AUTOSUB_DIR not in sys.path:
 
 from autosub import (
     download_video,
+    get_remote_duration,
     parse_time_to_seconds,
     time_range_covers_full_video,
 )
@@ -96,6 +97,50 @@ class TestDownloadTimeRange(unittest.TestCase):
                 workdir,
                 start_time="00:00:00",
                 end_time="00:01:30",
+            )
+
+        self.assertEqual(result, os.path.join(workdir, "full-video.mp4"))
+        cmd = mock_popen.call_args.args[0]
+        self.assertNotIn("--start", cmd)
+        self.assertNotIn("--end", cmd)
+
+    @patch("autosub.subprocess.run")
+    def test_remote_duration_parses_clock_text(self, mock_run):
+        cases = [("7:03", 423.0), ("1:33:44", 5624.0), ("5624", 5624.0),
+                 ("423.14", 423.14), ("未知", 0.0), ("", 0.0)]
+        for raw, expected in cases:
+            mock_run.return_value = MagicMock(returncode=0, stdout=raw + "\n")
+            self.assertEqual(
+                get_remote_duration("https://example.com/video"), expected, raw
+            )
+
+    @patch("autosub.subprocess.run")
+    def test_remote_duration_zero_on_failure(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=1, stdout="未知\n")
+        self.assertEqual(get_remote_duration("https://example.com/video"), 0.0)
+
+    @patch("autosub.get_remote_duration", return_value=423.0)
+    @patch("autosub.os.path.getsize")
+    @patch("autosub.os.listdir")
+    @patch("autosub.subprocess.Popen")
+    def test_end_beyond_duration_omits_section_download(
+        self, mock_popen, mock_listdir, mock_getsize, _mock_duration
+    ):
+        """A stale range longer than the video must not become a section."""
+        mock_process = MagicMock()
+        mock_process.stdout = []
+        mock_process.wait.return_value = 0
+        mock_process.returncode = 0
+        mock_popen.return_value = mock_process
+        mock_listdir.side_effect = [[], ["full-video.mp4"]]
+        mock_getsize.return_value = 2 * 1024 * 1024
+
+        with tempfile.TemporaryDirectory() as workdir:
+            result = download_video(
+                "https://x.com/user/status/1/video/1",
+                workdir,
+                start_time="00:00:00",
+                end_time="01:33:44",
             )
 
         self.assertEqual(result, os.path.join(workdir, "full-video.mp4"))

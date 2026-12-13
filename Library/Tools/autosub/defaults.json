@@ -29,6 +29,8 @@
   "jp_color": "White",
   "jp_outline_color": "Black",
   "sub_bottom": 3.5,
+  "sub_position": "bottom",
+  "sub_top": 10,
   "cn_outline_color": "Black",
   "en_outline_color": "Black",
   "note_color": "White",

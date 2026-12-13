@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, call
 import time
@@ -106,6 +107,15 @@ class TestTerminalGUI(unittest.TestCase):
 
 class TestAutoSubGUIEditing(unittest.TestCase):
     def setUp(self):
+        # Keep GUI tests from writing the user's real settings.json.
+        self._settings_dir = tempfile.TemporaryDirectory()
+        patcher = patch.object(
+            autosub_gui, "SETTINGS_FILE",
+            os.path.join(self._settings_dir.name, "settings.json"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._settings_dir.cleanup)
         self.root = tk.Tk()
         self.root.withdraw()
         with patch.object(AutoSubGUI, "restore_pending_input", lambda _self: None):

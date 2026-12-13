@@ -555,8 +555,74 @@ def build_cover_title(
 #  Playwright 上传核心
 # ============================================================================ #
 
+# How long a successful session probe exempts a process from probing again.
+_SESSION_PROBE_TTL = 300.0
+_SESSION_OK_UNTIL = 0.0
+
+
+def _auto_login_enabled():
+    """Whether a headless run may pop a visible window to restore the session."""
+    return os.environ.get("WECHAT_AUTO_LOGIN", "1") not in ("0", "false", "no")
+
+
+async def _probe_session(page):
+    """True when the create page does not bounce to the login page."""
+    try:
+        await page.goto(WECHAT_CREATE_URL, wait_until="domcontentloaded", timeout=60000)
+        await asyncio.sleep(2)
+    except Exception:
+        return None
+    return "login" not in page.url.lower()
+
+
+async def _recover_expired_session(headless, playwright):
+    """Pop the visible login window when a headless run finds the session gone.
+
+    Runs before the profile lock is taken so the visible login process can use
+    the profile while this one waits for it. This replaces the old behaviour of
+    printing a command and stopping: the window appears on its own, the user
+    confirms the login in it, and the original operation then continues.
+    """
+    global _SESSION_OK_UNTIL
+    if not headless or not _auto_login_enabled():
+        return
+    if time.time() < _SESSION_OK_UNTIL:
+        return
+    context, page, lock = await _launch_browser(playwright, headless=True)
+    try:
+        alive = await _probe_session(page)
+    finally:
+        try:
+            await context.close()
+        finally:
+            await lock.release()
+    if alive:
+        _SESSION_OK_UNTIL = time.time() + _SESSION_PROBE_TTL
+        return
+    if alive is None:
+        return  # navigation failed; the normal flow reports that
+    print(">>> 微信登录态已失效，正在弹出浏览器窗口，请在窗口中完成登录...", flush=True)
+    print(">>> 登录完成后本次操作会自动继续。", flush=True)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-u", os.path.abspath(__file__), "--login"],
+            timeout=660,
+        )
+    except subprocess.TimeoutExpired:
+        print(">>> 等待登录超时（660 秒），已放弃本次操作。", flush=True)
+        return
+    if proc.returncode == 0:
+        _SESSION_OK_UNTIL = time.time() + _SESSION_PROBE_TTL
+
+
 async def _ensure_browser(playwright, headless=False):
     """启动持久化 browser context。返回 (browser_context, page)。"""
+    await _recover_expired_session(headless, playwright)
+    return await _launch_browser(playwright, headless)
+
+
+async def _launch_browser(playwright, headless=False):
+    """Open the persistent context without any session recovery."""
     os.makedirs(BROWSER_DATA_DIR, exist_ok=True)
     profile_lock = _BrowserProfileLock()
     await profile_lock.acquire()
@@ -658,12 +724,41 @@ async def _wait_for_upload_input(page, timeout=15):
     return False
 
 
+async def _dismiss_blocking_overlays(page) -> bool:
+    """Close modals that can cover the create form. Return True if one closed."""
+    closed = False
+    for sel in (
+        ".create-dialog-success-wrap button",
+        "button:has-text('我知道了')",
+        ".weui-desktop-dialog__wrp .weui-desktop-dialog__close-btn",
+        ".weui-desktop-dialog__wrp .weui-desktop-btn_default",
+    ):
+        try:
+            btn = page.locator(sel).first
+            if await btn.count() > 0 and await btn.is_visible():
+                await btn.click(timeout=2000)
+                await asyncio.sleep(0.5)
+                closed = True
+        except Exception:
+            pass
+    return closed
+
+
 async def _ensure_logged_in(page, allow_qr=True, timeout=45):
     """Verify login by opening the create form, recovering only when needed."""
     await page.goto(WECHAT_CREATE_URL, wait_until="domcontentloaded", timeout=60000)
     await asyncio.sleep(3)
     if await _wait_for_upload_input(page, timeout=timeout):
         return True
+
+    # An announcement modal can cover the create form while the session is still
+    # valid. Only re-check when something was actually dismissed, so a page that
+    # genuinely failed to load still falls through to the reporting below.
+    if "login" not in page.url.lower() and await _dismiss_blocking_overlays(page):
+        print(">>> 已关闭遮挡发布页的弹窗，复核上传入口...")
+        if await _wait_for_upload_input(page, timeout=min(timeout, 20)):
+            print(">>> 上传入口已出现，登录态有效。")
+            return True
 
     error_path = os.path.join(SKILL_DIR, "assets", "page_error.html")
     try:
@@ -4222,8 +4317,9 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                     if file_selected and page and not page.is_closed():
                         active_exception = sys.exc_info()[1]
                         if active_exception is not None:
-                            ambiguous_draft_checked = True
-                            if await _draft_exists_for(page, desc):
+                            draft_state = await _draft_exists_for(page, desc)
+                            ambiguous_draft_checked = draft_state is not None
+                            if draft_state:
                                 marker = os.path.join(
                                     os.path.dirname(video_path), ".wechat_uploaded"
                                 )
@@ -4235,10 +4331,16 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                                     "上传按成功记录，封面差异请用 --repair-covers "
                                     "或目视核对"
                                 )
+                            elif draft_state is False:
+                                print(
+                                    ">>> 异常后草稿箱已核验，未找到本次草稿；"
+                                    "本次上传未保存成功"
+                                )
                             else:
                                 print(
-                                    ">>> 异常后草稿箱未找到本次草稿；"
-                                    "本次上传未保存成功"
+                                    ">>> 异常后草稿箱核验未完成（页面或网络不可用）；"
+                                    "无法确认本次上传是否已保存，"
+                                    "请先人工核对草稿箱，避免重复上传"
                                 )
                     try:
                         await context.close()
@@ -4261,7 +4363,10 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                     page_is_open = not page.is_closed()
                 except Exception:
                     page_is_open = False
-                if page_is_open and await _draft_exists_for(page, desc):
+                draft_state = (
+                    await _draft_exists_for(page, desc) if page_is_open else None
+                )
+                if draft_state:
                     marker = os.path.join(os.path.dirname(video_path), ".wechat_uploaded")
                     with open(marker, "w", encoding="utf-8") as handle:
                         handle.write("1")
@@ -4270,10 +4375,16 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                         "封面差异请用 --repair-covers 或目视核对"
                     )
                     return True
-                if page_is_open:
+                if draft_state is False:
                     print(
-                        ">>> 草稿箱未找到本次草稿；请用 --repair-covers 或重跑，"
+                        ">>> 草稿箱已核验，未找到本次草稿；请用 --repair-covers 或重跑，"
                         "不要盲目重复上传"
+                    )
+                elif page_is_open:
+                    print(
+                        ">>> 草稿箱核验未完成（页面或网络不可用）；"
+                        "无法确认本次上传是否已保存，"
+                        "请先人工核对草稿箱，避免重复上传"
                     )
                 elif not ambiguous_draft_checked:
                     print(
@@ -4290,14 +4401,20 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
 
 
 async def _draft_exists_for(page, desc):
-    """Whether the draft box already holds a draft for this description."""
+    """Whether the draft box holds a draft for this description.
+
+    Returns True or False only when the draft list was actually read. Returns
+    None when the list could not be opened, so callers can separate "verified
+    absent" from "the network died before we could look". Reporting the second
+    case as the first tells the user a draft does not exist when nobody checked.
+    """
     try:
         if not await _open_draft_list(page):
-            return False
+            return None
         entries = await _draft_entries_all_pages(page)
         return len(_repair_draft_candidates(entries, desc)) >= 1
     except Exception:
-        return False
+        return None
 
 
 async def _list_draft_box(headless=False):

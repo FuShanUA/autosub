@@ -807,6 +807,8 @@ CHOICE_LABELS = {
     "layout": {"bilingual": "双语", "cn": "仅中文", "en": "仅英文"},
     "main_lang": {"cn": "中文", "en": "英文"},
     "cookies": {"None": "不使用", "local": "本地文件"},
+    "char_pop_mode": {"off": "关闭", "bounce": "弹跳", "fade": "淡入"},
+    "sub_position": {"bottom": "底部", "top": "顶部", "middle": "居中"},
 }
 TYPE_LABELS = {"normal": "正常", "italic": "斜体", "bold": "加粗", "outline": "描边"}
 SUBTITLE_TYPE_VALUES = ["normal", "italic", "bold", "outline"]
@@ -818,14 +820,18 @@ COLOR_LABELS = {
 BOX_COLOR_LABELS = {
     "Black": "黑", "Gray": "灰", "Navy": "藏青", "Dark Green": "墨绿", "Dark Red": "暗红",
 }
-# Distance from the top edge, in percent of video height. Kept clear of the
-# player chrome that platforms overlay on the very top of the frame.
+# Distance from the anchored edge, in percent of video height. Kept clear of
+# the player chrome that platforms overlay on the very edge of the frame.
 NOTE_TOP_MIN = 4
 NOTE_TOP_MAX = 30
 NOTE_TOP_DEFAULT = 12
 SUB_BOTTOM_MIN = 1.0
 SUB_BOTTOM_MAX = 15.0
 SUB_BOTTOM_DEFAULT = 3.5
+SUB_TOP_DEFAULT = 10.0
+# Which edge the subtitle block anchors to. Glossary notes take the other one.
+SUB_POSITIONS = ("bottom", "top", "middle")
+SUB_POSITION_DEFAULT = "bottom"
 
 
 def _clamp_note_top(value):
@@ -844,6 +850,12 @@ def _clamp_sub_bottom(value):
     except (TypeError, ValueError):
         return float(SUB_BOTTOM_DEFAULT)
     return float(min(SUB_BOTTOM_MAX, max(SUB_BOTTOM_MIN, parsed)))
+
+
+def normalize_sub_position(value):
+    """Coerce a stored subtitle-position setting to a value the burner accepts."""
+    text = str(value or "").strip().lower()
+    return text if text in SUB_POSITIONS else SUB_POSITION_DEFAULT
 
 
 def format_preview_time(seconds):
@@ -1186,8 +1198,9 @@ def subtitle_preview_plan(width, height, options):
     """Return the subtitle lines and background box for a width x height frame.
 
     Mirrors generate_ass(): sizes are scaled from the 1080p design height, the
-    block is bottom-anchored above a 3.5% margin, and the box is sized from the
-    burner's own visual-length estimate rather than from Tk font metrics.
+    block is anchored to the edge named by sub_position with sub_bottom as the
+    offset from that edge, and the box is sized from the burner's own
+    visual-length estimate rather than from Tk font metrics.
     Returns None when the burner module cannot be imported.
     """
     module = ass_module()
@@ -1231,11 +1244,19 @@ def subtitle_preview_plan(width, height, options):
     except (TypeError, ValueError):
         sub_bottom = 3.5
     sub_bottom = min(25.0, max(0.0, sub_bottom))
-    baseline_y = height - int(height * sub_bottom / 100.0)
+    position = normalize_sub_position(options.get("sub_position"))
+    edge_offset = int(height * sub_bottom / 100.0)
+    block_h = sum(bands)
+    if position == "top":
+        block_top = edge_offset
+    elif position == "middle":
+        block_top = int((height - block_h) / 2.0)
+    else:
+        block_top = height - edge_offset - block_h
     types = {key: module.subtitle_type_flags(options.get(f"{key}_type")) for key in ("cn", "en")}
 
     lines = []
-    top = baseline_y - sum(bands)
+    top = block_top
     for key, (text, size, font, color), band in zip(order, tracks, bands):
         flags = types[key]
         lines.append({
@@ -1259,11 +1280,21 @@ def subtitle_preview_plan(width, height, options):
     if options.get("bg_box", True):
         box_width = min(widest + sizes["cn"] * 1.0, width * 0.98)
         box_height = sum(bands) + sizes["cn"] * 0.4
+        if position == "top":
+            box_top = block_top - sizes["cn"] * 0.30
+            box_bottom = box_top + box_height
+        elif position == "middle":
+            box_top = block_top - sizes["cn"] * 0.20
+            box_bottom = box_top + box_height
+        else:
+            baseline_y = block_top + sum(bands)
+            box_top = baseline_y - box_height
+            box_bottom = baseline_y + sizes["cn"] * 0.30
         box = (
             int(width / 2 - box_width / 2),
-            int(baseline_y - box_height),
+            int(box_top),
             int(width / 2 + box_width / 2),
-            int(baseline_y + sizes["cn"] * 0.30),
+            int(box_bottom),
         )
 
     try:
@@ -1271,8 +1302,9 @@ def subtitle_preview_plan(width, height, options):
     except (TypeError, ValueError):
         opacity = 81.0
 
-    # Glossary note band, mirroring _write_note_events(): top-anchored below
-    # the platform chrome, single lane, boxed only when the box is enabled.
+    # Glossary note band, mirroring _write_note_events(): anchored below the
+    # platform chrome, or above the bottom edge when the subtitles sit at the
+    # top. Single lane, boxed only when the box is enabled.
     note = None
     note_box = None
     if options.get("note_on"):
@@ -1297,7 +1329,11 @@ def subtitle_preview_plan(width, height, options):
             "size": note_size,
             "color": ass_color_to_rgb(options.get("note_color") or "White"),
             "outline_color": ass_color_to_rgb(options.get("note_outline_color") or "Black"),
-            "center_y": height * note_top / 100.0 + band / 2.0,
+            "center_y": (
+                height * note_top / 100.0 + band / 2.0
+                if position != "top"
+                else height - height * note_top / 100.0 - band / 2.0
+            ),
             "bold": bool(note_flags["bold"]),
             "italic": bool(note_flags["italic"]),
             "outline": int(note_flags["outline"]),
@@ -1753,7 +1789,14 @@ class AutoSubGUI:
             "cn_color": "Gold", "en_color": "White",
             "bg_box": True,
             "bg_opacity": 81,
+            "sub_position": "bottom",
+            "char_pop_mode": "off",
+            "char_pop_fade": 120,
             "sync_gdrive": "18iAFFSuHQmZlxVN0dri1Gbje9SmpS96f", "gdrive_enabled": True,
+            "force_upload": False,
+            "force_bili": False,
+            "force_wechat": False,
+            "force_xhs": False,
             "transcription_enabled": True,
             "translation_enabled": True,
             "burn_enabled": True,
@@ -2225,8 +2268,21 @@ class AutoSubGUI:
         self._style_track_row(f3, 4, "日文字幕", "jp", jp_choices, jp_map, color_choices, color_map, font_width, color_width)
         self._style_track_row(f3, 5, "注释", "note", note_choices, note_map, color_choices, color_map, font_width, color_width)
 
+        # Which edge the subtitle block anchors to. The 垂直位置 sliders below
+        # measure from that edge, and glossary notes take the opposite one.
+        ctk.CTkLabel(
+            f3, text="字幕位置", text_color="#1D1D1F",
+            font=(self.ui_font[0], self.ui_font[1], "bold"),
+        ).grid(row=6, column=0, sticky="e", pady=STYLE_ROW_PADY)
+        pos_map = self._choice_map("sub_position", list(SUB_POSITIONS))
+        self._stored_choice_var("sub_position_var", list(pos_map), pos_map)
+        self._combo(
+            f3, variable=self.sub_position_var, values=list(pos_map),
+            state="readonly", width=self._combo_width(list(pos_map)), justify="center",
+        ).grid(row=6, column=1, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
+
         box_header = ctk.CTkFrame(f3, fg_color="transparent")
-        box_header.grid(row=6, column=1, columnspan=5, sticky="w", padx=(LABEL_GAP, 0), pady=(8, 2))
+        box_header.grid(row=7, column=1, columnspan=5, sticky="w", padx=(LABEL_GAP, 0), pady=(8, 2))
         for col, width in enumerate(BOX_GROUP_WIDTHS):
             box_header.grid_columnconfigure(col, minsize=width)
         for col, text in enumerate(("启用", "不透明度", "背景颜色", "边框颜色", "垂直位置")):
@@ -2236,20 +2292,50 @@ class AutoSubGUI:
             ).grid(row=0, column=col, sticky="w", padx=0)
         self.bg_box_var = tk.BooleanVar(value=bool(self.settings.get("bg_box", True)))
         self._style_box_row(
-            f3, 7, "字幕背景框", self.bg_box_var, "bg_opacity", 81, "bg_color", box_map,
+            f3, 8, "字幕背景框", self.bg_box_var, "bg_opacity", 81, "bg_color", box_map,
             border_key="sub_border_color", border_choices=box_choices, border_map=box_full_map,
-            margin_key="sub_bottom", margin_suffix="（距底）",
+            margin_key="sub_bottom", margin_suffix="（距边缘）",
             margin_range=(SUB_BOTTOM_MIN, SUB_BOTTOM_MAX),
             margin_clamp=_clamp_sub_bottom, margin_default=SUB_BOTTOM_DEFAULT,
         )
         self.note_box_var = tk.BooleanVar(value=bool(self.settings.get("note_box", False)))
         self._style_box_row(
-            f3, 8, "注释背景框", self.note_box_var, "note_box_opacity", 62, "note_box_color", box_map,
+            f3, 9, "注释背景框", self.note_box_var, "note_box_opacity", 62, "note_box_color", box_map,
             border_key="note_border_color", border_choices=box_choices, border_map=box_full_map,
-            margin_key="note_top", margin_suffix="（距顶）",
+            margin_key="note_top", margin_suffix="（距边缘）",
             margin_range=(NOTE_TOP_MIN, NOTE_TOP_MAX),
             margin_clamp=_clamp_note_top, margin_default=NOTE_TOP_DEFAULT,
         )
+        self._init_sub_offsets()
+        self._bind_sub_position_offsets()
+
+        # Per-character reveal: a three-way choice plus the pop duration. The
+        # cadence itself follows the cue length, so there is no interval knob.
+        # "关闭" keeps generated ASS identical to before.
+        if "char_pop_mode" not in self.settings and self.settings.get("char_pop"):
+            self.settings["char_pop_mode"] = "bounce"
+        ctk.CTkLabel(
+            f3, text="逐字特效", text_color="#1D1D1F",
+            font=(self.ui_font[0], self.ui_font[1], "bold"),
+        ).grid(row=10, column=0, sticky="e", pady=STYLE_ROW_PADY)
+        pop_wrap = ctk.CTkFrame(f3, fg_color="transparent")
+        pop_wrap.grid(row=10, column=1, columnspan=5, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
+        pop_mode_map = self._choice_map("char_pop_mode", ["off", "bounce", "fade"])
+        self._stored_choice_var("char_pop_mode_var", list(pop_mode_map), pop_mode_map)
+        self._combo(
+            pop_wrap, variable=self.char_pop_mode_var, values=list(pop_mode_map),
+            state="readonly", width=self._combo_width(list(pop_mode_map)), justify="center",
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            pop_wrap, text="弹出", text_color="#86868B",
+            font=(self.ui_font[0], self.ui_font[1] - 1),
+        ).grid(row=0, column=1, sticky="w", padx=(12, 4))
+        self.char_pop_fade_var = tk.StringVar(value=str(self.settings.get("char_pop_fade", 120)))
+        self._entry(pop_wrap, textvariable=self.char_pop_fade_var, width=52).grid(row=0, column=2, sticky="w")
+        ctk.CTkLabel(
+            pop_wrap, text="ms", text_color="#86868B",
+            font=(self.ui_font[0], self.ui_font[1] - 1),
+        ).grid(row=0, column=3, sticky="w", padx=(4, 0))
 
         self.create_style_row(
             f3, "布局模式", "layout_var", list(self._choice_map("layout", ["bilingual", "cn", "en"])),
@@ -2260,7 +2346,7 @@ class AutoSubGUI:
 
         # Live preview of the burned subtitle, redrawn whenever a style changes.
         preview_frame = ctk.CTkFrame(f3, fg_color="transparent")
-        preview_frame.grid(row=0, column=6, rowspan=9, sticky="ne", padx=(PREVIEW_GAP, 0), pady=STYLE_ROW_PADY)
+        preview_frame.grid(row=0, column=6, rowspan=11, sticky="ne", padx=(PREVIEW_GAP, 0), pady=STYLE_ROW_PADY)
         self.preview_backdrop_var = tk.StringVar(
             value=str(self.settings.get("preview_backdrop", "dark"))
         )
@@ -2439,11 +2525,33 @@ class AutoSubGUI:
         self._text_entry(f4_7, self.xhs_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
 
 
+        # Re-upload even when a platform marker says this project already went
+        # out. Off by default so a rerun never duplicates a published video.
+        force_wrap = ctk.CTkFrame(tab2_wrap, fg_color="transparent")
+        force_wrap.grid(row=2, column=0, sticky="w", pady=(0, 14))
+        self.force_upload_var = tk.BooleanVar(
+            value=bool(self.settings.get("force_upload", False))
+        )
+        self._checkbox(
+            force_wrap, "强制重传全部平台", self.force_upload_var,
+        ).pack(side="left")
+        # Per-platform switches: the master or a platform's own switch each
+        # ignore that platform's "already went out" marker.
+        self.force_bili_var = tk.BooleanVar(value=bool(self.settings.get("force_bili", False)))
+        self.force_wechat_var = tk.BooleanVar(value=bool(self.settings.get("force_wechat", False)))
+        self.force_xhs_var = tk.BooleanVar(value=bool(self.settings.get("force_xhs", False)))
+        for text, var in (
+            ("Bilibili", self.force_bili_var),
+            ("微信视频号", self.force_wechat_var),
+            ("小红书", self.force_xhs_var),
+        ):
+            self._checkbox(force_wrap, text, var).pack(side="left", padx=(18, 0))
+
         # 4. Cloud Sync (Parent: tab2)
         # Shares the fixed-width column so its edges line up with the style
         # card and the upload panel row above it.
         f4 = self._section_frame(tab2_wrap, "Google Drive")
-        f4.master.grid(row=2, column=0, sticky="new", pady=(0, 36))
+        f4.master.grid(row=3, column=0, sticky="new", pady=(0, 36))
         self.gdrive_section = f4.master
         # Trailing spacer: keeps the last card's bottom border inside the
         # scrollable viewport instead of clipped at its edge.
@@ -3168,14 +3276,66 @@ class AutoSubGUI:
         _recompute_type()
         setattr(self, prefix + "_recompute_type", _recompute_type)
 
+    def _sub_offset_key(self, position=None):
+        """Which stored offset applies: the top anchor keeps its own value."""
+        pos = position or normalize_sub_position(self._choice_value("sub_position_var"))
+        return "top" if pos == "top" else "edge"
+
+    def _init_sub_offsets(self):
+        """Seed the offset slider with the value stored for the active anchor."""
+        self._sub_offsets = {
+            "edge": _clamp_sub_bottom(self.settings.get("sub_bottom", SUB_BOTTOM_DEFAULT)),
+            "top": _clamp_sub_bottom(self.settings.get("sub_top", SUB_TOP_DEFAULT)),
+        }
+        self._sub_offset_active_key = self._sub_offset_key()
+        self.sub_bottom_var.set(self._sub_offsets[self._sub_offset_active_key])
+
+    def _bind_sub_position_offsets(self):
+        """Swap the slider's value when the anchor changes, keeping both."""
+        def _swap(*_args):
+            key = self._sub_offset_key()
+            if key == self._sub_offset_active_key:
+                return
+            self._sub_offsets[self._sub_offset_active_key] = _clamp_sub_bottom(
+                self.sub_bottom_var.get()
+            )
+            self.sub_bottom_var.set(self._sub_offsets[key])
+            self._sub_offset_active_key = key
+
+        self.sub_position_var.trace_add("write", _swap)
+
+    def _sub_offset_settings(self):
+        """Persisted offsets for both anchors, including the slider's value."""
+        self._sub_offsets[self._sub_offset_active_key] = _clamp_sub_bottom(
+            self.sub_bottom_var.get()
+        )
+        return {
+            "sub_bottom": float(f"{self._sub_offsets['edge']:g}"),
+            "sub_top": float(f"{self._sub_offsets['top']:g}"),
+        }
+
+    def _force_upload_value(self):
+        """True for every platform, a set of platform keys, or False."""
+        if self.force_upload_var.get():
+            return True
+        targets = set()
+        if self.force_bili_var.get():
+            targets.add("bilibili")
+        if self.force_wechat_var.get():
+            targets.add("wechat")
+        if self.force_xhs_var.get():
+            targets.add("xiaohongshu")
+        return targets
+
     def _style_box_row(self, frame, row, label, box_var, opacity_key, opacity_default,
                        color_key, box_map, margin_key=None, margin_suffix="",
                        margin_range=(0, 100), margin_clamp=None, margin_default=0.0,
                        border_key=None, border_choices=None, border_map=None):
         """One row for a background box: a bare checkbox followed closely by
         opacity, colour and the vertical offset of the band it belongs to.
-        The controls stay visible (showing their defaults) but are only
-        editable while the checkbox is ticked."""
+        The box controls stay visible (showing their defaults) but are only
+        editable while the checkbox is ticked. The vertical offset positions the
+        text itself, so it stays editable with or without a box."""
         ctk.CTkLabel(frame, text=label, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).grid(row=row, column=0, sticky="e", pady=STYLE_ROW_PADY)
         strip = ctk.CTkFrame(frame, fg_color="transparent")
         strip.grid(row=row, column=1, columnspan=5, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
@@ -3224,7 +3384,6 @@ class AutoSubGUI:
             margin_wrap.grid(row=0, column=4, sticky="w")
             setattr(self, margin_key + "_slider", margin_wrap.slider)
             setattr(self, margin_key + "_value", margin_wrap.value)
-            editable.append(margin_wrap.slider)
 
         def _sync_enabled(*_args):
             state = "normal" if box_var.get() else "disabled"
@@ -3304,6 +3463,7 @@ class AutoSubGUI:
             "cn_type": self._choice_value("cn_type_var"),
             "en_type": self._choice_value("en_type_var"),
             "sub_bottom": self.sub_bottom_var.get(),
+            "sub_position": self._choice_value("sub_position_var"),
             "cn_outline_color": self._choice_value("cn_outline_color_var"),
             "en_outline_color": self._choice_value("en_outline_color_var"),
             "note_on": True,
@@ -3361,7 +3521,7 @@ class AutoSubGUI:
         for name in ("layout_var", "main_lang_var", "cn_font_var", "cn_size_var",
                      "cn_color_var", "en_font_var", "en_size_var", "en_color_var",
                      "bg_box_var", "bg_opacity_var", "bg_color_var",
-                     "cn_type_var", "en_type_var", "sub_bottom_var",
+                     "cn_type_var", "en_type_var", "sub_bottom_var", "sub_position_var",
                      "cn_outline_color_var", "en_outline_color_var",
                      "note_font_var", "note_size_var", "note_type_var",
                      "note_color_var", "note_outline_color_var",
@@ -3612,7 +3772,30 @@ class AutoSubGUI:
         self._refresh_style_preview()
 
     def _pipeline_stage_flags(self):
-        """Return CLI flags for stages disabled in the GUI."""
+        """Return CLI flags for stages disabled in the GUI.
+
+        With every production stage unticked and 上传 still on, the run is an
+        upload-only retry. Emit --upload-only so autosub.py jumps straight to
+        the existing hardsub video; the per-stage --skip-* flags alone still
+        walk the downloader and every preflight check before the GUI reaches
+        its own upload phase.
+        """
+        cutting_on = any(
+            bool(getattr(self, name, None) and getattr(self, name).get())
+            for name in ("remove_ads_var", "remove_sensitive_var")
+        )
+        production_on = (
+            self.transcription_enabled_var.get()
+            or self.translation_enabled_var.get()
+            or self.burn_enabled_var.get()
+            or cutting_on
+        )
+        upload_on = bool(
+            getattr(self, "upload_enabled_var", None)
+            and self.upload_enabled_var.get()
+        )
+        if not production_on and upload_on:
+            return ["--upload-only"]
         flags = []
         if not self.transcription_enabled_var.get():
             flags.append("--skip-transcription")
@@ -5531,6 +5714,7 @@ class AutoSubGUI:
             "--en-type", self._choice_value("en_type_var"),
             "--note-type", self._choice_value("note_type_var"),
             "--sub-bottom", f"{_clamp_sub_bottom(self.sub_bottom_var.get()):g}",
+            "--sub-position", normalize_sub_position(self._choice_value("sub_position_var")),
         ])
         note_font = self._font_family("note_font_var")
         if note_font:
@@ -5539,6 +5723,11 @@ class AutoSubGUI:
         if note_size:
             cmd.extend(["--note-size", note_size])
         cmd.extend([
+            # The fill colours were the only style pair never forwarded, so the
+            # burner always fell back to defaults.json (Gold / White) no matter
+            # what the matrix dropdowns showed. batch_pro passes both.
+            "--cn-color", self._choice_value("cn_color_var"),
+            "--en-color", self._choice_value("en_color_var"),
             "--cn-outline-color", self._choice_value("cn_outline_color_var"),
             "--en-outline-color", self._choice_value("en_outline_color_var"),
             "--note-color", self._choice_value("note_color_var"),
@@ -5548,11 +5737,24 @@ class AutoSubGUI:
             "--sub-border-color", self._choice_value("sub_border_color_var"),
             "--note-border-color", self._choice_value("note_border_color_var"),
         ])
+        pop_mode = self._choice_value("char_pop_mode_var")
+        if pop_mode not in ("off", "bounce", "fade"):
+            pop_mode = "off"
+        if pop_mode != "off":
+            cmd.extend([
+                "--char-pop-mode", pop_mode,
+                "--char-pop-fade", str(max(1, self._pop_ms(self.char_pop_fade_var, 120))),
+            ])
         c_val = self._choice_value("cookies_var").strip()
         if c_val == "local":
             c_val = self.cookies_path_var.get().strip()
         if c_val:
             cmd.extend(["--cookies", c_val])
+        force = self._force_upload_value()
+        if force is True:
+            cmd.append("--force-upload")
+        elif force:
+            cmd.extend(["--force-upload", *sorted(force)])
         if self.output_dir_var.get(): cmd.extend(["--output-dir", self.output_dir_var.get()])
         cmd.extend(self._download_time_args())
         # GDrive sync runs in parallel with Bilibili upload after the pipeline
@@ -5824,14 +6026,22 @@ class AutoSubGUI:
                     upload_threads.append(thread)
                     thread.start()
 
-                bili_pending = upload_enabled and self.bili_enabled_var.get() and not (
-                    sync_dir and os.path.exists(os.path.join(sync_dir, ".bili_uploaded"))
+                force_upload = self._force_upload_value()
+
+                def _forced(key):
+                    return force_upload is True or key in force_upload
+
+                bili_pending = upload_enabled and self.bili_enabled_var.get() and (
+                    _forced("bilibili")
+                    or not (sync_dir and os.path.exists(os.path.join(sync_dir, ".bili_uploaded")))
                 )
-                wechat_pending = upload_enabled and self.wechat_enabled_var.get() and not (
-                    sync_dir and os.path.exists(os.path.join(sync_dir, ".wechat_uploaded"))
+                wechat_pending = upload_enabled and self.wechat_enabled_var.get() and (
+                    _forced("wechat")
+                    or not (sync_dir and os.path.exists(os.path.join(sync_dir, ".wechat_uploaded")))
                 )
-                xhs_pending = upload_enabled and self.xhs_enabled_var.get() and not (
-                    sync_dir and os.path.exists(os.path.join(sync_dir, ".xhs_uploaded"))
+                xhs_pending = upload_enabled and self.xhs_enabled_var.get() and (
+                    _forced("xiaohongshu")
+                    or not (sync_dir and os.path.exists(os.path.join(sync_dir, ".xhs_uploaded")))
                 )
                 if not ad_removal_ok:
                     bili_pending = False
@@ -5930,7 +6140,7 @@ class AutoSubGUI:
                 # 2) Bilibili upload (cmd built by the canonical autosub.build_bili_cmd,
                 #    shared with the CLI and batch engine)
                 if upload_enabled and self.bili_enabled_var.get():
-                    if sync_dir and os.path.exists(os.path.join(sync_dir, ".bili_uploaded")):
+                    if not _forced("bilibili") and sync_dir and os.path.exists(os.path.join(sync_dir, ".bili_uploaded")):
                         _persist("📱 [Bilibili] 已上传过 (跳过)")
                     elif not bili_pending:
                         pass
@@ -5991,7 +6201,7 @@ class AutoSubGUI:
                         metadata_failures.append("💬 [WeChat]")
                 # 3) WeChat Channels upload (default: draft; public requires explicit checkbox)
                 if upload_enabled and self.wechat_enabled_var.get():
-                    if sync_dir and os.path.exists(os.path.join(sync_dir, ".wechat_uploaded")):
+                    if not _forced("wechat") and sync_dir and os.path.exists(os.path.join(sync_dir, ".wechat_uploaded")):
                         _persist("💬 [WeChat] 已上传过 (跳过)")
                     elif not wechat_pending:
                         pass
@@ -6012,6 +6222,7 @@ class AutoSubGUI:
                                 llm_model=self.llm_model_var.get(),
                                 llm_provider=self.vendor_map.get(self.vendor_var.get(), ""),
                                 require_complete_metadata=True,
+                                replace_existing=_forced("wechat"),
                             )
                             if wechat_cmd:
                                 _persist(f"💬 找到上传视频: {os.path.basename(wechat_cmd[2])}")
@@ -6026,7 +6237,7 @@ class AutoSubGUI:
                                 _persist("⚠️ 未找到生成的 hardsub 视频文件，跳过微信视频号上传。")
                 # 4) Xiaohongshu upload (default: draft; public needs the checkbox)
                 if upload_enabled and self.xhs_enabled_var.get():
-                    if sync_dir and os.path.exists(os.path.join(sync_dir, ".xhs_uploaded")):
+                    if not _forced("xiaohongshu") and sync_dir and os.path.exists(os.path.join(sync_dir, ".xhs_uploaded")):
                         _persist("📕 [XHS] 已上传过 (跳过)")
                     elif not xhs_pending:
                         pass
@@ -6573,6 +6784,13 @@ class AutoSubGUI:
             self._prune_finished_processes()
             self.root.after(0, lambda: self._set_run_state("idle"))
 
+    def _pop_ms(self, var, default):
+        """Parse a pop-in timing entry; fall back to the default on garbage."""
+        try:
+            return max(0, int(float(str(var.get()).strip())))
+        except (TypeError, ValueError):
+            return default
+
     def save_settings(self, silent=False):
         data = {
             "input": self.input_var.get(),
@@ -6632,6 +6850,8 @@ class AutoSubGUI:
             "bg_box": self.bg_box_var.get(),
             "bg_opacity": int(round(self.bg_opacity_var.get())),
             "bg_color": self._choice_value("bg_color_var"),
+            "char_pop_mode": self._choice_value("char_pop_mode_var"),
+            "char_pop_fade": self._pop_ms(self.char_pop_fade_var, 120),
             "preview_backdrop": self.preview_backdrop_var.get(),
             "api_key": self.api_key_var.get(),
             "multilang": self.multilang_var.get(),
@@ -6648,7 +6868,8 @@ class AutoSubGUI:
             "note_size": self.note_size_var.get().strip(),
             "cn_type": self._choice_value("cn_type_var"),
             "en_type": self._choice_value("en_type_var"),
-            "sub_bottom": float(f"{_clamp_sub_bottom(self.sub_bottom_var.get()):g}"),
+            **self._sub_offset_settings(),
+            "sub_position": normalize_sub_position(self._choice_value("sub_position_var")),
             "note_box_opacity": int(round(self.note_box_opacity_var.get())),
             "cookies": self._choice_value("cookies_var"),
             "cookies_path": self.cookies_path_var.get(),
@@ -6661,6 +6882,10 @@ class AutoSubGUI:
             "jp_color": self._choice_value("jp_color_var"),
             "jp_outline_color": self._choice_value("jp_outline_color_var"),
             "sync_gdrive": self.sync_gdrive_var.get(),
+            "force_upload": bool(self.force_upload_var.get()),
+            "force_bili": bool(self.force_bili_var.get()),
+            "force_wechat": bool(self.force_wechat_var.get()),
+            "force_xhs": bool(self.force_xhs_var.get()),
             "gdrive_enabled": self.gdrive_enabled_var.get(),
             "transcription_enabled": self.transcription_enabled_var.get(),
             "translation_enabled": self.translation_enabled_var.get(),

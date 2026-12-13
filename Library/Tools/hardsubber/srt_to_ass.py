@@ -5,6 +5,7 @@ import re
 import os
 import json
 import argparse
+import subprocess
 
 def srt_timestamp_to_ass(timestamp):
     try:
@@ -278,6 +279,17 @@ SUBTITLE_TYPE_PARTS = ("normal", "italic", "bold", "outline")
 DEFAULT_SUBTITLE_TYPE = "bold"
 DEFAULT_NOTE_TYPE = "italic+outline"
 
+# Where the subtitle block sits in the frame. Glossary notes take the opposite
+# edge so the two bands never collide; a centred block leaves the top free,
+# which is where notes have always sat.
+SUB_POSITIONS = ("bottom", "top", "middle")
+DEFAULT_SUB_POSITION = "bottom"
+# ASS \an anchors: bottom-centre, top-centre, middle-centre.
+SUB_POSITION_ALIGN = {"bottom": 2, "top": 8, "middle": 5}
+# Default offset from the anchored edge, percent of frame height. The top
+# anchor keeps clear of phone status bars, notches and player chrome.
+SUB_EDGE_DEFAULTS = {"bottom": 3.5, "top": 10.0, "middle": 3.5}
+
 
 def normalize_subtitle_type(value, default=DEFAULT_SUBTITLE_TYPE):
     raw = [p.strip().lower() for p in str(value or "").split("+")]
@@ -328,14 +340,20 @@ class TkinterConfig:
         self.ja_type = None
         self.ja_color = None
         self.ja_outline_color = None
+        # Per-character pop-in. Off by default so existing projects keep
+        # producing byte-identical ASS.
+        self.char_pop = False
+        self.char_pop_fade = 120  # ms one character's pop/fade animation takes
+        self.char_pop_mode = "bounce"  # "bounce" overshoots, "fade" only reveals
 
         # On-screen glossary notes, drawn as a band near the top of the frame.
         self.annotations = []      # [{'start','end','text'}] in seconds
         self.note_font = None      # None -> reuse cn_font
         self.note_size = None      # None -> derived from the CN subtitle size
         self.note_color = "&H00FFFFFF"
-        # Percent of frame height. Kept off the very top edge so platform
-        # chrome (player nav, badges, live counters) never sits on the notes.
+        # Percent of frame height, measured from whichever edge the note band
+        # is anchored to. Kept off the edge itself so platform chrome (player
+        # nav, badges, live counters) never sits on the notes.
         self.note_top = 12
         # Default note look: plain white italic text with a black outline and
         # no background box, so the band reads as a caption rather than a
@@ -352,8 +370,10 @@ class TkinterConfig:
         self.cn_type = DEFAULT_SUBTITLE_TYPE
         self.en_type = DEFAULT_SUBTITLE_TYPE
         self.note_type = DEFAULT_NOTE_TYPE
-        # Subtitle block offset from the bottom edge, percent of height.
+        # Subtitle block offset from the edge it is anchored to, percent of
+        # height. Which edge that is follows sub_position.
         self.sub_bottom = 3.5
+        self.sub_position = DEFAULT_SUB_POSITION
         # Per-track stroke colours (ASS &HBBGGRR).
         self.cn_outline_color = "&H00000000"
         self.en_outline_color = "&H00000000"
@@ -594,10 +614,16 @@ def _rect_path(x_l, y_t, x_r, y_b):
     return f"m {x_l} {y_t} l {x_r} {y_t} l {x_r} {y_b} l {x_l} {y_b}"
 
 
-def _drawing_code(hex_color, alpha, path):
+def _drawing_code(hex_color, alpha, path, fade_ms=0):
+    alpha_tag = f"\\alpha&H{alpha:02X}&"
+    if fade_ms:
+        # Start fully transparent and fade in with the first revealed
+        # character, so a per-character reveal never paints an empty box on
+        # the opening frame.
+        alpha_tag = f"\\alpha&HFF&\\t(0,{int(fade_ms)},{alpha_tag})"
     return (
         f"{{\\an7\\pos(0,0)\\p1\\c&H{hex_color}&\\3c&H{hex_color}&"
-        f"\\alpha&H{alpha:02X}&}}{path} {{\\p0}}"
+        f"{alpha_tag}}}{path} {{\\p0}}"
     )
 
 
@@ -630,6 +656,215 @@ def _box_drawings(x_l, y_t, x_r, y_b, fill_hex, border_hex="", border_w=0):
     ]
 
 
+def _char_pop_content(text, duration_ms, fade_ms):
+    """Wrap every visible glyph in a sequential alpha reveal (fade mode).
+
+    The bounce mode does not use this: scaling glyphs inside a shared line
+    would reflow it, so bounce emits separately positioned events instead.
+    Override blocks and hard line breaks are copied through untouched and
+    consume no timing slot.
+    """
+    # Split into (chunk, is_glyph) pairs: override blocks and hard breaks are
+    # inert, everything else that is not whitespace consumes a timing slot.
+    chunks = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "{":
+            end = text.find("}", i)
+            if end < 0:
+                chunks.append((text[i:], False))
+                break
+            chunks.append((text[i:end + 1], False))
+            i = end + 1
+            continue
+        if ch == "\\" and text[i:i + 2] in ("\\N", "\\n"):
+            chunks.append((text[i:i + 2], False))
+            i += 2
+            continue
+        chunks.append((ch, not ch.isspace()))
+        i += 1
+
+    total = sum(1 for _, is_glyph in chunks if is_glyph)
+    if total == 0:
+        return text
+
+    # The reveal is paced by the cue itself: one slot per glyph, so the last
+    # glyph finishes exactly as the line ends, the way spoken captions read.
+    step_ms = max(1.0, float(duration_ms) / total)
+    pop_ms = max(1.0, min(float(fade_ms), step_ms))
+
+    out = []
+    index = 0
+    for chunk, is_glyph in chunks:
+        if not is_glyph:
+            out.append(chunk)
+            continue
+        start = int(round(index * step_ms))
+        index += 1
+        out.append(
+            f"{{\\alpha&HFF&"
+            f"\\t({start},{int(round(start + pop_ms))},\\alpha&H00&)}}{chunk}"
+        )
+    return "".join(out)
+
+
+_POP_FONT_CACHE = {}
+_POP_CJK_RE = re.compile(r"[㐀-䶿一-鿿　-〿＀-￯぀-ヿ]")
+
+
+def _pop_font(family, size):
+    """PIL face for a family name, cached; None when fontconfig/PIL is absent."""
+    key = (family, int(size))
+    if key in _POP_FONT_CACHE:
+        return _POP_FONT_CACHE[key]
+    font = None
+    try:
+        from PIL import ImageFont
+        probe = subprocess.run(
+            ["fc-match", "-f", "%{file}", family],
+            capture_output=True, text=True, timeout=5,
+        )
+        path = (probe.stdout or "").strip()
+        if path:
+            font = ImageFont.truetype(path, size=int(size))
+    except Exception:
+        font = None
+    _POP_FONT_CACHE[key] = font
+    return font
+
+
+def _pop_width(text, family, size):
+    """Pixel width of a pop unit: measured when possible, estimated otherwise."""
+    font = _pop_font(family, size)
+    if font is not None:
+        try:
+            return float(font.getlength(text))
+        except Exception:
+            pass
+    return float(get_visual_length(text)) * float(size)
+
+
+def _pop_units(line):
+    """Split a tagged line into pop units.
+
+    Each CJK glyph pops on its own; a maximal Latin run pops as one word so its
+    internal spacing stays exactly as libass lays it out. Override blocks are
+    folded into the prefix of the units that follow them, spaces carry width
+    but are never drawn.
+    """
+    units = []
+    prefix = ""
+    family = None
+    size = None
+    buf = ""
+
+    def flush():
+        nonlocal buf
+        if buf:
+            units.append({"text": buf, "prefix": prefix,
+                          "family": family, "size": size, "kind": "latin"})
+            buf = ""
+
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "{":
+            end = line.find("}", i)
+            if end < 0:
+                break
+            block = line[i:end + 1]
+            flush()
+            prefix += block
+            m = re.search(r"\\fn([^\\}]+)", block)
+            if m:
+                family = m.group(1)
+            m = re.search(r"\\fs(\d+)", block)
+            if m:
+                size = int(m.group(1))
+            i = end + 1
+            continue
+        if line[i:i + 2] in ("\\N", "\\n"):
+            flush()
+            i += 2
+            continue
+        if ch.isspace():
+            flush()
+            units.append({"text": ch, "prefix": prefix,
+                          "family": family, "size": size, "kind": "space"})
+            i += 1
+            continue
+        if _POP_CJK_RE.match(ch):
+            flush()
+            units.append({"text": ch, "prefix": prefix,
+                          "family": family, "size": size, "kind": "cjk"})
+            i += 1
+            continue
+        buf += ch
+        i += 1
+    flush()
+    return units
+
+
+def _write_pop_dialogues(f, p, lines, config, text_style, block_top):
+    """Emit one absolutely positioned Dialogue per pop unit.
+
+    Scaling a glyph inside a shared line changes its advance width and drags
+    every neighbour along, which is what made the old effect read as the whole
+    line shimmering. Anchoring each unit at its own centre with \\an5\\pos keeps
+    the pop local: nothing else on the line moves, and the glyph stays put
+    after it lands.
+    """
+    duration = (_ass_to_seconds(p['e']) - _ass_to_seconds(p['s'])) * 1000.0
+    units_per_line = [_pop_units(text) for text, _fs, _cw in lines]
+    total = sum(
+        1 for units in units_per_line for u in units if u["kind"] != "space"
+    )
+    if total == 0:
+        return False
+
+    # Speech-paced: one slot per unit so the last pop lands as the cue ends.
+    step = max(1.0, duration / total)
+    pop = max(1.0, min(float(config.char_pop_fade), step))
+    settle = max(0.0, min(round(pop * 0.6), step - pop))
+
+    base_family = config.cn_font if text_style == "TextCN" else config.en_font
+    index = 0
+    cum_y = 0.0
+    for (text, fs, _cw), units in zip(lines, units_per_line):
+        line_h = int(fs * 1.35)
+        cy = block_top + cum_y + line_h / 2.0
+        cum_y += line_h
+        space_w = _pop_width(" ", base_family, fs)
+        widths = []
+        for u in units:
+            if u["kind"] == "space":
+                widths.append(space_w)
+            else:
+                widths.append(_pop_width(u["text"], u["family"] or base_family,
+                                         u["size"] or fs))
+        x = config.width / 2.0 - sum(widths) / 2.0
+        for u, w in zip(units, widths):
+            cx = x + w / 2.0
+            x += w
+            if u["kind"] == "space":
+                continue
+            start = int(round(index * step))
+            index += 1
+            peak = int(round(start + pop))
+            end = int(round(peak + settle))
+            f.write(
+                f"Dialogue: 1,{p['s']},{p['e']},{text_style},,0,0,0,,"
+                f"{u['prefix']}"
+                f"{{\\an5\\pos({cx:.0f},{cy:.0f})"
+                f"\\fscx0\\fscy0\\alpha&HFF&"
+                f"\\t({start},{peak},\\fscx115\\fscy115\\alpha&H00&)"
+                f"\\t({peak},{end},\\fscx100\\fscy100)}}"
+                f"{u['text']}\n"
+            )
+    return True
+
+
 def generate_ass(parsed, output_path, config):
     # Determine base font sizes/wraps
     fs_cn, wrap_cn = config.get_metrics('cn')
@@ -650,14 +885,40 @@ def generate_ass(parsed, output_path, config):
     v_margin = int(config.height * max(0.0, min(25.0, config.sub_bottom)) / 100.0)
     h_margin = int(config.width * 0.04)   # approx 4%
 
-    # Glossary note band: near the top of the frame but below the edge, so
-    # platform overlays (player nav, badges) never collide with the notes.
+    sub_position = (
+        config.sub_position
+        if getattr(config, "sub_position", None) in SUB_POSITIONS
+        else DEFAULT_SUB_POSITION
+    )
+    sub_align = SUB_POSITION_ALIGN[sub_position]
+    # \an5 centres the block on the frame, so a MarginV there would push it off
+    # centre. The two edge anchors measure MarginV from their own edge.
+    sub_margin_v = 0 if sub_position == "middle" else v_margin
+    # Notes take the edge opposite the subtitles; a centred block leaves the
+    # top free, which is where the band has always sat.
+    notes_at_top = sub_position != "top"
+    note_align = 7 if notes_at_top else 1
+
+    # Glossary note band: anchored to its edge but kept off it, so platform
+    # overlays (player nav, badges) never collide with the notes.
     note_font = config.note_font or config.cn_font
     try:
         note_size_cfg = int(str(config.note_size).strip())
     except (TypeError, ValueError):
         note_size_cfg = None
-    fs_note = note_size_cfg or max(16, int(fs_cn * 0.52))
+    # A configured note size is a 1080p design value exactly like the subtitle
+    # sizes, so it needs the same resolution scaling or it overflows narrow
+    # (vertical) frames.
+    note_scale = (
+        (config.width / 1080.0) * 1.3
+        if config.width < config.height
+        else config.height / 1080.0
+    )
+    fs_note = (
+        max(12, int(note_size_cfg * note_scale))
+        if note_size_cfg
+        else max(16, int(fs_cn * 0.52))
+    )
     note_top_margin = int(config.height * max(0.0, min(40.0, config.note_top)) / 100.0)
     cn_flags = subtitle_type_flags(config.cn_type)
     en_flags = subtitle_type_flags(config.en_type)
@@ -677,8 +938,8 @@ def generate_ass(parsed, output_path, config):
         italic = -1 if flags["italic"] else 0
         return (
             f"Style: {name},{font},{size},{color},&H000000FF,{outline_color},"
-            f"&H00000000,{bold},{italic},0,0,100,100,0,0,1,{flags['outline']},0,2,"
-            f"{h_margin},{h_margin},{v_margin},1"
+            f"&H00000000,{bold},{italic},0,0,100,100,0,0,1,{flags['outline']},0,{sub_align},"
+            f"{h_margin},{h_margin},{sub_margin_v},1"
         )
 
     text_cn_style = _style_row("TextCN", config.cn_font, fs_cn, config.cn_color, cn_flags, config.cn_outline_color)
@@ -686,7 +947,7 @@ def generate_ass(parsed, output_path, config):
     note_text_style = (
         f"Style: NoteText,{note_font},{fs_note},{config.note_color},&H000000FF,"
         f"{config.note_outline_color},&H00000000,{-1 if note_flags['bold'] else 0},"
-        f"{-1 if note_flags['italic'] else 0},0,0,100,100,0,0,1,{note_flags['outline']},0,7,"
+        f"{-1 if note_flags['italic'] else 0},0,0,100,100,0,0,1,{note_flags['outline']},0,{note_align},"
         f"{h_margin},{h_margin},{note_top_margin},1"
     )
 
@@ -699,10 +960,10 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: BoxBase,{base_font},{base_size},&HFF000000,&H000000FF,&H80202020,&H80202020,-1,0,0,0,100,100,0,0,1,0,0,2,{h_margin},{h_margin},{v_margin},1
+Style: BoxBase,{base_font},{base_size},&HFF000000,&H000000FF,&H80202020,&H80202020,-1,0,0,0,100,100,0,0,1,0,0,{sub_align},{h_margin},{h_margin},{sub_margin_v},1
 {text_cn_style}
 {text_en_style}
-Style: NoteBox,{note_font},{fs_note},&HFF000000,&H000000FF,&H80202020,&H80202020,-1,0,0,0,100,100,0,0,1,0,0,7,{h_margin},{h_margin},{note_top_margin},1
+Style: NoteBox,{note_font},{fs_note},&HFF000000,&H000000FF,&H80202020,&H80202020,-1,0,0,0,100,100,0,0,1,0,0,{note_align},{h_margin},{h_margin},{note_top_margin},1
 {note_text_style}
 
 [Events]
@@ -885,20 +1146,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             # Origin: (0,0) at Top-Left.
 
             screen_center_x = config.width / 2
-            screen_baseline_y = config.height - v_margin
+            descender = fs_cn * 0.30  # buffer for descenders
 
             # Calculate absolute corners
             abs_x_l = int(screen_center_x - (max_w / 2))
             abs_x_r = int(screen_center_x + (max_w / 2))
-            abs_y_t = int(screen_baseline_y - total_h)
-            abs_y_b = int(screen_baseline_y + (fs_cn * 0.30)) # Expanded buffer for descenders
+            if sub_position == "top":
+                # \an8 puts the block's top edge at v_margin, so the box hangs
+                # below it and keeps the descender buffer above the ascenders.
+                abs_y_t = int(v_margin - descender)
+                abs_y_b = int(v_margin + total_h)
+            elif sub_position == "middle":
+                mid_y = config.height / 2.0
+                abs_y_t = int(mid_y - total_h / 2.0 - descender / 2.0)
+                abs_y_b = int(mid_y + total_h / 2.0 + descender / 2.0)
+            else:
+                screen_baseline_y = config.height - v_margin
+                abs_y_t = int(screen_baseline_y - total_h)
+                abs_y_b = int(screen_baseline_y + descender)
 
             # Ensure the top of the bounding box doesn't go off screen
             if abs_y_t < 20:
-                # Push the top down to the margin
                 abs_y_t = 20
-                # Optionally also shift the bottom down to maintain height if we wanted,
-                # but since wrapping is fixed, we just clamp it to stay visible.
 
             # Use \an7\pos(0,0) to set origin to Top-Left of screen.
             bg_alpha = 255 - round(config.bg_opacity * 255 / 100)
@@ -909,19 +1178,46 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     _box_hex(config, config.sub_border_color, ""),
                     _border_width(config.height),
                 ):
-                    drawing_code = _drawing_code(hex_color, bg_alpha, path)
+                    drawing_code = _drawing_code(
+                        hex_color, bg_alpha, path,
+                        fade_ms=config.char_pop_fade if config.char_pop else 0,
+                    )
                     f.write(f"Dialogue: 0,{p['s']},{p['e']},BoxBase,,0,0,0,,{drawing_code}\n")
-            f.write(f"Dialogue: 1,{p['s']},{p['e']},{text_style},,0,0,0,,{final_content}\n")
+            popped = False
+            if config.char_pop and config.char_pop_mode == "bounce":
+                # Anchor the stacked lines the same way the style alignment
+                # anchors the single-line block, or the popped text would sit
+                # a padding step above the box.
+                pop_sum_h = sum(int(fs * 1.35) for _t, fs, _w in lines_to_draw)
+                if sub_position == "top":
+                    pop_top = float(v_margin)
+                elif sub_position == "middle":
+                    pop_top = config.height / 2.0 - pop_sum_h / 2.0
+                else:
+                    pop_top = float(config.height - v_margin - pop_sum_h)
+                popped = _write_pop_dialogues(
+                    f, p, lines_to_draw, config, text_style, pop_top,
+                )
+            if not popped:
+                if config.char_pop:
+                    final_content = _char_pop_content(
+                        final_content,
+                        (_ass_to_seconds(p['e']) - _ass_to_seconds(p['s'])) * 1000.0,
+                        config.char_pop_fade,
+                    )
+                f.write(f"Dialogue: 1,{p['s']},{p['e']},{text_style},,0,0,0,,{final_content}\n")
 
         if config.annotations:
-            _write_note_events(f, config, note_font, fs_note, note_top_margin)
+            _write_note_events(f, config, note_font, fs_note, note_top_margin, notes_at_top)
 
 
-def _write_note_events(f, config, note_font, fs_note, note_top_margin):
-    """Draw glossary notes as boxed lines in a band below the top edge.
+def _write_note_events(f, config, note_font, fs_note, note_margin, anchor_top=True):
+    """Draw glossary notes as boxed lines in a band off one horizontal edge.
 
-    Notes that would overlap in time are pushed into a second lane; if both
-    lanes are busy the note is dropped rather than stacked on the subtitles.
+    The band sits at the top unless the subtitles already occupy it, in which
+    case it flips to the bottom and lanes stack upwards. Notes that would
+    overlap in time are pushed into a second lane; if both lanes are busy the
+    note is dropped rather than stacked on the subtitles.
     """
     line_h = int(fs_note * 1.35)
     pad_h = int(fs_note * 0.7)
@@ -930,6 +1226,11 @@ def _write_note_events(f, config, note_font, fs_note, note_top_margin):
     max_lanes = 2
     band_limit = config.height * 0.42
     wrap_units = max(18, int((config.width * 0.86) / fs_note))
+    # When even the 18-unit floor would overflow the frame, wrap to the width
+    # that actually fits instead of drawing a box wider than the screen.
+    fit_units = int((config.width * 0.94 - pad_h * 2) / fs_note)
+    if fit_units < wrap_units:
+        wrap_units = max(6, fit_units)
     bg_alpha = 255 - round(config.note_box_opacity * 255 / 100)
     box_hex = _box_hex(config, config.note_box_color)
     border_hex = _box_hex(config, config.note_border_color, "")
@@ -964,9 +1265,14 @@ def _write_note_events(f, config, note_font, fs_note, note_top_margin):
             lanes.append(end)
         else:
             lanes[lane] = end
-        y_top = note_top_margin + lane * (box_h + lane_gap)
-        if y_top + box_h > band_limit:
-            continue
+        if anchor_top:
+            y_top = note_margin + lane * (box_h + lane_gap)
+            if y_top + box_h > band_limit:
+                continue
+        else:
+            y_top = config.height - note_margin - box_h - lane * (box_h + lane_gap)
+            if y_top < config.height - band_limit:
+                continue
         x_l = int((config.width - box_w) / 2)
         x_r = x_l + box_w
         y_b = y_top + box_h
@@ -1027,7 +1333,7 @@ if __name__ == "__main__":
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--annotations", help="Glossary overlay: .notes.srt or .annotations.json")
-    parser.add_argument("--note-top", type=int, default=12, help="Glossary band offset from the top edge, percent of height")
+    parser.add_argument("--note-top", type=int, default=12, help="Glossary band offset from its anchored edge, percent of height")
     parser.add_argument("--note-font", help="Font family for glossary notes")
     parser.add_argument("--note-size", type=int, help="Font size for glossary notes")
     parser.add_argument("--note-color", help="Glossary note colour name or ASS &HBBGGRR literal")
@@ -1038,13 +1344,19 @@ if __name__ == "__main__":
     parser.add_argument("--ja-type", help="Japanese run type style, +-joined (normal/italic/bold/outline)")
     parser.add_argument("--ja-color", help="Japanese run text colour")
     parser.add_argument("--ja-outline-color", help="Japanese run stroke colour")
-    parser.add_argument("--sub-bottom", type=float, default=3.5, help="Subtitle block offset from the bottom edge, percent of frame height")
+    parser.add_argument("--sub-bottom", type=float, default=None, help="Subtitle block offset from its anchored edge, percent of frame height; omitted means the position's own default")
+    parser.add_argument("--sub-position", choices=list(SUB_POSITIONS), default=DEFAULT_SUB_POSITION,
+                        help="Where the subtitle block sits; glossary notes take the opposite edge")
     parser.add_argument("--cn-outline-color", help="Stroke colour for the Chinese track")
     parser.add_argument("--en-outline-color", help="Stroke colour for the foreign track")
     parser.add_argument("--note-outline-color", help="Stroke colour for glossary notes")
     parser.add_argument("--note-box-color", help="Glossary note background box colour")
     parser.add_argument("--note-border-color", default="", help="Glossary note box border colour; empty draws no border")
     parser.add_argument("--note-box-opacity", type=int, default=62, help="Glossary note background opacity percentage (0-100)")
+    parser.add_argument("--char-pop-fade", type=int, default=120,
+                        help="Milliseconds one character's pop takes; the cadence follows the cue length")
+    parser.add_argument("--char-pop-mode", choices=["off", "bounce", "fade"], default="off",
+                        help="Per-character subtitle reveal: off, bounce or fade")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing ASS file instead of versioning")
 
     args = parser.parse_args()
@@ -1087,7 +1399,13 @@ if __name__ == "__main__":
     config.cn_type = args.cn_type
     config.en_type = args.en_type
     config.note_type = args.note_type
-    config.sub_bottom = max(0.0, min(25.0, args.sub_bottom))
+    config.sub_position = (
+        args.sub_position if args.sub_position in SUB_POSITIONS else DEFAULT_SUB_POSITION
+    )
+    if args.sub_bottom is None:
+        config.sub_bottom = SUB_EDGE_DEFAULTS[config.sub_position]
+    else:
+        config.sub_bottom = max(0.0, min(25.0, args.sub_bottom))
     if args.cn_outline_color:
         config.cn_outline_color = config.color_map.get(args.cn_outline_color, args.cn_outline_color)
     if args.en_outline_color:
@@ -1098,6 +1416,11 @@ if __name__ == "__main__":
         config.note_box_color = args.note_box_color
     config.note_border_color = args.note_border_color or ""
     config.note_box_opacity = max(0, min(100, args.note_box_opacity))
+    config.char_pop_fade = max(1, int(args.char_pop_fade))
+    config.char_pop_mode = (
+        args.char_pop_mode if args.char_pop_mode in ("off", "bounce", "fade") else "off"
+    )
+    config.char_pop = config.char_pop_mode != "off"
 
     style_provided = any([args.layout, args.cn_font, args.en_font, args.cn_size, args.cn_color])
 

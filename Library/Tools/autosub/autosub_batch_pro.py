@@ -2588,7 +2588,7 @@ class BatchEngine:
                         getattr(
                             self,
                             "transcription_model",
-                            DEFAULTS.get("whisper_model", DEFAULTS.get("model", "large-v2")),
+                            DEFAULTS.get("model", DEFAULTS.get("whisper_model", "large-v2")),
                         ),
                     ]
                     if _is_source_subtitle_model(getattr(self, "transcription_model", "")):
@@ -2687,8 +2687,17 @@ class BatchEngine:
                         ass_cmd += ["--note-box-opacity", str(max(0, min(100, int(settings["note_box_opacity"]))))]
                     if settings.get("note_size"):
                         ass_cmd += ["--note-size", str(settings["note_size"])]
-                    if settings.get("sub_bottom") is not None:
-                        ass_cmd += ["--sub-bottom", str(settings["sub_bottom"])]
+                    # The top anchor keeps its own offset so a bottom-tuned
+                    # value never lands under a phone status bar.
+                    offset_key = (
+                        "sub_top"
+                        if settings.get("sub_position") == "top"
+                        else "sub_bottom"
+                    )
+                    if settings.get(offset_key) is not None:
+                        ass_cmd += ["--sub-bottom", str(settings[offset_key])]
+                    if settings.get("sub_position") in ("bottom", "top", "middle"):
+                        ass_cmd += ["--sub-position", str(settings["sub_position"])]
                     notes_level = settings.get("notes_level", DEFAULTS.get("notes_level", "off"))
                     if notes_level not in (None, "", "off"):
                         notes_files = [f for f in os.listdir(workdir) if f.endswith(".notes.srt")]
@@ -3638,7 +3647,7 @@ def main():
     parser.add_argument("--quality", choices=["standard", "high", "lossless"], default="high", help="压制字幕画质 (standard, high, lossless)")
     parser.add_argument(
         "--model",
-        default=DEFAULTS.get("whisper_model", DEFAULTS.get("model", "large-v2")),
+        default=DEFAULTS.get("model", DEFAULTS.get("whisper_model", "large-v2")),
         help="转录模型；source-subs 表示优先源字幕",
     )
     parser.add_argument("--no-sequence", action="store_true", help="不要在视频文件夹名称前加序列号")
