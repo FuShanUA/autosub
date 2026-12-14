@@ -17,6 +17,9 @@ from ttkbootstrap.style import Style
 
 import autosub_gui as base
 from autosub_gui import (
+    CLOUD_DRIVES,
+    CLOUD_DRIVE_HINTS,
+    CLOUD_DRIVE_NAMES,
     BASE_OUTPUT_DIR,
     BILI_SEASON_AUTO,
     BOX_COLOR_LABELS,
@@ -63,6 +66,7 @@ from autosub_gui import (
     system_font_choices,
     transcription_model_label,
 )
+from autosub_gui import EN_FONT_AUTO_LABEL, ass_module
 
 
 def _fit_16_9(avail_w, avail_h, min_w=320, min_h=180):
@@ -185,6 +189,7 @@ class StudioVideoRangeSelector(VideoRangeSelector):
         on_range,
         on_toggle=None,
         on_clear=None,
+        on_extra_pick=None,
         palette=None,
         theme="light",
         font_family="PingFang SC",
@@ -203,6 +208,7 @@ class StudioVideoRangeSelector(VideoRangeSelector):
             on_range,
             on_toggle=on_toggle,
             on_clear=on_clear,
+            on_extra_pick=on_extra_pick,
             width=width,
         )
         self.canvas.configure(
@@ -685,6 +691,17 @@ class _StudioToggleSwitch(ctk.CTkFrame):
 
 
 class AutoSubStudioGUI(AutoSubGUI):
+    # The editor edits exactly one destination at a time; the checklist on
+    # the right only switches destinations on and off.
+    STUDIO_EDITOR_TARGETS = (
+        "Bilibili", "微信视频号", "小红书",
+        "Google Drive", "百度网盘", "阿里云盘", "OneDrive", "夸克网盘",
+    )
+    STUDIO_EDITOR_TARGET_KEYS = {
+        "Bilibili": "bili", "微信视频号": "wechat", "小红书": "xhs",
+        "Google Drive": "gdrive", "百度网盘": "baidu", "阿里云盘": "aliyun",
+        "OneDrive": "onedrive", "夸克网盘": "quark",
+    }
     """Modern Studio (Option B) workbench built on AutoSubGUI business logic."""
 
     ui_mode = "studio"
@@ -831,16 +848,15 @@ class AutoSubStudioGUI(AutoSubGUI):
                     "bili_enabled_var",
                     "wechat_enabled_var",
                     "xhs_enabled_var",
+                    "gdrive_enabled_var",
                 )
                 if getattr(self, var_name, None) and getattr(self, var_name).get()
+            ) + sum(
+                1
+                for var in getattr(self, "drive_enabled_vars", {}).values()
+                if var.get()
             )
-            gd = (
-                " · Google Drive 同步"
-                if getattr(self, "gdrive_enabled_var", None)
-                and self.gdrive_enabled_var.get()
-                else ""
-            )
-            lbl.configure(text=f"已启用 {cnt} 个平台{gd}")
+            lbl.configure(text=f"已启用 {cnt} 个平台")
         elif page == "log":
             status_lbl = getattr(self, "status_label", None)
             lbl.configure(text=status_lbl.cget("text") if status_lbl else "等待任务...")
@@ -1358,6 +1374,21 @@ class AutoSubStudioGUI(AutoSubGUI):
         self.sync_gdrive_var = tk.StringVar(
             value=str(self.settings.get("sync_gdrive", ""))
         )
+        self.drive_enabled_vars = {}
+        self.drive_dir_vars = {}
+        for drive in CLOUD_DRIVES:
+            self.drive_enabled_vars[drive] = tk.BooleanVar(
+                value=bool(self.settings.get(f"{drive}_enabled", False))
+            )
+            self.drive_dir_vars[drive] = tk.StringVar(
+                value=str(self.settings.get(f"{drive}_sync_dir", "") or "")
+            )
+        self.prompt_download_var = tk.BooleanVar(
+            value=bool(self.settings.get("prompt_download_enabled", False))
+        )
+        self.prompt_text_var = tk.StringVar(
+            value=str(self.settings.get("prompt_download_text", ""))
+        )
 
         # Progress & run state
         self.progress_var = tk.DoubleVar(value=0.0)
@@ -1815,6 +1846,27 @@ class AutoSubStudioGUI(AutoSubGUI):
         self._sync_cookies_path_state()
         self.cookies_var.trace_add("write", self._on_cookies_mode_change)
 
+        # Prompt-guided partial download row: analyse captions first, fetch
+        # only the matching sections.
+        pd_card, pd_in = self._s_card(center, padx=12, pady=8)
+        pd_card.pack(fill="x", pady=(0, 12))
+        self._checkbox_sized(
+            pd_in, "按 Prompt 仅下载相关片段", self.prompt_download_var,
+            checkbox_width=16, checkbox_height=16, font=(self.ui_font[0], 12),
+        ).pack(side="left")
+        self._s_text_entry(
+            pd_in, self.prompt_text_var, width=360,
+            placeholder_text="例：只保留谈论 Palantir 股票与估值的部分",
+        ).pack(side="left", padx=(10, 0), fill="x", expand=True)
+        self._s_button(
+            pd_in, "预览选段", self._preview_prompt_ranges, width=76,
+        ).pack(side="left", padx=(8, 0))
+        self.prompt_ranges = []
+        self._prompt_active = 0
+        self.prompt_slow_accepted = False
+        self.prompt_range_frame = ctk.CTkFrame(pd_card, fg_color="transparent")
+        self.prompt_range_frame._pack_opts = {"fill": "x", "padx": 12, "pady": (0, 10)}
+
         # Hero 16:9 dark preview stage (locked 16:9 container filling available stage)
         self._preview_stage_size = (VIDEO_PREVIEW_WIDTH, VIDEO_PREVIEW_HEIGHT)
         self._preview_raw_image = None
@@ -1866,12 +1918,16 @@ class AutoSubStudioGUI(AutoSubGUI):
             on_range=self._on_preview_range,
             on_toggle=self.toggle_preview_play,
             on_clear=self.clear_preview_range,
+            on_extra_pick=self._on_timeline_extra_pick,
             palette=pal,
             theme=self.studio_theme,
             font_family=self.ui_font[0],
             on_update=self._refresh_trim_duration_label,
         )
         self.video_range.canvas.pack(fill="x")
+        # The trim stage is built lazily; restore any prompt sections on it.
+        if getattr(self, "prompt_ranges", None):
+            self.video_range.set_ranges(self.prompt_ranges, self._prompt_active)
 
         trim_row = ctk.CTkFrame(trim_in, fg_color="transparent")
         trim_row.pack(fill="x", pady=(6, 0))
@@ -2259,6 +2315,9 @@ class AutoSubStudioGUI(AutoSubGUI):
                 parts.append("小红书 · " + ("公开" if self.xhs_public_var.get() else "草稿"))
             if self.gdrive_enabled_var.get():
                 parts.append("Google Drive · 同步")
+            for drive in CLOUD_DRIVES:
+                if self.drive_enabled_vars[drive].get():
+                    parts.append(f"{CLOUD_DRIVE_NAMES[drive]} · 同步")
             for child in self.task_targets_chips.winfo_children():
                 child.destroy()
             display_parts = parts or ["仅本地保存"]
@@ -2286,12 +2345,25 @@ class AutoSubStudioGUI(AutoSubGUI):
                 self.bili_enabled_var,
                 self.wechat_enabled_var,
                 self.xhs_enabled_var,
+                self.gdrive_enabled_var,
+                *self.drive_enabled_vars.values(),
             )
             if var.get()
         )
         return f"{cnt} 个平台" if cnt else "未选平台"
 
     # --- Page 2: Style ---
+    def _range_button(self, parent, text, command, width):
+        return self._s_button(parent, text, command, width=width, height=28)
+
+    def _range_entry(self, parent, var, width):
+        return self._s_text_entry(parent, var, width=width)
+
+    def _range_label(self, parent, text):
+        return ctk.CTkLabel(
+            parent, text=text, text_color=self._palette()["text_muted"],
+            font=(self.ui_font[0], 11),
+        )
     def _build_style_page(self):
         pal = self._palette()
         center, body, footer = self._s_inspector_shell(self._studio_pages["style"])
@@ -2437,6 +2509,10 @@ class AutoSubStudioGUI(AutoSubGUI):
 
         cn_choices, cn_map = system_font_choices("cn", self.settings.get("cn_font", "STKaiti"))
         en_choices, en_map = system_font_choices("en", self.settings.get("en_font", "Calibri"))
+        en_module = ass_module()
+        if en_module is not None:
+            en_choices = [EN_FONT_AUTO_LABEL] + list(en_choices)
+            en_map = {EN_FONT_AUTO_LABEL: en_module.EN_FONT_AUTO, **en_map}
         jp_choices, jp_map = system_font_choices("jp", self.settings.get("jp_font", "Hiragino Maru Gothic ProN"))
         note_choices, note_map = system_font_choices(
             "cn", self.settings.get("note_font") or self.settings.get("cn_font", "STKaiti")
@@ -2536,10 +2612,20 @@ class AutoSubStudioGUI(AutoSubGUI):
         r1 = ctk.CTkFrame(inner, fg_color="transparent")
         r1.pack(fill="x", pady=(0, 8))
         ctk.CTkLabel(r1, text="字体", text_color=pal["text_muted"], font=(self.ui_font[0], 12)).pack(side="left")
+        if prefix == "en":
+            self.en_font_hint = ctk.CTkLabel(
+                r1, text="", text_color=pal["text_muted"],
+                font=(self.ui_font[0], 11),
+            )
+            self.en_font_hint.pack(side="right", padx=(0, 8))
+            self.cn_font_var.trace_add("write", lambda *_a: self._sync_en_font_hint())
+            self.en_font_var.trace_add("write", lambda *_a: self._sync_en_font_hint())
         self._s_combo(
             r1, variable=getattr(self, prefix + "_font_var"),
             values=font_choices, width=210, height=30,
         ).pack(side="right")
+        if prefix == "en":
+            self._sync_en_font_hint()
 
         stored_size = str(self.settings.get(prefix + "_size", "")).strip()
         if not stored_size and prefix == "note":
@@ -2780,7 +2866,7 @@ class AutoSubStudioGUI(AutoSubGUI):
         top_card, top_in = self._s_card(center, padx=16, pady=14)
         top_card.pack(fill="x", pady=(0, 14))
         ctk.CTkLabel(
-            top_in, text="本地输出与云端同步", text_color=pal["text_main"],
+            top_in, text="本地输出", text_color=pal["text_main"],
             font=(self.ui_font[0], 14, "bold"),
         ).pack(anchor="w", pady=(0, 10))
 
@@ -2795,37 +2881,43 @@ class AutoSubStudioGUI(AutoSubGUI):
         out_wrap.pack(side="left", fill="x", expand=True)
         self._s_button(r_root, "浏览...", self.browse_folder, width=82).pack(side="left", padx=(8, 0))
 
-        r_gd = ctk.CTkFrame(top_in, fg_color="transparent")
-        r_gd.pack(fill="x")
-        self.gdrive_section = top_card
-        ctk.CTkLabel(
-            r_gd, text="Google Drive", width=84, anchor="w",
-            text_color=pal["text_muted"], font=(self.ui_font[0], 12, "bold"),
-        ).pack(side="left")
-        self._s_text_entry(r_gd, self.sync_gdrive_var, width=360).pack(side="left", fill="x", expand=True)
-        self.gdrive_toggle_btn = self._s_button(
-            r_gd,
-            "",
-            lambda: self.gdrive_enabled_var.set(not self.gdrive_enabled_var.get()),
-            width=128,
-        )
-        self.gdrive_toggle_btn.pack(side="left", padx=(8, 0))
-
         # Focused Platform Editor card
         plat_card, plat_in = self._s_card(center, padx=16, pady=14)
         plat_card.pack(fill="both", expand=True)
         head = ctk.CTkFrame(plat_in, fg_color="transparent")
         head.pack(fill="x", pady=(0, 12))
-        self.platform_seg = self._s_seg(
-            head,
-            values=["Bilibili", "微信视频号", "小红书"],
-            command=self._on_studio_platform_switch,
-            height=28,
-            font=(self.ui_font[0], 13, "bold"),
-            fill_equal=False,
+        # Click-to-switch chips, grouped by destination class: publishing
+        # platforms and cloud drives take very different configuration, so
+        # they never share one undifferentiated row.
+        self._studio_editor_chips = {}
+        chips = ctk.CTkFrame(head, fg_color="transparent")
+        chips.pack(side="left")
+        chips.grid_columnconfigure(0, minsize=64)
+        for col in range(1, 6):
+            chips.grid_columnconfigure(col, weight=1, uniform="editor_target")
+        groups = (
+            ("社交平台", ("Bilibili", "微信视频号", "小红书")),
+            ("网盘同步", ("Google Drive", "百度网盘", "阿里云盘", "OneDrive", "夸克网盘")),
         )
-        self.platform_seg.pack(side="left")
-        self.platform_seg.set("Bilibili")
+        for row, (group_label, labels) in enumerate(groups):
+            ctk.CTkLabel(
+                chips, text=group_label, text_color=pal["text_muted"],
+                font=(self.ui_font[0], 11, "bold"), anchor="w",
+            ).grid(row=row, column=0, sticky="w", padx=(0, 6), pady=2)
+            for col, label in enumerate(labels, start=1):
+                chip = self._s_button(
+                    chips,
+                    label,
+                    lambda chosen=label: self._on_studio_editor_target(chosen),
+                    variant="subtle",
+                    width=0,
+                    height=26,
+                    font=(self.ui_font[0], 12, "bold"),
+                )
+                chip.grid(row=row, column=col, sticky="ew", padx=2, pady=2)
+                self._studio_editor_chips[label] = chip
+
+
 
         self.platform_pub_seg = self._s_seg(
             head,
@@ -2834,7 +2926,9 @@ class AutoSubStudioGUI(AutoSubGUI):
             height=26,
             fill_equal=False,
         )
-        self.platform_pub_seg.pack(side="right")
+        # Top-aligned: the chip grid is two rows tall, the pub mode is one.
+        self.platform_pub_seg.pack(side="right", anchor="n")
+
 
         note_bar = ctk.CTkFrame(
             plat_in,
@@ -2943,6 +3037,39 @@ class AutoSubStudioGUI(AutoSubGUI):
             placeholder_text="AI, 科技商业, 供应链",
         )
 
+        # Cloud drive configuration lives here in the editor; the checklist on
+        # the right keeps switches only.
+        self._social_form_host = form_host
+        self._drive_form_host = ctk.CTkFrame(plat_in, fg_color="transparent")
+        self._studio_drive_frames = {}
+        gd_f = ctk.CTkFrame(self._drive_form_host, fg_color="transparent")
+        self._studio_drive_frames["gdrive"] = gd_f
+        self._add_studio_form_field(
+            gd_f, "文件夹 ID", self.sync_gdrive_var,
+            placeholder_text="Google Drive 目标文件夹 ID",
+        )
+        for drive in CLOUD_DRIVES:
+            d_f = ctk.CTkFrame(self._drive_form_host, fg_color="transparent")
+            self._studio_drive_frames[drive] = d_f
+            row = ctk.CTkFrame(d_f, fg_color="transparent")
+            row.pack(fill="x", pady=(0, 6))
+            ctk.CTkLabel(
+                row, text="远程目录", text_color=pal["text_muted"],
+                font=(self.ui_font[0], 12), width=64, anchor="w",
+            ).pack(side="left")
+            self._s_text_entry(
+                row, self.drive_dir_vars[drive], width=260,
+                placeholder_text=CLOUD_DRIVE_HINTS[drive],
+            ).pack(side="left", fill="x", expand=True)
+            self._s_button(
+                row, "授权", lambda d=drive: self._login_drive(d), width=64,
+            ).pack(side="left", padx=(8, 0))
+            ctk.CTkLabel(
+                d_f,
+                text=f"{CLOUD_DRIVE_NAMES[drive]} 通过 OAuth 上传到该远程目录",
+                text_color=pal["text_muted"], font=(self.ui_font[0], 11),
+            ).pack(anchor="w")
+
         # Right Inspector: Platform Toggle Checklist
         p_hdr = ctk.CTkFrame(body, fg_color="transparent")
         p_hdr.pack(fill="x", pady=(0, 10))
@@ -2954,11 +3081,23 @@ class AutoSubStudioGUI(AutoSubGUI):
             p_hdr, text="点击切换启停", text_color=pal["text_muted"],
             font=(self.ui_font[0], 12),
         ).pack(side="right")
-        for key, name, en_var, pub_var in (
-            ("bili", "Bilibili", self.bili_enabled_var, self.bili_public_var),
-            ("wechat", "微信视频号", self.wechat_enabled_var, self.wechat_public_var),
-            ("xhs", "小红书", self.xhs_enabled_var, self.xhs_public_var),
-        ):
+        checklist = (
+            [("__header__", "社交平台", None, None)]
+            + [("bili", "Bilibili", self.bili_enabled_var, self.bili_public_var),
+               ("wechat", "微信视频号", self.wechat_enabled_var, self.wechat_public_var),
+               ("xhs", "小红书", self.xhs_enabled_var, self.xhs_public_var),
+               ("__header__", "网盘同步", None, None),
+               ("gdrive", "Google Drive", self.gdrive_enabled_var, None)]
+            + [(d, CLOUD_DRIVE_NAMES[d], self.drive_enabled_vars[d], None)
+               for d in CLOUD_DRIVES]
+        )
+        for key, name, en_var, pub_var in checklist:
+            if key == "__header__":
+                ctk.CTkLabel(
+                    body, text=name, text_color=pal["text_muted"],
+                    font=(self.ui_font[0], 11, "bold"), anchor="w",
+                ).pack(anchor="w", pady=(4, 4))
+                continue
             card = ctk.CTkFrame(
                 body, corner_radius=10, fg_color=pal["sub_surface"],
                 border_width=1, border_color=pal["border"],
@@ -2986,9 +3125,10 @@ class AutoSubStudioGUI(AutoSubGUI):
                 surface_bg=pal["sub_surface"],
             )
             sw.pack(side="right")
-            self._studio_platform_cards[key] = (card, sw, sub, en_var, pub_var)
+            self._studio_platform_cards[key] = (key, card, sw, sub, en_var, pub_var)
             en_var.trace_add("write", lambda *_a: self._sync_studio_output_ui())
-            pub_var.trace_add("write", lambda *_a: self._sync_studio_output_ui())
+            if pub_var is not None:
+                pub_var.trace_add("write", lambda *_a: self._sync_studio_output_ui())
 
         force_row = ctk.CTkFrame(body, fg_color="transparent")
         force_row.pack(fill="x", pady=(2, 8))
@@ -3066,23 +3206,72 @@ class AutoSubStudioGUI(AutoSubGUI):
             )
         self._s_text_entry(box, var, width=420, placeholder_text=placeholder_text).pack(fill="x")
 
-    def _on_studio_platform_switch(self, label):
-        mapping = {"Bilibili": "bili", "微信视频号": "wechat", "小红书": "xhs"}
-        target = mapping.get(label, "bili")
-        self._studio_active_platform = target
-        for key, frame in self._studio_platform_frames.items():
-            if key == target:
-                frame.pack(fill="both", expand=True)
-            else:
+    def _on_studio_editor_target(self, label):
+        """One exclusive editor target: a social platform or a cloud drive."""
+        key = self.STUDIO_EDITOR_TARGET_KEYS.get(label, "bili")
+        self._studio_active_platform = key
+        is_drive = key == "gdrive" or key in CLOUD_DRIVES
+        drive_host = getattr(self, "_drive_form_host", None)
+        social_host = getattr(self, "_social_form_host", None)
+        if is_drive:
+            if social_host is not None:
+                social_host.pack_forget()
+            for frame in self._studio_platform_frames.values():
                 frame.pack_forget()
+            if drive_host is not None:
+                drive_host.pack(fill="both", expand=True)
+            for frame_key, frame in self._studio_drive_frames.items():
+                if frame_key == key:
+                    frame.pack(fill="both", expand=True)
+                else:
+                    frame.pack_forget()
+            if hasattr(self, "platform_pub_seg"):
+                self.platform_pub_seg.pack_forget()
+        else:
+            if drive_host is not None:
+                drive_host.pack_forget()
+            for frame in getattr(self, "_studio_drive_frames", {}).values():
+                frame.pack_forget()
+            if social_host is not None:
+                social_host.pack(fill="both", expand=True)
+            for frame_key, frame in self._studio_platform_frames.items():
+                if frame_key == key:
+                    frame.pack(fill="both", expand=True)
+                else:
+                    frame.pack_forget()
+            if hasattr(self, "platform_pub_seg"):
+                self.platform_pub_seg.pack(side="right", anchor="n")
         notes = {
             "bili": "当前编辑平台：Bilibili · 使用 Bilibili 登录会话自动上传",
             "wechat": "当前编辑平台：微信视频号 · 使用持久化 Playwright 会话并缓存合集列表",
             "xhs": "当前编辑平台：小红书 · 使用本地 Cookies 自动上传图文视频",
+            "gdrive": "当前编辑网盘：Google Drive · 文件夹 ID 决定同步目标",
+            "baidu": "当前编辑网盘：百度网盘 · OAuth 授权后上传到远程目录",
+            "aliyun": "当前编辑网盘：阿里云盘 · OAuth 授权后上传到远程目录",
+            "onedrive": "当前编辑网盘：OneDrive · 设备码授权后上传到远程目录",
+            "quark": "当前编辑网盘：夸克网盘 · Cookie 会话上传到远程目录",
         }
+        self._sync_editor_chips(key)
         if hasattr(self, "output_platform_note"):
-            self.output_platform_note.configure(text=notes.get(target, ""))
+            self.output_platform_note.configure(text=notes.get(key, ""))
         self._sync_studio_output_ui()
+
+    def _on_studio_platform_switch(self, label):
+        self._on_studio_editor_target(label)
+
+    def _on_studio_drive_switch(self, label):
+        self._on_studio_editor_target(label)
+
+    def _sync_editor_chips(self, key):
+        pal = self._palette()
+        for label, chip in getattr(self, "_studio_editor_chips", {}).items():
+            selected = self.STUDIO_EDITOR_TARGET_KEYS.get(label) == key
+            chip.configure(
+                fg_color=pal["nav_active_bg"] if selected else pal["sub_surface"],
+                hover_color=pal["nav_active_bg"] if selected else pal["border"],
+                text_color=pal["nav_active_fg"] if selected else pal["text_main"],
+                border_color=pal["accent"] if selected else pal["border"],
+            )
 
     def _on_studio_pub_mode(self, label):
         pub = label == "公开发布"
@@ -3112,18 +3301,27 @@ class AutoSubStudioGUI(AutoSubGUI):
             self.platform_pub_seg.set(
                 "公开发布" if pub_map.get(self._studio_active_platform) else "保存草稿"
             )
-        for card, sw, sub, en_var, pub_var in self._studio_platform_cards.values():
+        for key, card, sw, sub, en_var, pub_var in self._studio_platform_cards.values():
             on = en_var.get()
-            pub = pub_var.get()
             card_bg = self._active_card_bg() if on else pal["sub_surface"]
             card.configure(
                 border_color=pal["accent"] if on else pal["border"],
                 fg_color=card_bg,
             )
             sw.set_surface_bg(card_bg)
-            sub.configure(
-                text=("已开启 · 公开发布" if pub else "已开启 · 保存草稿") if on else "已停用"
-            )
+            if pub_var is None:
+                target = (
+                    self.sync_gdrive_var.get().strip()
+                    if key == "gdrive"
+                    else self.drive_dir_vars[key].get().strip()
+                )
+                detail = target or ("未配置" if key == "gdrive" else "未配置同步目录")
+                sub.configure(text=f"已开启 · {detail}" if on else "已停用")
+            else:
+                pub = pub_var.get()
+                sub.configure(
+                    text=("已开启 · 公开发布" if pub else "已开启 · 保存草稿") if on else "已停用"
+                )
         self._sync_studio_task_inspector()
         self._refresh_header_meta()
 
@@ -3720,7 +3918,7 @@ class AutoSubStudioGUI(AutoSubGUI):
             self._refresh_header_meta()
 
     def _reset_progress(self, stage=None):
-        super()._reset_progress(stage=stage)
+        self._studio_active_stage = None
         pal = self._palette()
         cut_on = bool(
             getattr(self, "remove_ads_var", None) and self.remove_ads_var.get()
@@ -3739,12 +3937,16 @@ class AutoSubStudioGUI(AutoSubGUI):
             else:
                 sub_lbl.configure(text="等待执行", text_color=pal["text_muted"])
             st_lbl.configure(text="待命", text_color=pal["text_muted"])
+        # super() re-enters a stage for resume flows, so the cards are cleared
+        # first and the resumed stage paints last instead of being clobbered.
+        super()._reset_progress(stage=stage)
 
     def _enter_progress_stage(self, stage):
         super()._enter_progress_stage(stage)
         pal = self._palette()
         order = ("download", "transcription", "translation", "burn", "cut", "upload")
         idx = order.index(stage) if stage in order else -1
+        self._studio_active_stage = stage if idx >= 0 else None
         cut_on = bool(
             getattr(self, "remove_ads_var", None) and self.remove_ads_var.get()
         ) or bool(
@@ -3774,6 +3976,29 @@ class AutoSubStudioGUI(AutoSubGUI):
                 lbl.configure(text_color=pal["text_muted"])
                 sub_lbl.configure(text="待命", text_color=pal["text_muted"])
                 st_lbl.configure(text="待命", text_color=pal["text_muted"])
+
+    def _finish_progress(self, ok=True):
+        """Settle the card that was in flight when the worker ended.
+
+        The upload stage is the last one, so no later stage ever arrives to
+        flip it from "in progress" to done; without this the timeline kept
+        blinking "进行中" under a finished run.
+        """
+        super()._finish_progress(ok=ok)
+        stage = getattr(self, "_studio_active_stage", None)
+        if not stage:
+            return
+        self._studio_active_stage = None
+        card, lbl, sub_lbl, st_lbl = self._studio_timeline_cards[stage]
+        pal = self._palette()
+        card.configure(fg_color=pal["sub_surface"], border_color=pal["border"])
+        lbl.configure(text_color=pal["text_main"])
+        if ok:
+            sub_lbl.configure(text="已完成", text_color=pal["text_muted"])
+            st_lbl.configure(text="已完成", text_color=pal["ok_fg"])
+        else:
+            sub_lbl.configure(text="已结束", text_color=pal["text_muted"])
+            st_lbl.configure(text="未完成", text_color=pal["warn_fg"])
 
     def _set_run_state(self, state):
         pal = self._palette()

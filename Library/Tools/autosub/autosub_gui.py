@@ -19,6 +19,14 @@ from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 import customtkinter as ctk
 from ttkbootstrap.style import Style
+from cloud_drives import (
+    CLOUD_DRIVES,
+    CLOUD_DRIVE_HINTS,
+    CLOUD_DRIVE_NAMES,
+    drive_marker,
+    login_drive,
+    upload_tree,
+)
 
 # Windows hides console windows for child processes with this flag; other
 # platforms ignore it.
@@ -684,6 +692,9 @@ def _fontconfig_family_labels(language):
     return labels
 
 
+EN_FONT_AUTO_LABEL = "自动（跟随中文字体）"
+
+
 def system_font_choices(language, preferred=None):
     """Dropdown labels plus a label->family map for one language's font list."""
     normalized = {"cn": "zh", "jp": "ja", "ja": "ja", "zh": "zh"}.get(language, language)
@@ -891,12 +902,15 @@ class VideoRangeSelector:
     """Horizontal timeline with independent playhead and start/end handles."""
 
     def __init__(self, master, on_position, on_range, on_toggle=None, on_clear=None,
-                 width=VIDEO_TIMELINE_WIDTH):
+                 width=VIDEO_TIMELINE_WIDTH, on_extra_pick=None):
         self.master = master
         self.on_position = on_position
         self.on_range = on_range
         self.on_toggle = on_toggle
         self.on_clear = on_clear
+        self.on_extra_pick = on_extra_pick
+        # Ranges beyond the active one: drawn as bands, edited in the list.
+        self.extra_ranges = []
         self.playing = False
         self._press_x = None
         self._moved = False
@@ -925,6 +939,40 @@ class VideoRangeSelector:
     def set_playing(self, playing):
         self.playing = bool(playing)
         self._draw()
+
+    def set_ranges(self, ranges, active=0):
+        """Show several download sections; ``active`` is the draggable one."""
+        cleaned = sorted((float(s), float(e)) for s, e in ranges if float(e) > float(s))
+        if not cleaned:
+            self.extra_ranges = []
+            if self.duration > 0:
+                self.set_duration(self.duration, start=0.0, end=0.0)
+            else:
+                self.start = self.end = 0.0
+            self._draw()
+            return
+        active = max(0, min(int(active), len(cleaned) - 1))
+        head = cleaned.pop(active)
+        self.extra_ranges = cleaned
+        if self.duration > 0:
+            self.set_duration(self.duration, start=head[0], end=head[1])
+        else:
+            self.start, self.end = head
+        self._draw()
+
+    def get_ranges(self):
+        out = list(self.extra_ranges)
+        if self.end > self.start:
+            out.append((self.start, self.end))
+        return sorted(out)
+
+    def _extra_band_at(self, x):
+        if self.duration <= 0:
+            return None
+        for index, (start, end) in enumerate(self.extra_ranges):
+            if self._x_for(start) - 4 <= x <= self._x_for(end) + 4:
+                return index
+        return None
 
     @property
     def left(self):
@@ -1002,6 +1050,12 @@ class VideoRangeSelector:
         self._press_x = event.x
         self._moved = False
         self.drag_target = self._target_at(event.x)
+        if self.drag_target in (None, "position"):
+            band = self._extra_band_at(event.x)
+            if band is not None and self.on_extra_pick:
+                self.drag_target = None
+                self.on_extra_pick(band)
+                return
         self._apply_drag(event.x)
 
     def _on_drag(self, event):
@@ -1067,6 +1121,11 @@ class VideoRangeSelector:
         if self.duration > 0:
             x_start = self._x_for(self.start)
             x_end = self._x_for(self.end)
+            for band_start, band_end in self.extra_ranges:
+                canvas.create_line(
+                    self._x_for(band_start), y, self._x_for(band_end), y,
+                    fill="#9CC3FF", width=8, capstyle="round",
+                )
             canvas.create_line(
                 x_start, y, x_end, y, fill="#007AFF", width=8, capstyle="round",
             )
@@ -1597,6 +1656,7 @@ class AutoSubGUI:
             on_range=self._on_preview_range,
             on_toggle=self.toggle_preview_play,
             on_clear=self.clear_preview_range,
+            on_extra_pick=self._on_timeline_extra_pick,
         )
         self.video_range.canvas.grid(row=1, column=0, sticky="ew")
 
@@ -2217,12 +2277,43 @@ class AutoSubGUI:
         ctk.CTkLabel(cut_wrap, text="剪切方式").pack(side="left", padx=(0, 6))
         self._choice_combo(cut_wrap, "ad_cut_mode", ["auto", "precise", "reencode", "legacy"], width=150).pack(side="left")
 
+        # Prompt-guided partial download: captions are analysed first and only
+        # the matching sections are fetched, so long videos cost a fraction of
+        # the download, transcription and storage budget.
+        self.prompt_download_var = tk.BooleanVar(
+            value=bool(self.settings.get("prompt_download_enabled", False))
+        )
+        self.prompt_text_var = tk.StringVar(
+            value=str(self.settings.get("prompt_download_text", ""))
+        )
+        pd_wrap = ctk.CTkFrame(fp, fg_color="transparent")
+        pd_wrap.grid(row=2, column=0, columnspan=5, sticky="w", pady=FIELD_ROW_PADY)
+        self._checkbox(pd_wrap, "按 Prompt 仅下载相关片段", self.prompt_download_var).pack(side="left")
+        self._text_entry(
+            pd_wrap, self.prompt_text_var, width=520,
+            placeholder_text="例：只保留谈论 Palantir 股票与估值的部分",
+        ).pack(side="left", padx=(12, 0), fill="x", expand=True)
+        self._button(pd_wrap, "预览选段", self._preview_prompt_ranges, width=76).pack(side="left", padx=(8, 0))
+        self.prompt_ranges = []
+        self._prompt_active = 0
+        self.prompt_slow_accepted = False
+        # Editable list of the selected sections; the timeline mirrors it.
+        self.prompt_range_frame = ctk.CTkFrame(fp, fg_color="transparent")
+        self.prompt_range_frame.grid(row=3, column=0, columnspan=5, sticky="w", pady=(0, FIELD_ROW_PADY))
+        self.prompt_range_frame.grid_remove()
+
 
         # 3. Subtitle Style (Parent: tab2). The style card, preview and the
         # three upload panels share one fixed-width container so their right
         # edges line up.
         cn_choices, cn_map = system_font_choices("cn", self.settings.get("cn_font", "STKaiti"))
         en_choices, en_map = system_font_choices("en", self.settings.get("en_font", "Calibri"))
+        en_module = ass_module()
+        if en_module is not None:
+            # "auto" lets the English track follow the Chinese family's class;
+            # the burner resolves it to a concrete face at ASS time.
+            en_choices = [EN_FONT_AUTO_LABEL] + list(en_choices)
+            en_map = {EN_FONT_AUTO_LABEL: en_module.EN_FONT_AUTO, **en_map}
         jp_choices, jp_map = system_font_choices("jp", self.settings.get("jp_font", "Hiragino Maru Gothic ProN"))
         note_choices, note_map = system_font_choices(
             "cn", self.settings.get("note_font") or self.settings.get("cn_font", "STKaiti")
@@ -2432,20 +2523,21 @@ class AutoSubGUI:
             panel.columnconfigure(1, weight=1)
 
         self.bili_enabled_var = tk.BooleanVar(value=bool(self.settings.get("bili_enabled", True)))
-        self._checkbox(f4_5, "默认上传到 Bilibili", self.bili_enabled_var).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
         self.bili_public_var = tk.BooleanVar(value=bool(self.settings.get("bili_public", False)))
-        self._checkbox(f4_5, "公开发布（不勾选则仅自己可见，等同草稿箱）", self.bili_public_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
-        ctk.CTkLabel(f4_5, text="表单标题 (留空自动)").grid(row=2, column=0, padx=0, pady=2, sticky="e")
+        # The enable / public switches live in the unified 上传平台 list below,
+        # so every destination is ticked in one place; the panel keeps only the
+        # form metadata.
+        ctk.CTkLabel(f4_5, text="表单标题 (留空自动)").grid(row=0, column=0, padx=0, pady=2, sticky="e")
         self.bili_form_title_var = tk.StringVar(value="")
         self._limit_entry(self.bili_form_title_var, 80)
-        self._text_entry(f4_5, self.bili_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=2, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
-        ctk.CTkLabel(f4_5, text="封面标题 (留空自动)").grid(row=3, column=0, padx=0, pady=2, sticky="e")
+        self._text_entry(f4_5, self.bili_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=0, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_5, text="封面标题 (留空自动)").grid(row=1, column=0, padx=0, pady=2, sticky="e")
         self.bili_cover_title_var = tk.StringVar(value="")
-        self._text_entry(f4_5, self.bili_cover_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
-        ctk.CTkLabel(f4_5, text="标签 (逗号/顿号分隔)").grid(row=4, column=0, padx=0, pady=2, sticky="e")
+        self._text_entry(f4_5, self.bili_cover_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=1, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_5, text="标签 (逗号/顿号分隔)").grid(row=2, column=0, padx=0, pady=2, sticky="e")
         self.bili_tags_var = tk.StringVar(value="")
-        self._text_entry(f4_5, self.bili_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=4, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
-        ctk.CTkLabel(f4_5, text="合集名称 (新建/选择)").grid(row=5, column=0, padx=0, pady=2, sticky="e")
+        self._text_entry(f4_5, self.bili_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=2, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_5, text="合集名称 (新建/选择)").grid(row=3, column=0, padx=0, pady=2, sticky="e")
         self.bili_season_var = tk.StringVar(
             value=str(self.settings.get("bili_season", "")).strip() or BILI_SEASON_AUTO
         )
@@ -2453,7 +2545,7 @@ class AutoSubGUI:
             f4_5, variable=self.bili_season_var, values=[BILI_SEASON_AUTO],
             width=UPLOAD_COMBO_WIDTH,
         )
-        self.bili_season_combo.grid(row=5, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="w")
+        self.bili_season_combo.grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="w")
         self.bili_tid_var = tk.StringVar(value=str(self.settings.get("bili_tid", "智能识别 (Auto)")))
         bili_partitions = [
             "智能识别 (Auto)",
@@ -2470,30 +2562,28 @@ class AutoSubGUI:
         ]
         # Three panels share the container width, so 分区 gets its own row
         # instead of sitting beside the collection picker.
-        ctk.CTkLabel(f4_5, text="分区").grid(row=6, column=0, padx=0, pady=2, sticky="e")
+        ctk.CTkLabel(f4_5, text="分区").grid(row=4, column=0, padx=0, pady=2, sticky="e")
         self.bili_tid_combo = self._combo(
             f4_5, variable=self.bili_tid_var, values=bili_partitions,
             width=UPLOAD_COMBO_WIDTH,
         )
-        self.bili_tid_combo.grid(row=6, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="w")
+        self.bili_tid_combo.grid(row=4, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="w")
 
         self.wechat_enabled_var = tk.BooleanVar(value=bool(self.settings.get("wechat_enabled", False)))
-        self._checkbox(f4_6, "上传到微信视频号", self.wechat_enabled_var).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
         self.wechat_public_var = tk.BooleanVar(value=bool(self.settings.get("wechat_public", False)))
-        self._checkbox(f4_6, "公开发布（不勾选则保存草稿）", self.wechat_public_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
-        ctk.CTkLabel(f4_6, text="表单标题 (留空自动, ≤16字)").grid(row=2, column=0, padx=0, pady=2, sticky="e")
+        ctk.CTkLabel(f4_6, text="表单标题 (留空自动, ≤16字)").grid(row=0, column=0, padx=0, pady=2, sticky="e")
         self.wechat_form_title_var = tk.StringVar(value="")
         self._limit_entry(self.wechat_form_title_var, 16)
-        self._text_entry(f4_6, self.wechat_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=2, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
-        ctk.CTkLabel(f4_6, text="封面标题 (留空自动)").grid(row=3, column=0, padx=0, pady=2, sticky="e")
+        self._text_entry(f4_6, self.wechat_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=0, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_6, text="封面标题 (留空自动)").grid(row=1, column=0, padx=0, pady=2, sticky="e")
         self.wechat_cover_title_var = tk.StringVar(value="")
-        self._text_entry(f4_6, self.wechat_cover_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
-        ctk.CTkLabel(f4_6, text="标签 (逗号/顿号分隔)").grid(row=4, column=0, padx=0, pady=2, sticky="e")
+        self._text_entry(f4_6, self.wechat_cover_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=1, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_6, text="标签 (逗号/顿号分隔)").grid(row=2, column=0, padx=0, pady=2, sticky="e")
         self.wechat_tags_var = tk.StringVar(value="")
-        self._text_entry(f4_6, self.wechat_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=4, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
-        ctk.CTkLabel(f4_6, text="合集名称 (新建/选择)").grid(row=5, column=0, padx=0, pady=2, sticky="e")
+        self._text_entry(f4_6, self.wechat_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=2, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_6, text="合集名称 (新建/选择)").grid(row=3, column=0, padx=0, pady=2, sticky="e")
         wx_wrap = ctk.CTkFrame(f4_6, fg_color="transparent")
-        wx_wrap.grid(row=5, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        wx_wrap.grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
         self.wechat_collection_var = tk.StringVar(
             value=str(self.settings.get("wechat_collection", "")).strip() or WECHAT_COLLECTION_AUTO
         )
@@ -2513,16 +2603,14 @@ class AutoSubGUI:
         self.wechat_collection_refresh_btn.pack(side="left", padx=(6, 0))
 
         self.xhs_enabled_var = tk.BooleanVar(value=bool(self.settings.get("xhs_enabled", False)))
-        self._checkbox(f4_7, "上传到小红书", self.xhs_enabled_var).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
         self.xhs_public_var = tk.BooleanVar(value=bool(self.settings.get("xhs_public", False)))
-        self._checkbox(f4_7, "公开发布（不勾选则保存草稿）", self.xhs_public_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
-        ctk.CTkLabel(f4_7, text="表单标题 (留空自动, ≤20字)").grid(row=2, column=0, padx=0, pady=2, sticky="e")
+        ctk.CTkLabel(f4_7, text="表单标题 (留空自动, ≤20字)").grid(row=0, column=0, padx=0, pady=2, sticky="e")
         self.xhs_form_title_var = tk.StringVar(value="")
         self._limit_entry(self.xhs_form_title_var, 20)
-        self._text_entry(f4_7, self.xhs_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=2, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
-        ctk.CTkLabel(f4_7, text="标签 (逗号/顿号分隔)").grid(row=3, column=0, padx=0, pady=2, sticky="e")
+        self._text_entry(f4_7, self.xhs_form_title_var, width=UPLOAD_ENTRY_WIDTH).grid(row=0, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        ctk.CTkLabel(f4_7, text="标签 (逗号/顿号分隔)").grid(row=1, column=0, padx=0, pady=2, sticky="e")
         self.xhs_tags_var = tk.StringVar(value="")
-        self._text_entry(f4_7, self.xhs_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=3, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
+        self._text_entry(f4_7, self.xhs_tags_var, width=UPLOAD_ENTRY_WIDTH).grid(row=1, column=1, padx=(LABEL_GAP, 0), pady=2, sticky="ew")
 
 
         # Re-upload even when a platform marker says this project already went
@@ -2547,20 +2635,98 @@ class AutoSubGUI:
         ):
             self._checkbox(force_wrap, text, var).pack(side="left", padx=(18, 0))
 
-        # 4. Cloud Sync (Parent: tab2)
+        # 4. Upload platforms (Parent: tab2)
+        # Every destination's switch lives in this one list, in one uniform
+        # row shape, so a drive can no longer be missed in some other card;
+        # each row pairs the switch with that destination's key setting.
         # Shares the fixed-width column so its edges line up with the style
         # card and the upload panel row above it.
-        f4 = self._section_frame(tab2_wrap, "Google Drive")
+        f4 = self._section_frame(tab2_wrap, "上传平台")
         f4.master.grid(row=3, column=0, sticky="new", pady=(0, 36))
+        self.upload_platform_section = f4.master
         self.gdrive_section = f4.master
         # Trailing spacer: keeps the last card's bottom border inside the
         # scrollable viewport instead of clipped at its edge.
         ctk.CTkFrame(self.tab2_body, height=2, corner_radius=0, fg_color="transparent").pack(fill="x")
         self.gdrive_enabled_var = tk.BooleanVar(value=bool(self.settings.get("gdrive_enabled", True)))
-        self._checkbox(f4, "自动同步到 Google Drive", self.gdrive_enabled_var).grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(f4, text="文件夹 ID").grid(row=0, column=1, padx=10)
         self.sync_gdrive_var = tk.StringVar(value=str(self.settings.get("sync_gdrive", "")))
-        self._text_entry(f4, self.sync_gdrive_var, width=360).grid(row=0, column=2, padx=(6, 0))
+        self.drive_enabled_vars = {}
+        self.drive_dir_vars = {}
+        for drive in CLOUD_DRIVES:
+            self.drive_enabled_vars[drive] = tk.BooleanVar(
+                value=bool(self.settings.get(f"{drive}_enabled", False))
+            )
+            self.drive_dir_vars[drive] = tk.StringVar(
+                value=str(self.settings.get(f"{drive}_sync_dir", "") or "")
+            )
+        # Left column configures each destination, right column switches it:
+        # a switch never hides inside a config row, and a config row never
+        # carries a second meaning.
+        f4.grid_columnconfigure(0, weight=1)
+        f4.grid_columnconfigure(1, minsize=200)
+        config_col = ctk.CTkFrame(f4, fg_color="transparent")
+        config_col.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
+        switch_col = ctk.CTkFrame(f4, fg_color="transparent")
+        switch_col.grid(row=0, column=1, sticky="nsew")
+        header_font = (self.ui_font[0], self.ui_font[1] - 1, "bold")
+        ctk.CTkLabel(
+            config_col, text="配置", text_color="#86868B", font=header_font,
+        ).grid(row=0, column=0, sticky="w", pady=(0, 2))
+        ctk.CTkLabel(
+            switch_col, text="开关", text_color="#86868B", font=header_font,
+        ).grid(row=0, column=0, sticky="w", pady=(0, 2))
+        public_vars = {
+            "bili": self.bili_public_var,
+            "wechat": self.wechat_public_var,
+            "xhs": self.xhs_public_var,
+        }
+        # Two destination classes, labelled in both columns: publishing
+        # platforms and cloud drives ask for very different configuration.
+        platform_rows = (
+            [("__header__", "社交平台", None)]
+            + [("bili", "Bilibili", self.bili_enabled_var),
+               ("wechat", "微信视频号", self.wechat_enabled_var),
+               ("xhs", "小红书", self.xhs_enabled_var),
+               ("__header__", "网盘同步", None),
+               ("gdrive", "Google Drive", self.gdrive_enabled_var)]
+            + [(d, CLOUD_DRIVE_NAMES[d], self.drive_enabled_vars[d])
+               for d in CLOUD_DRIVES]
+        )
+        for row, (key, name, enabled_var) in enumerate(platform_rows, start=1):
+            if key == "__header__":
+                for col in (config_col, switch_col):
+                    ctk.CTkLabel(
+                        col, text=name, text_color="#86868B",
+                        font=(self.ui_font[0], self.ui_font[1] - 1, "bold"),
+                        anchor="w",
+                    ).grid(row=row, column=0, sticky="w", pady=(6, 2))
+                continue
+            self._checkbox(switch_col, name, enabled_var).grid(
+                row=row, column=0, sticky="w", pady=3
+            )
+            cell = ctk.CTkFrame(config_col, fg_color="transparent")
+            cell.grid(row=row, column=0, sticky="ew", pady=3)
+            ctk.CTkLabel(
+                cell, text=name, width=UPLOAD_LABEL_MIN, anchor="w",
+                text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1]),
+            ).pack(side="left")
+            if key in public_vars:
+                self._checkbox(cell, "公开发布", public_vars[key]).pack(
+                    side="left", padx=(LABEL_GAP, 0)
+                )
+            elif key == "gdrive":
+                self._text_entry(
+                    cell, self.sync_gdrive_var, width=UPLOAD_ENTRY_WIDTH,
+                    placeholder_text="文件夹 ID",
+                ).pack(side="left", padx=(LABEL_GAP, 0), fill="x", expand=True)
+            else:
+                self._text_entry(
+                    cell, self.drive_dir_vars[key], width=UPLOAD_ENTRY_WIDTH,
+                    placeholder_text=CLOUD_DRIVE_HINTS[key],
+                ).pack(side="left", padx=(LABEL_GAP, 0), fill="x", expand=True)
+                self._button(
+                    cell, "授权", lambda d=key: self._login_drive(d), width=64,
+                ).pack(side="left", padx=(6, 0))
 
 
         # 5. Log Area (Parent: tab3)
@@ -3226,7 +3392,24 @@ class AutoSubGUI:
         """One matrix row: font, size, type, text colour and stroke colour."""
         ctk.CTkLabel(frame, text=label, text_color="#1D1D1F", font=(self.ui_font[0], self.ui_font[1], "bold")).grid(row=row, column=0, sticky="e", pady=STYLE_ROW_PADY)
         self._stored_choice_var(prefix + "_font_var", font_choices, font_map)
-        self._combo(frame, variable=getattr(self, prefix + "_font_var"), values=font_choices, width=font_width).grid(row=row, column=1, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
+        if prefix == "en":
+            # The auto pairing resolves at burn time, so the resolved face is
+            # shown beside the dropdown and follows the Chinese family.
+            font_wrap = ctk.CTkFrame(frame, fg_color="transparent")
+            font_wrap.grid(row=row, column=1, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
+            self.en_font_hint = ctk.CTkLabel(
+                font_wrap, text="", text_color="#86868B",
+                font=(self.ui_font[0], self.ui_font[1] - 1),
+            )
+            # Stacked, not side by side: the matrix column width is shared by
+            # every track row, so the hint must not widen it.
+            self._combo(font_wrap, variable=getattr(self, prefix + "_font_var"), values=font_choices, width=font_width).pack(side="top", anchor="w")
+            self.en_font_hint.pack(side="top", anchor="w")
+            self.cn_font_var.trace_add("write", lambda *_a: self._sync_en_font_hint())
+            self.en_font_var.trace_add("write", lambda *_a: self._sync_en_font_hint())
+            self._sync_en_font_hint()
+        else:
+            self._combo(frame, variable=getattr(self, prefix + "_font_var"), values=font_choices, width=font_width).grid(row=row, column=1, sticky="w", padx=(LABEL_GAP, 0), pady=STYLE_ROW_PADY)
         stored_size = str(self.settings.get(prefix + "_size", "")).strip()
         if not stored_size and prefix == "note":
             # Show the size the burner would derive instead of an empty box.
@@ -3280,6 +3463,18 @@ class AutoSubGUI:
         """Which stored offset applies: the top anchor keeps its own value."""
         pos = position or normalize_sub_position(self._choice_value("sub_position_var"))
         return "top" if pos == "top" else "edge"
+
+    def _sync_en_font_hint(self):
+        """Show which face the auto English pairing currently resolves to."""
+        hint = getattr(self, "en_font_hint", None)
+        if hint is None:
+            return
+        module = ass_module()
+        if module is None or self._font_family("en_font_var") != module.EN_FONT_AUTO:
+            hint.configure(text="")
+            return
+        paired = module.pair_en_font(self._font_family("cn_font_var"))
+        hint.configure(text=f"自动 → {paired}")
 
     def _init_sub_offsets(self):
         """Seed the offset slider with the value stored for the active anchor."""
@@ -5048,6 +5243,9 @@ class AutoSubGUI:
         start = parse_preview_time(self.download_start_var.get())
         end = parse_preview_time(self.download_end_var.get()) or duration
         self.video_range.set_duration(duration, start=start, end=end)
+        # Prompt sections survive a (re)load of the preview timeline.
+        if getattr(self, "prompt_ranges", None):
+            self.video_range.set_ranges(self.prompt_ranges, self._prompt_active)
         self.preview_position_var.set(format_preview_time(self.video_range.position))
         self.preview_duration_var.set(format_preview_time(duration))
         self.preview_status_var.set("")
@@ -5236,6 +5434,16 @@ class AutoSubGUI:
                 self.cookies_path_var.set(path)
         self._sync_cookies_path_state()
     def browse_folder(self): f = filedialog.askdirectory(); self.output_dir_var.set(f) if f else None
+
+    def _login_drive(self, drive):
+        """Run a provider's OAuth login off the UI thread, streaming to the log."""
+        def run():
+            ok = login_drive(drive, log=lambda m: self.root.after(0, self.log, m))
+            mark = "✅" if ok else "⚠️"
+            self.root.after(
+                0, self.log, f"{mark} [{CLOUD_DRIVE_NAMES[drive]}] 登录流程结束"
+            )
+        threading.Thread(target=run, daemon=True).start()
 
     def get_project_env_path(self):
         return os.path.abspath(os.path.join(CURRENT_DIR, "..", "..", ".env"))
@@ -5538,6 +5746,15 @@ class AutoSubGUI:
         self.progress_stage_end = end
         self.progress_var.set(start)
 
+    def _finish_progress(self, ok=True):
+        """Terminal transition once a worker thread ends; ok flags success.
+
+        Stage markers only ever move the timeline forward, so the last stage
+        of a run has no later stage to close it out and would otherwise stay
+        pinned at "in progress" after the worker returns.
+        """
+        self.progress_stage = None
+
     def _set_stage_progress(self, percent):
         if self.progress_stage is None:
             return
@@ -5757,27 +5974,293 @@ class AutoSubGUI:
             cmd.extend(["--force-upload", *sorted(force)])
         if self.output_dir_var.get(): cmd.extend(["--output-dir", self.output_dir_var.get()])
         cmd.extend(self._download_time_args())
+        cmd.extend(self._prompt_download_cmd_args())
         # GDrive sync runs in parallel with Bilibili upload after the pipeline
         # finishes (see run_worker), so we no longer pass --sync-gdrive here.
         gdrive_folder = self.sync_gdrive_var.get().strip() if self.gdrive_enabled_var.get() else ""
+        drive_folders = self._selected_drive_folders()
 
         print(f"🚀 [GUI] Launching: {' '.join(cmd)}")
         self._persist_input_value(v)
-        threading.Thread(target=self.run_worker, args=(cmd, v, self.output_dir_var.get(), gdrive_folder, py_exe), daemon=True).start()
+        threading.Thread(
+            target=self.run_worker,
+            args=(cmd, v, self.output_dir_var.get(), gdrive_folder, py_exe, drive_folders),
+            daemon=True,
+        ).start()
 
-    def run_worker(self, cmd, input_video, output_dir, gdrive_folder="", py_exe=None):
+    def _selected_drive_folders(self):
+        """Enabled cloud drives with a configured sync folder."""
+        return {
+            drive: self.drive_dir_vars[drive].get().strip()
+            for drive in CLOUD_DRIVES
+            if self.drive_enabled_vars[drive].get()
+            and self.drive_dir_vars[drive].get().strip()
+        }
+
+    def _prompt_download_args(self):
+        """CLI flags for prompt-guided partial download, when enabled."""
+        if not getattr(self, "prompt_download_var", None) or not self.prompt_download_var.get():
+            return []
+        text = self.prompt_text_var.get().strip()
+        return ["--prompt-download", text] if text else []
+
+    def _prompt_download_cmd_args(self):
+        """Sections win over re-planning: the user already saw and edited them."""
+        if not self._prompt_download_args():
+            return []
+        if getattr(self, "prompt_ranges", None):
+            return [
+                "--download-sections",
+                ",".join(f"{s:.0f}-{e:.0f}" for s, e in self.prompt_ranges),
+            ]
+        if getattr(self, "prompt_slow_accepted", False):
+            return self._prompt_download_args()
+        return []
+
+    @staticmethod
+    def _parse_range_text(value):
+        text = str(value or "").strip()
+        if not text:
+            return None
+        if ":" in text:
+            total = 0.0
+            for chunk in text.split(":"):
+                try:
+                    total = total * 60 + float(chunk)
+                except ValueError:
+                    return None
+            return total
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+    def _set_prompt_ranges(self, ranges, active=0):
+        self.prompt_ranges = [
+            [float(s), float(e)] for s, e in ranges if float(e) > float(s)
+        ]
+        self._prompt_active = (
+            max(0, min(int(active), len(self.prompt_ranges) - 1))
+            if self.prompt_ranges else 0
+        )
+        self._render_prompt_ranges()
+        selector = getattr(self, "video_range", None)
+        if selector is not None:
+            selector.set_ranges(self.prompt_ranges, self._prompt_active)
+
+    def _on_timeline_extra_pick(self, band):
+        """Clicking a non-active band on the timeline makes it the active one."""
+        selector = getattr(self, "video_range", None)
+        if selector is None or not self.prompt_ranges:
+            return
+        ordered = sorted(tuple(r) for r in self.prompt_ranges)
+        active_value = ordered[self._prompt_active] if self._prompt_active < len(ordered) else None
+        extras = [r for r in ordered if r != active_value]
+        if band < len(extras):
+            self._prompt_active = ordered.index(extras[band])
+            selector.set_ranges(self.prompt_ranges, self._prompt_active)
+            self._render_prompt_ranges()
+
+    def _activate_prompt_range(self, index):
+        self._prompt_active = index
+        selector = getattr(self, "video_range", None)
+        if selector is not None:
+            selector.set_ranges(self.prompt_ranges, index)
+        self._render_prompt_ranges()
+
+    def _add_prompt_range(self):
+        last_end = max((r[1] for r in self.prompt_ranges), default=0.0)
+        self.prompt_ranges.append([last_end, last_end + 60.0])
+        self._set_prompt_ranges(self.prompt_ranges, len(self.prompt_ranges) - 1)
+
+    def _delete_prompt_range(self, index):
+        if 0 <= index < len(self.prompt_ranges):
+            self.prompt_ranges.pop(index)
+        self._set_prompt_ranges(
+            self.prompt_ranges,
+            min(self._prompt_active, max(0, len(self.prompt_ranges) - 1)),
+        )
+
+    def _edit_prompt_range(self, index, which, value):
+        secs = self._parse_range_text(value)
+        if secs is None or index >= len(self.prompt_ranges):
+            return
+        start, end = self.prompt_ranges[index]
+        if which == "start":
+            start = min(secs, end - 0.1)
+        else:
+            end = max(secs, start + 0.1)
+        self.prompt_ranges[index] = [start, end]
+        selector = getattr(self, "video_range", None)
+        if selector is not None:
+            selector.set_ranges(self.prompt_ranges, self._prompt_active)
+
+    def _range_button(self, parent, text, command, width):
+        return self._button(parent, text, command, width=width)
+
+    def _range_entry(self, parent, var, width):
+        return self._text_entry(parent, var, width=width)
+
+    def _range_label(self, parent, text):
+        return ctk.CTkLabel(
+            parent, text=text, text_color="#86868B",
+            font=(self.ui_font[0], self.ui_font[1] - 1),
+        )
+
+    def _render_prompt_ranges(self):
+        frame = getattr(self, "prompt_range_frame", None)
+        if frame is None:
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        if not self.prompt_ranges:
+            if frame.winfo_manager() == "grid":
+                frame.grid_remove()
+            else:
+                frame.pack_forget()
+            return
+        if frame.winfo_manager() == "":
+            if getattr(frame, "_pack_opts", None):
+                frame.pack(**frame._pack_opts)
+            else:
+                frame.grid()
+        for index, (start, end) in enumerate(self.prompt_ranges):
+            row = ctk.CTkFrame(frame, fg_color="transparent")
+            row.pack(fill="x", pady=(0, 2))
+            self._range_button(
+                row, f"片段 {index + 1}",
+                lambda i=index: self._activate_prompt_range(i), 64,
+            ).pack(side="left")
+            start_var = tk.StringVar(value=format_preview_time(start))
+            end_var = tk.StringVar(value=format_preview_time(end))
+            start_var.trace_add(
+                "write",
+                lambda *_a, i=index, v=start_var: self._edit_prompt_range(i, "start", v.get()),
+            )
+            end_var.trace_add(
+                "write",
+                lambda *_a, i=index, v=end_var: self._edit_prompt_range(i, "end", v.get()),
+            )
+            self._range_entry(row, start_var, 70).pack(side="left", padx=(8, 0))
+            self._range_label(row, "→").pack(side="left", padx=(4, 4))
+            self._range_entry(row, end_var, 70).pack(side="left")
+            self._range_label(row, format_preview_time(end - start)).pack(
+                side="left", padx=(8, 0)
+            )
+            self._range_button(
+                row, "删除", lambda i=index: self._delete_prompt_range(i), 52,
+            ).pack(side="left", padx=(8, 0))
+        self._range_button(frame, "＋ 添加片段", self._add_prompt_range, 96).pack(
+            side="left", pady=(2, 0)
+        )
+
+    def _preview_prompt_ranges(self):
+        """Probe captions, then let the LLM pick sections before anything heavy runs."""
+        url = self.input_var.get().strip()
+        if not url.startswith("http"):
+            messagebox.showwarning("Prompt 下载", "请先填入视频链接")
+            return
+        if not self.prompt_text_var.get().strip():
+            messagebox.showwarning("Prompt 下载", "请先填写 Prompt")
+            return
+        self.status_label.configure(text="🧭 正在检查平台字幕...")
+
+        def run():
+            import shutil
+            import tempfile
+            import prompt_download
+            from autosub import (
+                _prompt_download_generate,
+                fetch_captions_only,
+                get_remote_duration,
+                probe_caption_languages,
+                usable_caption_languages,
+            )
+            def log(message):
+                self.root.after(0, self.log, message)
+            langs = usable_caption_languages(probe_caption_languages(url, None, log=log))
+            duration = get_remote_duration(url, None) or 0
+            if not langs:
+                self.root.after(0, lambda: self._prompt_slow_confirm(duration))
+                return
+            tmp = tempfile.mkdtemp(prefix="autosub_prompt_")
+            try:
+                fetch_captions_only(url, tmp, None, log=log)
+                sub = next(
+                    (
+                        os.path.join(tmp, name)
+                        for name in sorted(os.listdir(tmp))
+                        if name.endswith((".en.srt", ".en.vtt", ".en-orig.srt", ".en-orig.vtt"))
+                    ),
+                    None,
+                )
+                utterances = prompt_download.load_utterances(sub or "")
+                segments = (
+                    prompt_download.select_segments(
+                        utterances,
+                        self.prompt_text_var.get().strip(),
+                        generate=_prompt_download_generate(
+                            self.llm_model_var.get(),
+                            self.vendor_map.get(self.vendor_var.get(), ""),
+                        ),
+                        log=log,
+                    )
+                    if utterances else []
+                )
+                ranges = prompt_download.merge_ranges(segments, duration=duration or None)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            self.root.after(0, lambda: self._apply_prompt_preview(ranges, langs, duration))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _apply_prompt_preview(self, ranges, langs, duration):
+        if not ranges:
+            self._prompt_slow_confirm(duration)
+            return
+        total = sum(e - s for s, e in ranges)
+        share = (
+            f"（全片 {format_preview_time(duration)} 的 {total / duration * 100:.0f}%）"
+            if duration else ""
+        )
+        self.log(
+            f"✂️ [Prompt 选段] 命中 {len(ranges)} 段，共 {format_preview_time(total)}{share}，"
+            "可在下方清单调整"
+        )
+        self.status_label.configure(text=f"✂️ 已选 {len(ranges)} 段 / {format_preview_time(total)}")
+        self._set_prompt_ranges(ranges)
+
+    def _prompt_slow_confirm(self, duration):
+        eta = f"预计按全片 {format_preview_time(duration)} 处理" if duration else "预计按全片时长处理"
+        answer = messagebox.askyesno(
+            "Prompt 下载",
+            "该平台没有可用字幕（或字幕抓取失败）。\n"
+            "Prompt 切片只能改为：整片下载 → 全片转录 → 按 Prompt 剪裁，"
+            f"{eta}。\n\n仍要继续吗？",
+        )
+        self.prompt_slow_accepted = bool(answer)
+        self.prompt_ranges = []
+        self._render_prompt_ranges()
+        self.status_label.configure(
+            text="⚠️ 无平台字幕：整片下载后剪裁" if answer else "已取消 Prompt 切片"
+        )
+
+    def run_worker(self, cmd, input_video, output_dir, gdrive_folder="", py_exe=None, drive_folders=None):
         import glob
+        drive_folders = dict(drive_folders or {})
         upload_enabled = bool(
             getattr(self, "upload_enabled_var", None)
             and self.upload_enabled_var.get()
         )
         if not upload_enabled:
             gdrive_folder = ""
+            drive_folders = {}
         # Post-pipeline upload logs are opened after the real project workdir is
         # resolved. A local input may live in Downloads while autosub.py copies
         # and burns the video under Projects.
         _log_path = None
         _log_file = None
+        run_ok = False
 
         def _persist(msg):
             """Write a message to both the GUI log panel and workflow.log."""
@@ -6026,6 +6509,30 @@ class AutoSubGUI:
                     upload_threads.append(thread)
                     thread.start()
 
+                def start_drive_job(label, drive, folder, marker):
+                    """Hand the project to a drive client's sync folder."""
+                    self.root.after(
+                        0,
+                        lambda: self.status_label.configure(text=f"📤 {label} 上传中..."),
+                    )
+
+                    def run_drive():
+                        upload_ok = upload_tree(drive, sync_dir, folder, log=_persist)
+                        if upload_ok and sync_dir:
+                            try:
+                                marker_path = os.path.join(sync_dir, marker)
+                                with open(marker_path, "w", encoding="utf-8") as marker_file:
+                                    marker_file.write("1")
+                            except Exception as marker_error:
+                                _persist(f"{label} ⚠️ 写入上传标记失败: {marker_error}")
+                        with upload_results_lock:
+                            upload_results[label] = upload_ok
+                        return upload_ok
+
+                    thread = threading.Thread(target=run_drive, daemon=True)
+                    upload_threads.append(thread)
+                    thread.start()
+
                 force_upload = self._force_upload_value()
 
                 def _forced(key):
@@ -6137,6 +6644,18 @@ class AutoSubGUI:
                             start_upload_job("☁️ [GDrive]", gdrive_cmd, ".synced")
                         else:
                             _persist(f"⚠️ 找不到 GDrive 同步脚本或凭证，跳过 Drive 同步: {sync_script}")
+                # 1b) Cloud drives: OAuth uploads over each provider's own API,
+                #     mirroring the Google Drive sync above.
+                for drive in CLOUD_DRIVES:
+                    folder = drive_folders.get(drive, "")
+                    if not folder or not sync_dir:
+                        continue
+                    marker = drive_marker(drive)
+                    label = f"☁️ [{CLOUD_DRIVE_NAMES[drive]}]"
+                    if not _forced(drive) and os.path.exists(os.path.join(sync_dir, marker)):
+                        _persist(f"{label} 已上传过 (跳过)")
+                        continue
+                    start_drive_job(label, drive, folder, marker)
                 # 2) Bilibili upload (cmd built by the canonical autosub.build_bili_cmd,
                 #    shared with the CLI and batch engine)
                 if upload_enabled and self.bili_enabled_var.get():
@@ -6284,6 +6803,7 @@ class AutoSubGUI:
                 else:
                     _persist("✅ 全部完成！")
                     self.root.after(0, lambda: self.status_label.configure(text="✅ 完成！"))
+                    run_ok = True
         except Exception as e:
             _persist(f"错误: {str(e)}")
             self.root.after(0, self.log, f"错误: {str(e)}")
@@ -6292,6 +6812,7 @@ class AutoSubGUI:
                 try: _log_file.close()
                 except: pass
             self._prune_finished_processes()
+            self.root.after(0, lambda ok=run_ok: self._finish_progress(ok))
             self.root.after(0, lambda: self._set_run_state("idle"))
             self.root.after(0, self.refresh_history)
             self.root.after(0, lambda: self._update_input_after_run(input_video))
@@ -6774,10 +7295,13 @@ class AutoSubGUI:
             ret = proc.wait()
             if ret == 0:
                 self.root.after(0, lambda: self.status_label.configure(text="✅ 净版剪除完成"))
+                self.root.after(0, lambda: self._finish_progress(True))
             else:
                 self.root.after(0, lambda: self.status_label.configure(text="❌ 净版剪除失败"))
+                self.root.after(0, lambda: self._finish_progress(False))
         except Exception as e:
             self.root.after(0, lambda: self.log(f"❌ 净版剪除异常: {e}"))
+            self.root.after(0, lambda: self._finish_progress(False))
         finally:
             if proc is not None:
                 self._unregister_process(proc)
@@ -6887,10 +7411,14 @@ class AutoSubGUI:
             "force_wechat": bool(self.force_wechat_var.get()),
             "force_xhs": bool(self.force_xhs_var.get()),
             "gdrive_enabled": self.gdrive_enabled_var.get(),
+            **{f"{d}_enabled": self.drive_enabled_vars[d].get() for d in CLOUD_DRIVES},
+            **{f"{d}_sync_dir": self.drive_dir_vars[d].get() for d in CLOUD_DRIVES},
             "transcription_enabled": self.transcription_enabled_var.get(),
             "translation_enabled": self.translation_enabled_var.get(),
             "burn_enabled": self.burn_enabled_var.get(),
             "upload_enabled": self.upload_enabled_var.get(),
+            "prompt_download_enabled": bool(self.prompt_download_var.get()),
+            "prompt_download_text": self.prompt_text_var.get(),
             "wechat_enabled": self.wechat_enabled_var.get(),
             "wechat_public": self.wechat_public_var.get(),
             "bili_public": self.bili_public_var.get(),

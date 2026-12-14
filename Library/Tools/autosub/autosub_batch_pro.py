@@ -264,6 +264,7 @@ from autosub import (  # noqa: E402
     run_wechat_cmd,
     prepare_bili_upload_metadata,
     prepare_wechat_upload_metadata,
+    ensure_sanitized_upload,
     wrap_upload_cmd_with_sleep_guard,
     UPLOAD_STALL_TIMEOUT,
     UPLOAD_SILENCE_TIMEOUT,
@@ -1022,6 +1023,7 @@ class BatchEngine:
         self.do_bili = False
         self.do_wechat = False
         self.wechat_public = False
+        self.do_sanitize = False
         self.gdsync_id = "18iAFFSuHQmZlxVN0dri1Gbje9SmpS96f"
         self.playlist_title = sub_dir_name or "AutoSub Batch Pro"
         self.quality = "high"
@@ -1402,6 +1404,7 @@ class BatchEngine:
                 flat_data = {**tasks_data, "global_pause": self.res.global_pause,
                              "bili": self.do_bili, "gdsync": self.do_gdsync,
                              "wechat": self.do_wechat, "wechat_public": self.wechat_public,
+                             "sanitize": self.do_sanitize,
                              **cookie_state}
                 with open(self.state_file, "w", encoding="utf-8") as f:
                     json.dump(flat_data, f, ensure_ascii=False, indent=2)
@@ -1615,6 +1618,7 @@ class BatchEngine:
                 self.do_gdsync = bool(data.get("gdsync", self.do_gdsync))
                 self.do_wechat = bool(data.get("wechat", self.do_wechat))
                 self.wechat_public = bool(data.get("wechat_public", self.wechat_public))
+                self.do_sanitize = bool(data.get("sanitize", self.do_sanitize))
                 browser_cookie = data.get("browser")
                 cookie_file = data.get("cookies") or data.get("cookie_path")
                 if browser_cookie in BROWSER_COOKIE_NAMES:
@@ -1752,6 +1756,7 @@ class BatchEngine:
                 self.do_gdsync = bool(data.get("gdsync", self.do_gdsync))
                 self.do_wechat = bool(data.get("wechat", self.do_wechat))
                 self.wechat_public = bool(data.get("wechat_public", self.wechat_public))
+                self.do_sanitize = bool(data.get("sanitize", self.do_sanitize))
 
             with self.lock:
                 for uid_str, d in tasks_source.items():
@@ -2839,6 +2844,33 @@ class BatchEngine:
                                 f"视频号上传未启动：{wx_skip_reason}"
                             )
 
+                        # Desensitization must finish before any metadata preflight:
+                        # the metadata prompt is exactly what the provider-side
+                        # content filter screens, so it has to be built from the
+                        # starred track. If no net version comes out, public uploads
+                        # stop and only the local original remains.
+                        if self.do_sanitize and (need_bi or need_wx):
+                            def _sanitize_log(message):
+                                logger.info(f"Task {task.uid} | DS | {message}")
+
+                            sanitized = ensure_sanitized_upload(
+                                workdir,
+                                on_log=_sanitize_log,
+                                title=task.title,
+                                allow_subprocess=True,
+                                settings=self._load_global_settings(),
+                            )
+                            if sanitized is None:
+                                logger.error(
+                                    f"Task {task.uid} | DS | 敏感内容扫描未完成，"
+                                    "已停止公开平台上传（本地原版保留）"
+                                )
+                                upload_failure_reasons.append(
+                                    "上传脱敏扫描失败，B站/视频号上传未启动"
+                                )
+                                need_bi = False
+                                need_wx = False
+
                         bili_cmd = None
                         if need_bi:
                             def _bili_metadata_log(message):
@@ -3153,6 +3185,30 @@ class BatchEngine:
             return "失败 (GD)"
         return "失败 (上传)"
 
+    def _sanitized_upload_ready(self, workdir) -> bool:
+        """Gate a single-stage upload on the desensitized deliverable.
+
+        A lone BI/WX retry goes through _build_bili_cmd/_build_wechat_cmd instead
+        of the overlapping pipeline, so it needs the same guard: when the project
+        asked for desensitization, never let the unredacted hardsub reach a
+        public platform. ensure_sanitized_upload is idempotent, so this reuses
+        the existing net version when the inputs have not changed.
+        """
+        if not self.do_sanitize:
+            return True
+        sanitized = ensure_sanitized_upload(
+            workdir,
+            on_log=lambda msg: logger.info(f"DS | {msg}"),
+            allow_subprocess=True,
+            settings=self._load_global_settings(),
+        )
+        if sanitized is not None:
+            return True
+        logger.error(
+            f"敏感内容扫描未完成，已停止公开平台上传（本地原版保留）: {workdir}"
+        )
+        return False
+
     def _build_bili_cmd(self, workdir, llm_model=None, llm_provider=None):
         """Build Bilibili upload command via the canonical autosub.build_bili_cmd.
 
@@ -3161,6 +3217,8 @@ class BatchEngine:
         bili_upload.py falls back to its own LLM title and a retry publishes
         different metadata than the first attempt.
         """
+        if not self._sanitized_upload_ready(workdir):
+            return None
         meta = prepare_bili_upload_metadata(
             workdir,
             llm_model=llm_model,
@@ -3212,6 +3270,8 @@ class BatchEngine:
         Mirrors the overlapping pipeline: the form title comes from wechat_title
         and the command is refused when pre-generated metadata is incomplete.
         """
+        if not self._sanitized_upload_ready(workdir):
+            return None
         meta = prepare_wechat_upload_metadata(
             workdir,
             llm_model=llm_model,
@@ -3635,6 +3695,14 @@ def main():
     parser.add_argument("--gdsync", action="store_true")
     parser.add_argument("--bili-upload", action="store_true", help="Upload each hardsub video to Bilibili (auto-generates tid/tags/desc/season per video)")
     parser.add_argument("--wechat-upload", action="store_true", help="Upload each hardsub video to WeChat Channels as a draft")
+    parser.add_argument(
+        "--sanitize-upload",
+        action="store_true",
+        help=(
+            "Publish a ClipCut-desensitized cut (sensitive words starred in the "
+            "subtitle, matching audio muted); the original hardsub stays local"
+        ),
+    )
     parser.add_argument("--wechat-public", action="store_true", help="Publish WeChat Channels uploads publicly instead of saving drafts")
     parser.add_argument("--urls", nargs="*")
     parser.add_argument("--file", help="包含 URL 列表的文本文件")
@@ -3665,6 +3733,7 @@ def main():
     engine.do_bili = args.bili_upload
     engine.do_wechat = args.wechat_upload
     engine.wechat_public = args.wechat_public
+    engine.do_sanitize = args.sanitize_upload
     engine.no_sequence = args.no_sequence
 
     # 1. 加载既有状态

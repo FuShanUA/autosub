@@ -6,6 +6,8 @@ import os
 import json
 import argparse
 import subprocess
+import copy
+import ctypes
 
 def srt_timestamp_to_ass(timestamp):
     try:
@@ -734,8 +736,117 @@ def _pop_font(family, size):
     return font
 
 
-def _pop_width(text, family, size):
+_CT_FONT_CACHE = {}
+
+
+class _CGSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+def _ct_font(family, size, bold):
+    """The CTFont libass' coretext provider builds for this family and weight.
+
+    A bare CTFontCreateWithName returns the family's default face, which for
+    two-weight families like Noteworthy is the bold one; libass asks for the
+    weight the style declares, so the descriptor must carry the same trait or
+    bounce anchors get measured on the wrong face.
+    """
+    cf, ct = _coretext_libs()
+    name = cf.CFStringCreateWithCString(None, str(family).encode("utf-8"), _CORETEXT_UTF8)
+    if not name:
+        return None
+    try:
+        font = ct.CTFontCreateWithName(name, float(size), None)
+        if font and bold:
+            traited = ct.CTFontCreateCopyWithSymbolicTraits(
+                font, float(size), None, 1, 1
+            )
+            if traited:
+                cf.CFRelease(font)
+                font = traited
+        return font
+    finally:
+        cf.CFRelease(name)
+
+
+def _coretext_width(text, family, size, bold=False):
+    """Advance width straight from CoreText, the face libass renders on macOS.
+
+    fontconfig and CoreText disagree on both substitution and weight inside a
+    family, so PIL metrics can space bounce anchors for a face libass never
+    draws. Asking CoreText for the advances keeps measurement and rendering on
+    the same glyphs.
+    """
+    cf, ct = _coretext_libs()
+    key = (family, int(size), bool(bold))
+    font = _CT_FONT_CACHE.get(key)
+    if font is None:
+        font = _ct_font(family, size, bold)
+        if font is None:
+            name = cf.CFStringCreateWithCString(None, str(family).encode("utf-8"), _CORETEXT_UTF8)
+            if not name:
+                return None
+            font = ct.CTFontCreateWithName(name, float(size), None)
+            cf.CFRelease(name)
+        _CT_FONT_CACHE[key] = font or False
+    if not font:
+        return None
+    chars = (ctypes.c_uint16 * len(text))(*[ord(c) for c in text])
+    glyphs = (ctypes.c_uint16 * len(text))()
+    if not ct.CTFontGetGlyphsForCharacters(font, chars, glyphs, len(text)):
+        return None
+    advances = (_CGSize * len(text))()
+    ct.CTFontGetAdvancesForGlyphs(font, 0, glyphs, advances, len(text))
+    return float(sum(a.width for a in advances))
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_double), ("y", ctypes.c_double),
+        ("w", ctypes.c_double), ("h", ctypes.c_double),
+    ]
+
+
+def _coretext_ink(text, family, size, bold=False):
+    """(left bearing, ink width) of ``text``: where the glyphs actually paint.
+
+    Bounce anchors a word at its centre, and handwriting families carry very
+    asymmetric side bearings, so centring on the advance drifts the ink away
+    from where libass paints it. Centring on the ink box keeps both on top of
+    each other.
+    """
+    cf, ct = _coretext_libs()
+    key = (family, int(size), bool(bold))
+    font = _CT_FONT_CACHE.get(key)
+    if font is None:
+        font = _ct_font(family, size, bold)
+        _CT_FONT_CACHE[key] = font or False
+    if not font:
+        return None
+    chars = (ctypes.c_uint16 * len(text))(*[ord(c) for c in text])
+    glyphs = (ctypes.c_uint16 * len(text))()
+    if not ct.CTFontGetGlyphsForCharacters(font, chars, glyphs, len(text)):
+        return None
+    rects = (_CGRect * len(text))()
+    ct.CTFontGetBoundingRectsForGlyphs(font, 0, glyphs, rects, len(text))
+    if not any(r.w > 0 for r in rects):
+        return None
+    left = min(r.x for r in rects)
+    right = max(r.x + r.w for r in rects)
+    if right <= left:
+        return None
+    return float(left), float(right - left)
+
+
+def _pop_width(text, family, size, bold=False):
     """Pixel width of a pop unit: measured when possible, estimated otherwise."""
+    if sys.platform == "darwin":
+        try:
+            width = _coretext_width(text, family, size, bold=bold)
+        except Exception:
+            width = None
+        if width is not None:
+            return width
     font = _pop_font(family, size)
     if font is not None:
         try:
@@ -743,6 +854,189 @@ def _pop_width(text, family, size):
         except Exception:
             pass
     return float(get_visual_length(text)) * float(size)
+
+
+# English faces that read naturally beside each Chinese family class, in
+# preference order; the first installed one wins.
+CN_EN_FONT_PAIRS = (
+    ("hand", ("HanziPen SC", "HanziPen TC", "Hannotate SC", "Hannotate TC"),
+     ("Noteworthy", "Bradley Hand")),
+    ("brush", ("Yuppy SC", "Wawati SC"),
+     ("Marker Felt", "Chalkboard SE")),
+    ("kai", ("Kaiti SC", "Kaiti TC", "STKaiti", "Xingkai SC", "Xingkai TC",
+             "BiauKai", "DFKai-SB"),
+     ("Iowan Old Style", "Palatino", "Georgia")),
+    ("serif", ("Songti SC", "Songti TC", "STSong", "Libian SC", "Libian TC",
+               "Weibei SC"),
+     ("Charter", "Georgia", "Baskerville")),
+    ("round", ("Yuanti SC",),
+     ("Chalkboard SE", "Comic Sans MS")),
+)
+CN_EN_FONT_SANS = ("Helvetica Neue", "Avenir Next", "Arial")
+EN_FONT_AUTO = "auto"
+
+_CORETEXT_UTF8 = 0x08000100
+_FAMILY_CACHE = {}
+_CORETEXT_LIBS = []
+
+
+def _coretext_libs():
+    """(CoreFoundation, CoreText) handles, loaded once per process."""
+    if not _CORETEXT_LIBS:
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        ct = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreText.framework/CoreText"
+        )
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
+        ]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFStringGetCString.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32,
+        ]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFNumberCreate.restype = ctypes.c_void_p
+        cf.CFNumberCreate.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ]
+        cf.CFDictionaryCreate.restype = ctypes.c_void_p
+        cf.CFDictionaryCreate.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        ct.CTFontDescriptorCreateWithAttributes.restype = ctypes.c_void_p
+        ct.CTFontDescriptorCreateWithAttributes.argtypes = [ctypes.c_void_p]
+        ct.CTFontCreateWithFontDescriptor.restype = ctypes.c_void_p
+        ct.CTFontCreateWithFontDescriptor.argtypes = [
+            ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p,
+        ]
+        ct.CTFontCreateWithName.restype = ctypes.c_void_p
+        ct.CTFontCreateWithName.argtypes = [
+            ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p,
+        ]
+        ct.CTFontCopyFamilyName.restype = ctypes.c_void_p
+        ct.CTFontCopyFamilyName.argtypes = [ctypes.c_void_p]
+        ct.CTFontCreateCopyWithSymbolicTraits.restype = ctypes.c_void_p
+        ct.CTFontCreateCopyWithSymbolicTraits.argtypes = [
+            ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        ct.CTFontGetGlyphsForCharacters.restype = ctypes.c_bool
+        ct.CTFontGetGlyphsForCharacters.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint16), ctypes.c_long,
+        ]
+        ct.CTFontGetAdvancesForGlyphs.restype = ctypes.c_long
+        ct.CTFontGetAdvancesForGlyphs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint16), ctypes.c_void_p, ctypes.c_long,
+        ]
+        ct.CTFontGetBoundingRectsForGlyphs.restype = ctypes.c_long
+        ct.CTFontGetBoundingRectsForGlyphs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint16), ctypes.c_void_p, ctypes.c_long,
+        ]
+        _CORETEXT_LIBS.extend((cf, ct))
+    return _CORETEXT_LIBS
+
+
+def _coretext_substitute_family(name):
+    """The family CoreText (and therefore libass on macOS) draws for ``name``.
+
+    fontconfig and libass disagree here: fc-match answers Verdana for Calibri
+    while libass' coretext provider lands on Helvetica. Measuring pop widths
+    with the fontconfig answer spaces words for a face that is never drawn,
+    so ask CoreText itself which family a name resolves to.
+    """
+    cf, ct = _coretext_libs()
+    text = cf.CFStringCreateWithCString(None, name.encode("utf-8"), _CORETEXT_UTF8)
+    if not text:
+        return None
+    font = None
+    family_ref = None
+    try:
+        font = ct.CTFontCreateWithName(text, 36.0, None)
+        if not font:
+            return None
+        family_ref = ct.CTFontCopyFamilyName(font)
+        if not family_ref:
+            return None
+        buf = ctypes.create_string_buffer(512)
+        if not cf.CFStringGetCString(family_ref, buf, 512, _CORETEXT_UTF8):
+            return None
+        return buf.value.decode("utf-8") or None
+    finally:
+        for ref in (family_ref, font, text):
+            if ref:
+                cf.CFRelease(ref)
+
+
+def _resolve_family(family):
+    """Resolved stand-in for a missing family; installed names pass through."""
+    key = str(family or "").strip()
+    if not key:
+        return key
+    if key in _FAMILY_CACHE:
+        return _FAMILY_CACHE[key]
+    resolved = key
+    if sys.platform == "darwin":
+        try:
+            resolved = _coretext_substitute_family(key) or key
+        except Exception:
+            resolved = key
+    _FAMILY_CACHE[key] = resolved
+    return resolved
+
+
+def _family_installed(family):
+    return _resolve_family(family).casefold() == str(family).casefold()
+
+
+def cn_font_category(family):
+    """Pairing class of a Chinese family; unknown names fall back to sans."""
+    name = str(family or "").strip()
+    for category, members, _pairs in CN_EN_FONT_PAIRS:
+        if any(name == m or name.startswith(m) for m in members):
+            return category
+    return "sans"
+
+
+def pair_en_font(cn_font, installed=None):
+    """First installed English face that suits the Chinese family's class."""
+    probe = installed if installed is not None else _family_installed
+    category = cn_font_category(cn_font)
+    candidates = CN_EN_FONT_SANS
+    for name, _members, pairs in CN_EN_FONT_PAIRS:
+        if name == category:
+            candidates = pairs
+            break
+    for candidate in candidates:
+        if probe(candidate):
+            return candidate
+    return candidates[-1]
+
+
+def resolve_en_font(en_font, cn_font):
+    """Concrete family for the English track; 'auto' follows the Chinese one."""
+    value = str(en_font or "").strip()
+    if value.lower() != EN_FONT_AUTO:
+        return value
+    return pair_en_font(cn_font)
+
+
+def _with_resolved_fonts(config):
+    """Shallow copy whose families are the faces libass will really render."""
+    clone = copy.copy(config)
+    clone.cn_font = _resolve_family(config.cn_font)
+    clone.en_font = _resolve_family(resolve_en_font(config.en_font, config.cn_font))
+    clone.ja_font = _resolve_family(config.ja_font or clone.en_font)
+    clone.note_font = (
+        _resolve_family(config.note_font) if config.note_font else config.note_font
+    )
+    return clone
 
 
 def _pop_units(line):
@@ -757,13 +1051,15 @@ def _pop_units(line):
     prefix = ""
     family = None
     size = None
+    bold = None
     buf = ""
 
     def flush():
         nonlocal buf
         if buf:
             units.append({"text": buf, "prefix": prefix,
-                          "family": family, "size": size, "kind": "latin"})
+                          "family": family, "size": size, "bold": bold,
+                          "kind": "latin"})
             buf = ""
 
     i = 0
@@ -782,6 +1078,9 @@ def _pop_units(line):
             m = re.search(r"\\fs(\d+)", block)
             if m:
                 size = int(m.group(1))
+            m = re.search(r"\\b(\d)", block)
+            if m:
+                bold = m.group(1) != "0"
             i = end + 1
             continue
         if line[i:i + 2] in ("\\N", "\\n"):
@@ -791,13 +1090,15 @@ def _pop_units(line):
         if ch.isspace():
             flush()
             units.append({"text": ch, "prefix": prefix,
-                          "family": family, "size": size, "kind": "space"})
+                          "family": family, "size": size, "bold": bold,
+                          "kind": "space"})
             i += 1
             continue
         if _POP_CJK_RE.match(ch):
             flush()
             units.append({"text": ch, "prefix": prefix,
-                          "family": family, "size": size, "kind": "cjk"})
+                          "family": family, "size": size, "bold": bold,
+                          "kind": "cjk"})
             i += 1
             continue
         buf += ch
@@ -806,7 +1107,7 @@ def _pop_units(line):
     return units
 
 
-def _write_pop_dialogues(f, p, lines, config, text_style, block_top):
+def _write_pop_dialogues(f, p, lines, config, block_top):
     """Emit one absolutely positioned Dialogue per pop unit.
 
     Scaling a glyph inside a shared line changes its advance width and drags
@@ -814,9 +1115,15 @@ def _write_pop_dialogues(f, p, lines, config, text_style, block_top):
     line shimmering. Anchoring each unit at its own centre with \\an5\\pos keeps
     the pop local: nothing else on the line moves, and the glyph stays put
     after it lands.
+
+    Every line carries the style it renders in, so a bilingual cue pops its
+    English line as TextEN and its Chinese line as TextCN. Popping the whole
+    cue through one style left the secondary language in the primary
+    language's font, size and colour while the anchors stayed measured for the
+    real ones, which read as recoloured glyphs piled on top of each other.
     """
     duration = (_ass_to_seconds(p['e']) - _ass_to_seconds(p['s'])) * 1000.0
-    units_per_line = [_pop_units(text) for text, _fs, _cw in lines]
+    units_per_line = [_pop_units(text) for text, _fs, _cw, _st in lines]
     total = sum(
         1 for units in units_per_line for u in units if u["kind"] != "space"
     )
@@ -828,21 +1135,29 @@ def _write_pop_dialogues(f, p, lines, config, text_style, block_top):
     pop = max(1.0, min(float(config.char_pop_fade), step))
     settle = max(0.0, min(round(pop * 0.6), step - pop))
 
-    base_family = config.cn_font if text_style == "TextCN" else config.en_font
     index = 0
     cum_y = 0.0
-    for (text, fs, _cw), units in zip(lines, units_per_line):
+    for (_text, fs, _cw, style), units in zip(lines, units_per_line):
+        base_family = config.cn_font if style == "TextCN" else config.en_font
+        base_bold = bool(
+            subtitle_type_flags(
+                config.cn_type if style == "TextCN" else config.en_type
+            )["bold"]
+        )
         line_h = int(fs * 1.35)
         cy = block_top + cum_y + line_h / 2.0
         cum_y += line_h
-        space_w = _pop_width(" ", base_family, fs)
-        widths = []
-        for u in units:
-            if u["kind"] == "space":
-                widths.append(space_w)
-            else:
-                widths.append(_pop_width(u["text"], u["family"] or base_family,
-                                         u["size"] or fs))
+        # A space is measured in the face it sits in, which inside a Chinese
+        # line is the English one once a {\fn} override has taken effect.
+        widths = [
+            _pop_width(
+                u["text"],
+                u["family"] or base_family,
+                u["size"] or fs,
+                base_bold if u["bold"] is None else u["bold"],
+            )
+            for u in units
+        ]
         x = config.width / 2.0 - sum(widths) / 2.0
         for u, w in zip(units, widths):
             cx = x + w / 2.0
@@ -854,7 +1169,7 @@ def _write_pop_dialogues(f, p, lines, config, text_style, block_top):
             peak = int(round(start + pop))
             end = int(round(peak + settle))
             f.write(
-                f"Dialogue: 1,{p['s']},{p['e']},{text_style},,0,0,0,,"
+                f"Dialogue: 1,{p['s']},{p['e']},{style},,0,0,0,,"
                 f"{u['prefix']}"
                 f"{{\\an5\\pos({cx:.0f},{cy:.0f})"
                 f"\\fscx0\\fscy0\\alpha&HFF&"
@@ -866,6 +1181,10 @@ def _write_pop_dialogues(f, p, lines, config, text_style, block_top):
 
 
 def generate_ass(parsed, output_path, config):
+    # Resolve every family once up front: a missing face must reach the ASS
+    # (and the pop-width measurement) as the substitute libass will draw, not
+    # as the name fontconfig would have swapped in behind our back.
+    config = _with_resolved_fonts(config)
     # Determine base font sizes/wraps
     fs_cn, wrap_cn = config.get_metrics('cn')
     fs_en, wrap_en = config.get_metrics('en')
@@ -1057,7 +1376,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             # --- Layout Calculation ---
             # We need to know which lines are what to calc box sizes
 
-            lines_to_draw = [] # list of (text, font_size, char_width_estimate)
+            # list of (text, font_size, char_width_estimate, style_name); the
+            # style name is what a popped line renders in, so the secondary
+            # language of a bilingual cue keeps its own font, size and colour.
+            lines_to_draw = []
 
             CHAR_W_CN_RATIO = 1.0
             CHAR_W_EN_RATIO = 0.55 # Arial is ~0.55 width of EM usually
@@ -1067,7 +1389,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     # CN First (Base Style)
                     if cn_final_txt:
                         final_content += cn_final_txt
-                        for l in cn_final_txt.split('\\N'): lines_to_draw.append((l, fs_cn, fs_cn))
+                        for l in cn_final_txt.split('\\N'): lines_to_draw.append((l, fs_cn, fs_cn, "TextCN"))
 
                     if en_final_txt:
                         if final_content: final_content += "\\N"
@@ -1078,12 +1400,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             f"\\b{en_flags['bold']}\\i{en_flags['italic']}\\bord{en_flags['outline']}}}"
                             f"{en_final_txt}"
                         )
-                        for l in en_final_txt.split('\\N'): lines_to_draw.append((l, fs_en, fs_en * CHAR_W_EN_RATIO))
+                        for l in en_final_txt.split('\\N'): lines_to_draw.append((l, fs_en, fs_en * CHAR_W_EN_RATIO, "TextEN"))
                 else:
                     # EN First (Base Style)
                     if en_final_txt:
                         final_content += en_final_txt
-                        for l in en_final_txt.split('\\N'): lines_to_draw.append((l, fs_en, fs_en * CHAR_W_EN_RATIO))
+                        for l in en_final_txt.split('\\N'): lines_to_draw.append((l, fs_en, fs_en * CHAR_W_EN_RATIO, "TextEN"))
 
                     if cn_final_txt:
                         if final_content: final_content += "\\N"
@@ -1094,17 +1416,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             f"\\b{cn_flags['bold']}\\i{cn_flags['italic']}\\bord{cn_flags['outline']}}}"
                             f"{cn_final_txt}"
                         )
-                        for l in cn_final_txt.split('\\N'): lines_to_draw.append((l, fs_cn, fs_cn))
+                        for l in cn_final_txt.split('\\N'): lines_to_draw.append((l, fs_cn, fs_cn, "TextCN"))
 
             elif config.mode == 'cn':
                 if cn_final_txt:
                     final_content = cn_final_txt
-                    for l in cn_final_txt.split('\\N'): lines_to_draw.append((l, fs_cn, fs_cn))
+                    for l in cn_final_txt.split('\\N'): lines_to_draw.append((l, fs_cn, fs_cn, "TextCN"))
 
             elif config.mode == 'en':
                 if en_final_txt:
                     final_content = en_final_txt
-                    for l in en_final_txt.split('\\N'): lines_to_draw.append((l, fs_en, fs_en * CHAR_W_EN_RATIO))
+                    for l in en_final_txt.split('\\N'): lines_to_draw.append((l, fs_en, fs_en * CHAR_W_EN_RATIO, "TextEN"))
 
             if not final_content or not final_content.strip(): continue
 
@@ -1113,7 +1435,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             total_h = 0
 
             valid_lines_count = 0
-            for txt, size, char_w in lines_to_draw:
+            for txt, size, char_w, _style in lines_to_draw:
                 # Remove tags
                 clean_txt = re.sub(r'{\\.*?}', '', txt)
                 # Strict check: remove all whitespace to see if there is actual content
@@ -1188,7 +1510,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 # Anchor the stacked lines the same way the style alignment
                 # anchors the single-line block, or the popped text would sit
                 # a padding step above the box.
-                pop_sum_h = sum(int(fs * 1.35) for _t, fs, _w in lines_to_draw)
+                pop_sum_h = sum(int(fs * 1.35) for _t, fs, _w, _st in lines_to_draw)
                 if sub_position == "top":
                     pop_top = float(v_margin)
                 elif sub_position == "middle":
@@ -1196,7 +1518,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 else:
                     pop_top = float(config.height - v_margin - pop_sum_h)
                 popped = _write_pop_dialogues(
-                    f, p, lines_to_draw, config, text_style, pop_top,
+                    f, p, lines_to_draw, config, pop_top,
                 )
             if not popped:
                 if config.char_pop:

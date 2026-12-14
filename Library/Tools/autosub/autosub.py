@@ -143,6 +143,14 @@ VENDOR_MAP["自定义 (OpenAI 兼容)"] = "custom"
 
 import multiprocessing
 import filecmp
+from cloud_drives import CLOUD_DRIVES, drive_marker, upload_tree
+import prompt_download
+from sanitize_upload import (
+    ensure_sanitized_upload,
+    find_sanitized_hardsub_video,
+    find_sanitized_subtitle,
+    sanitize_enabled,
+)
 multiprocessing.freeze_support()
 
 # --- Environment Setup (Isolation Logic) ---
@@ -482,6 +490,16 @@ def find_upload_hardsub_video(workdir):
     """BI/WX upload the ad-cut version when available, otherwise the full video."""
     return find_noads_hardsub_video(workdir) or find_hardsub_video(workdir)
 
+def find_publish_video(workdir):
+    """The video a public platform actually receives.
+
+    When desensitization ran, the starred-and-muted net version goes out and the
+    untouched hardsub stays local. Callers that derive titles or read sidecar
+    files must keep using find_upload_hardsub_video, because the net version
+    lives in ClipCut's own output directory with a different filename.
+    """
+    return find_sanitized_hardsub_video(workdir) or find_upload_hardsub_video(workdir)
+
 def build_bili_title(hardsub_path):
     """Derive a Bilibili title from a hardsub filename, capped at 80 chars."""
     title = os.path.basename(hardsub_path).replace("_hardsub", "")
@@ -571,7 +589,11 @@ def build_bili_cmd(
     _pre_generated = title is not None and desc is not None and cover_title is not None
     if title is None:
         title = build_bili_title(hardsub_path)
-    cmd = [BILI_PYTHON, "-u", BILI_SCRIPT, hardsub_path, title]
+    cmd = [
+        BILI_PYTHON, "-u", BILI_SCRIPT,
+        find_publish_video(workdir) or hardsub_path,
+        title,
+    ]
     if tid:
         cmd.extend(["--tid", str(tid)])
     if category_name:
@@ -3545,6 +3567,104 @@ def _fallback_description_from_source_title(source_title, require_chinese):
     return _translate_known_korean_source_title(value)
 
 
+_METADATA_SUBTITLE_TOPICS = (
+    ("人工智能", ("人工智能", "AI", "模型")),
+    ("风险", ("风险", "担忧", "威胁")),
+    ("安全", ("安全", "防护", "漏洞")),
+    ("治理", ("治理", "监管", "政策")),
+    ("医学", ("医学", "疾病", "治愈")),
+    ("生物学", ("生物学", "生物", "药物")),
+    ("芯片", ("芯片", "算力", "GPU")),
+    ("就业", ("就业", "岗位", "失业")),
+    ("商业", ("商业", "企业", "客户")),
+    ("数据", ("数据", "数据库", "数据治理")),
+)
+
+
+def _metadata_topics_from_subtitle(subtitle_text):
+    """Extract conservative whole-video topics from a Chinese transcript."""
+    value = re.sub(r"\s+", " ", str(subtitle_text or ""))
+    if not _contains_chinese_text(value, 8):
+        return []
+    return [
+        label
+        for label, markers in _METADATA_SUBTITLE_TOPICS
+        if any(marker in value for marker in markers)
+    ]
+
+
+def _fallback_subject_from_source_title(source_title):
+    """Extract a leading person/company subject from a publisher title."""
+    value = re.sub(r"\s+", " ", str(source_title or "")).strip().replace("_", " ")
+    if not value:
+        return ""
+    value = re.split(
+        r"\s*(?:[：:]|\s-\s|\s\|\s)\s*",
+        value,
+        maxsplit=1,
+    )[0]
+    value = re.split(
+        r"\s+(?:is|are|was|were|on|about|why|how|explains|discusses)\b",
+        value,
+        flags=re.IGNORECASE,
+        maxsplit=1,
+    )[0]
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9&.-]*", value)
+    if not tokens:
+        return value if _contains_chinese_text(value, 2) else ""
+    if tokens[0].casefold() in _TITLE_LATIN_STOPWORDS:
+        return ""
+    subject_tokens = []
+    for token in tokens:
+        if token.casefold() in _TITLE_LATIN_STOPWORDS:
+            break
+        if len(subject_tokens) >= 3:
+            break
+        subject_tokens.append(token)
+    return " ".join(subject_tokens)
+
+
+def _fallback_description_from_source_context(source_title, source_context, subtitle_text):
+    """Build a grounded Chinese summary when metadata LLM calls are blocked."""
+    topics = _metadata_topics_from_subtitle(subtitle_text)
+    if not topics:
+        return ""
+    channel = re.sub(r"\s+", " ", str((source_context or {}).get("channel") or "")).strip()
+    source = re.sub(r"\s+", " ", str(source_title or "")).strip()
+    if not source:
+        return ""
+    origin = f"本期视频来自{channel}" if channel else "本期视频"
+    topic_text = "、".join(topics[:4])
+    return (
+        f"{origin}，原标题为{source}。"
+        f"字幕内容显示，讨论围绕{topic_text}展开。"
+    )
+
+
+def _fallback_bili_title_from_source_context(source_title, subtitle_text, max_chars):
+    """Use the publisher subject and transcript topics as an offline title."""
+    topics = _metadata_topics_from_subtitle(subtitle_text)
+    subject = _fallback_subject_from_source_title(source_title)
+    if not topics or not subject:
+        return ""
+    topic_text = "与".join(topics[:2])
+    candidate = f"{subject}谈{topic_text}"
+    return normalize_bili_upload_title(candidate, max_chars=max_chars)
+
+
+def _metadata_generation_was_content_blocked(error_text):
+    """Detect provider-side content review, not ordinary model failures."""
+    value = str(error_text or "").casefold()
+    return any(
+        marker in value
+        for marker in (
+            "inappropriate content",
+            "datainspectionfailed",
+            "content filter",
+        )
+    )
+
+
 def _source_title_topic_fallback(source_title, max_chars, description=""):
     """Turn a publisher topic into a readable Chinese last-resort title."""
     value = re.sub(r"\s+", " ", str(source_title or "")).strip()
@@ -5378,12 +5498,23 @@ def generate_upload_metadata(
         source_context["source_title"] = source_title
         meta["source_title"] = source_title
 
+    # Metadata prompts are screened by a provider-side content filter, so when a
+    # desensitized track exists that is the only text the model gets to see.
+    sanitized_subtitle = find_sanitized_subtitle(workdir, "bi")
     try:
-        full_sub_text, _full_sub_path = read_full_subtitle_text(hardsub_path)
+        full_sub_text, _full_sub_path = read_full_subtitle_text(
+            hardsub_path,
+            subtitle_path=sanitized_subtitle,
+        )
         full_sub_text = _correct_known_asr_proper_nouns(full_sub_text)
         sub_text = _extract_chinese_subtitle_lines(full_sub_text)
     except Exception as e:
         _log(f"⚠️ [MetaGen] Full subtitle read failed: {e}")
+    if sanitized_subtitle:
+        _log(
+            ">>> [MetaGen] 使用脱敏字幕生成元数据: "
+            + os.path.basename(sanitized_subtitle)
+        )
 
     invalid_cached_fields = _invalidate_cached_upload_metadata(
         meta,
@@ -5421,6 +5552,7 @@ def generate_upload_metadata(
         elif "clipcut_project" in meta:
             meta.pop("clipcut_project", None)
 
+    unified = {}
     if sub_text and llm_client:
         unified = _title_engine.generate_unified_metadata(
             sub_text=sub_text,
@@ -5449,7 +5581,36 @@ def generate_upload_metadata(
             if not meta.get(field) and unified.get(field):
                 meta[field] = unified[field]
 
+    metadata_content_blocked = _metadata_generation_was_content_blocked(
+        unified.get("metadata_generation_error")
+    )
+
     # Local offline fallbacks ONLY when LLM failed to populate a field.
+    if metadata_content_blocked and not meta.get("description"):
+        local_description = _fallback_description_from_source_context(
+            source_title,
+            source_context,
+            sub_text,
+        )
+        if local_description:
+            meta["description"] = local_description
+            _log(">>> [MetaGen] 简介（来源与字幕主题兜底）: " + local_description[:60])
+
+    if metadata_content_blocked and not meta.get("title"):
+        source_context_title = _fallback_bili_title_from_source_context(
+            source_title,
+            sub_text,
+            bili_title_max_chars,
+        )
+        if source_context_title and not _metadata_title_has_quality_issue(
+            source_context_title,
+            source_title,
+            bool(sub_text),
+            meta.get("description"),
+        ):
+            meta["title"] = source_context_title
+            _log(f">>> [MetaGen] B站标题（来源主题兜底）: {source_context_title}")
+
     if not meta.get("title") and meta.get("description"):
         local_title = _fallback_bili_title_from_description(
             meta.get("description"),
@@ -5806,7 +5967,10 @@ def build_wechat_cmd(
     # Omit the title by default so wechat_upload.py generates it from the
     # subtitle. A caller can still pass a title for an explicit manual override.
     _pre_generated = title is not None and desc is not None
-    cmd = [WECHAT_PYTHON, "-u", WECHAT_SCRIPT, hardsub_path]
+    cmd = [
+        WECHAT_PYTHON, "-u", WECHAT_SCRIPT,
+        find_publish_video(workdir) or hardsub_path,
+    ]
     if title is not None:
         cmd.append(str(title))
     if desc:
@@ -5963,7 +6127,8 @@ def build_xhs_cmd(
     )
     body = build_xhs_description(desc, tags) or note_title
     cmd = [
-        XHS_PYTHON, "-u", XHS_SCRIPT, hardsub_path,
+        XHS_PYTHON, "-u", XHS_SCRIPT,
+        find_publish_video(workdir) or hardsub_path,
         note_title, body,
         "1" if public else "0",
         "1" if original else "0",
@@ -6072,9 +6237,22 @@ def run_post_processing_uploads(
     llm_model=None,
     llm_provider=None,
     force_upload=False,
+    drive_syncs=None,
+    sanitize_upload=False,
 ):
-    """Run GD/BI/WX/XHS uploads with platform-specific metadata preflight."""
+    """Run GD/BI/WX/XHS/drive uploads with platform-specific metadata preflight."""
     need_sync = bool(sync_gdrive) and not os.path.exists(os.path.join(workdir, ".synced"))
+    # Cloud drives upload over their own OAuth sessions, the same way the
+    # Google Drive skill does; each keeps its own marker so a rerun never
+    # duplicates a transfer.
+    drive_syncs = {d: f for d, f in (drive_syncs or {}).items() if d in CLOUD_DRIVES}
+    need_drives = {
+        drive: bool(folder) and (
+            _force_on(force_upload, drive)
+            or not os.path.exists(os.path.join(workdir, drive_marker(drive)))
+        )
+        for drive, folder in drive_syncs.items()
+    }
     # force_upload ignores the per-platform "already went out" markers, either
     # for every platform (True) or only for the listed ones (a set).
     need_bili = bool(bili_upload) and (
@@ -6089,8 +6267,26 @@ def run_post_processing_uploads(
         _force_on(force_upload, "xiaohongshu")
         or not os.path.exists(os.path.join(workdir, ".xhs_uploaded"))
     )
-    if not any((need_sync, need_bili, need_wechat, need_xhs)):
+    if not any((need_sync, need_bili, need_wechat, need_xhs, *need_drives.values())):
         return
+
+    # Desensitization has to finish before any metadata preflight: the metadata
+    # prompt is exactly what the provider-side content filter screens, so it must
+    # be built from the starred track. When a net version was requested but could
+    # not be produced, public uploads stop and only the local original remains.
+    # The env/settings switch lets a project opt in without changing the command
+    # line, so a caller that passes nothing still honours it.
+    if not sanitize_upload:
+        sanitize_upload = sanitize_enabled()
+    if sanitize_upload and (need_bili or need_wechat or need_xhs):
+        sanitized = ensure_sanitized_upload(workdir, allow_subprocess=True)
+        if sanitized is None:
+            print(
+                "❌ [脱敏] 敏感内容扫描未完成，已停止 B站/视频号/小红书上传；"
+                "本地原版保持不变。",
+                flush=True,
+            )
+            need_bili = need_wechat = need_xhs = False
 
     bili_kwargs = {}
     wechat_kwargs = {"public": wechat_public}
@@ -6108,6 +6304,7 @@ def run_post_processing_uploads(
     wechat_result = [False]
     xhs_result = [False]
     threads = []
+    drive_results = {drive: [False] for drive in drive_syncs}
 
     if need_sync:
         def _run_sync():
@@ -6115,6 +6312,17 @@ def run_post_processing_uploads(
         sync_thread = threading.Thread(target=_run_sync, daemon=True)
         threads.append(sync_thread)
         sync_thread.start()
+
+    for drive, folder in drive_syncs.items():
+        if not need_drives.get(drive):
+            continue
+
+        def _run_drive(drive=drive, folder=folder):
+            drive_results[drive][0] = upload_tree(drive, workdir, folder)
+
+        drive_thread = threading.Thread(target=_run_drive, daemon=True)
+        threads.append(drive_thread)
+        drive_thread.start()
 
     if need_bili:
         bili_metadata = prepare_bili_upload_metadata(
@@ -6196,6 +6404,9 @@ def run_post_processing_uploads(
 
     if sync_result[0]:
         _write_upload_marker(workdir, ".synced")
+    for drive, result in drive_results.items():
+        if result[0]:
+            _write_upload_marker(workdir, drive_marker(drive))
     if bili_result[0]:
         _write_upload_marker(workdir, ".bili_uploaded")
     if wechat_result[0]:
@@ -6220,6 +6431,9 @@ def resolve_upload_targets(args):
     targets = set()
     if getattr(args, "sync_gdrive", None):
         targets.add("gdrive")
+    for drive in CLOUD_DRIVES:
+        if str(getattr(args, f"sync_{drive}", "") or "").strip():
+            targets.add(drive)
     if getattr(args, "bili_upload", False):
         targets.add("bilibili")
     if getattr(args, "wechat_upload", False):
@@ -6529,6 +6743,203 @@ def fetch_source_subtitles(url, workdir, cookies=None):
     except Exception as e:
         print(f"⚠️  Source subtitle fetch failed: {e}")
         return False
+
+
+
+def _prompt_download_generate(llm_model, llm_provider):
+    """LLM entry for caption selection, reusing the metadata client policy."""
+    def generate(prompt):
+        try:
+            from llm_utils import get_client as _get_llm_client, LLMProvider
+            llm_client = _get_llm_client()
+        except Exception:
+            return None
+        provider = None
+        try:
+            if llm_provider:
+                provider = LLMProvider(str(llm_provider).strip().lower())
+        except Exception:
+            provider = None
+        return _generate_content_with_timeout(
+            llm_client,
+            prompt,
+            model_name=llm_model,
+            provider=provider,
+            disable_thinking=True,
+        )
+    return generate
+
+
+def fetch_captions_only(url, workdir, cookies=None, log=print):
+    """Caption-only fetch, calling the vdown downloader as a library.
+
+    The vdown CLI's argv handling has proven unreliable for --subs-only, and
+    a silent fallback here would download the whole video, which is exactly
+    what prompt-download exists to avoid.
+    """
+    import importlib.util
+    path = os.path.join(TOOLS_DIR, "vdown", "download.py")
+    spec = importlib.util.spec_from_file_location("autosub_vdown", path)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        log(f"⚠️ [Prompt 下载] 载入下载器失败: {exc}")
+        return False
+    try:
+        module.download_video(
+            url,
+            cookies or module.find_cookies() or None,
+            workdir,
+            write_subs=True,
+            subs_only=True,
+            sub_langs="en.*,en-orig",
+        )
+    except Exception as exc:
+        log(f"⚠️ [Prompt 下载] 字幕抓取异常: {exc}")
+        return False
+    # The downloader's return code is not trustworthy in subs-only mode; the
+    # captions on disk are the only verdict that matters.
+    return has_source_subtitle(workdir)
+
+
+def _load_vdown_module(log=print):
+    import importlib.util
+    path = os.path.join(TOOLS_DIR, "vdown", "download.py")
+    spec = importlib.util.spec_from_file_location("autosub_vdown", path)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        log(f"⚠️ [Prompt 下载] 载入下载器失败: {exc}")
+        return None
+    return module
+
+
+def probe_caption_languages(url, cookies=None, timeout=90, log=print):
+    """Metadata-only check of which subtitle tracks the platform offers."""
+    module = _load_vdown_module(log=log)
+    if module is None:
+        return set()
+    cmd = [module.YTDLP_EXE, "--no-playlist", "--skip-download", "--list-subs", url]
+    cookies_arg = cookies or module.find_cookies()
+    if cookies_arg:
+        cmd.extend(["--cookies", str(cookies_arg)])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log("⚠️ [Prompt 下载] 字幕探针超时")
+        return set()
+    return prompt_download.parse_list_subs((proc.stdout or "") + (proc.stderr or ""))
+
+
+def usable_caption_languages(langs):
+    return sorted({l for l in langs if str(l).split("-")[0] in ("en", "zh")})
+
+def plan_prompt_download(
+    url,
+    workdir,
+    cookies,
+    prompt,
+    llm_model=None,
+    llm_provider=None,
+    log=print,
+):
+    """Pick download ranges from the platform captions before video moves."""
+    if not fetch_captions_only(url, workdir, cookies, log=log):
+        log("⚠️ [Prompt 下载] 拿不到平台字幕，回退整片下载")
+        return None
+    sub_path = next(
+        (
+            path
+            for pat in ("*.en.srt", "*.en.vtt", "*.en-orig.srt", "*.en-orig.vtt")
+            for path in glob.glob(os.path.join(workdir, pat))
+        ),
+        None,
+    )
+    utterances = prompt_download.load_utterances(sub_path or "")
+    if not utterances:
+        log("⚠️ [Prompt 下载] 字幕为空，回退整片下载")
+        return None
+    log(f"🧭 [Prompt 下载] 字幕 {len(utterances)} 行，按 Prompt 选段：{prompt}")
+    segments = prompt_download.select_segments(
+        utterances,
+        prompt,
+        generate=_prompt_download_generate(llm_model, llm_provider),
+        log=log,
+    )
+    if not segments:
+        log("⚠️ [Prompt 下载] 没有命中片段，回退整片下载")
+        return None
+    return prompt_download.merge_ranges(segments)
+
+
+def download_prompt_sections(
+    url, workdir, cookies, ranges, title=None, quick=False, source_subs=False, log=print,
+):
+    """Download only the selected sections and stitch them into one video."""
+    if len(ranges) == 1:
+        start, end = ranges[0]
+        return download_video(
+            url, workdir, cookies, quick=quick, source_subs=source_subs,
+            title=title, error_out=[],
+            start_time=f"{start:.0f}", end_time=f"{end:.0f}",
+        )
+    parts = []
+    for idx, (start, end) in enumerate(ranges, 1):
+        part_dir = os.path.join(workdir, f".prompt_part_{idx}")
+        os.makedirs(part_dir, exist_ok=True)
+        path = download_video(
+            url, part_dir, cookies, quick=quick, source_subs=source_subs,
+            title=f"{title or 'prompt'} part{idx}", error_out=[],
+            start_time=f"{start:.0f}", end_time=f"{end:.0f}",
+        )
+        if not path or not os.path.exists(path):
+            log(f"⚠️ [Prompt 下载] 第 {idx} 段下载失败")
+            return None
+        parts.append(path)
+    merged = os.path.join(
+        workdir, f"{sanitize_filename(title or os.path.basename(workdir))} [promptcut].mp4"
+    )
+    list_path = os.path.join(workdir, ".prompt_concat.txt")
+    with open(list_path, "w", encoding="utf-8") as handle:
+        for path in parts:
+            handle.write(f"file '{path}'\n")
+    proc = subprocess.run(
+        [FFMPEG_EXE, "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", merged],
+        capture_output=True, text=True,
+    )
+    os.remove(list_path)
+    if proc.returncode != 0 or not os.path.exists(merged):
+        log(f"⚠️ [Prompt 下载] 拼接失败: {(proc.stderr or '')[-300:]}")
+        return None
+    for idx in range(1, len(ranges) + 1):
+        shutil.rmtree(os.path.join(workdir, f".prompt_part_{idx}"), ignore_errors=True)
+    log(f"✅ [Prompt 下载] {len(ranges)} 段已拼接为 {os.path.basename(merged)}")
+    return merged
+
+
+def apply_prompt_subtitle_cut(workdir, video_path, ranges):
+    """Trim the fetched full captions onto the cut video's timeline."""
+    base = os.path.splitext(os.path.basename(video_path))[0]
+    full = next(
+        (
+            path
+            for pat in ("*.en.srt", "*.en.vtt")
+            for path in glob.glob(os.path.join(workdir, pat))
+        ),
+        None,
+    )
+    if not full:
+        return None
+    out = os.path.join(workdir, base + ".en.srt")
+    if os.path.abspath(full) == os.path.abspath(out):
+        return None
+    if not prompt_download.cut_subtitle(full, ranges, out):
+        return None
+    # Park the full-timeline captions so source-subtitle mode cannot pick them.
+    os.replace(full, full + ".full.txt")
+    return out
 
 def download_video(
     url,
@@ -7583,12 +7994,43 @@ def main():
     parser.add_argument("--xhs-tags", help="Xiaohongshu tags (comma separated); rendered as #hashtags in the note body")
     parser.add_argument("--xhs-collection", help="Xiaohongshu collection name (created if missing)")
     parser.add_argument(
+        "--sanitize-upload",
+        action="store_true",
+        help=(
+            "Publish a desensitized cut built by ClipCut (sensitive words starred "
+            "in the subtitle, matching audio muted); the original stays local"
+        ),
+    )
+    parser.add_argument(
         "--quick",
         action="store_true",
         help="Legacy alias for --model source-subs",
     )
     parser.add_argument("--start", help="Start time (e.g. 00:01:30 or 90)")
     parser.add_argument("--end", help="End time (e.g. 00:03:00 or 180)")
+    parser.add_argument(
+        "--prompt-download",
+        dest="prompt_download",
+        default="",
+        help="Only download the sections relevant to this prompt: captions are "
+             "fetched first, an LLM picks the time ranges, then yt-dlp pulls just "
+             "those sections (ClipCut-style topic clipping, moved before download)",
+    )
+    parser.add_argument(
+        "--prompt-fallback",
+        dest="prompt_fallback",
+        default="full",
+        choices=["full", "abort"],
+        help="When the platform offers no captions for --prompt-download: 'full' "
+             "downloads the whole video and clips after transcription, 'abort' stops",
+    )
+    parser.add_argument(
+        "--download-sections",
+        dest="download_sections",
+        default="",
+        help="Explicit download sections as '90-180,1500-1620' seconds; the GUI "
+             "passes what the user confirmed on its timeline, skipping re-planning",
+    )
     parser.add_argument("--quality", default="high", choices=["standard", "high", "lossless"], help="Burn quality (standard, high, lossless)")
     parser.add_argument("--upload-only", action="store_true", help="Skip transcription/translation/burn; only upload existing hardsub video to GDrive/Bilibili")
     parser.add_argument("--skip-transcription", action="store_true", help="Skip transcription and reuse an existing SRT file")
@@ -7598,18 +8040,22 @@ def main():
     parser.add_argument(
         "--upload-targets",
         nargs="+",
-        choices=["gdrive", "bilibili", "wechat", "xiaohongshu"],
+        choices=["gdrive", "bilibili", "wechat", "xiaohongshu", *CLOUD_DRIVES],
         help="Upload destinations; overrides the individual upload flags",
     )
     parser.add_argument(
         "--force-upload",
         nargs="*",
-        choices=["bilibili", "wechat", "xiaohongshu"],
+        choices=["bilibili", "wechat", "xiaohongshu", *CLOUD_DRIVES],
         default=None,
         metavar="PLATFORM",
         help="Re-upload even when a platform marker says it already went out; "
              "bare flag forces every enabled platform, listed names force only those",
     )
+    parser.add_argument("--sync-baidu", default=DEFAULTS.get("baidu_sync_dir", ""), help="百度网盘客户端同步目录")
+    parser.add_argument("--sync-aliyun", default=DEFAULTS.get("aliyun_sync_dir", ""), help="阿里云盘客户端同步目录")
+    parser.add_argument("--sync-onedrive", default=DEFAULTS.get("onedrive_sync_dir", ""), help="OneDrive 客户端同步目录")
+    parser.add_argument("--sync-quark", default=DEFAULTS.get("quark_sync_dir", ""), help="夸克网盘客户端同步目录")
     parser.add_argument("--multilang", action="store_true", help="Enable per-segment language detection for mixed-language videos")
     parser.add_argument(
         "--notes-level",
@@ -7692,6 +8138,12 @@ def main():
     sync_gdrive_target = args.sync_gdrive
     if "gdrive" in upload_targets and not sync_gdrive_target:
         sync_gdrive_target = DEFAULTS.get("sync_gdrive")
+    drive_sync_targets = {
+        drive: str(getattr(args, f"sync_{drive}", "") or "").strip()
+        for drive in CLOUD_DRIVES
+        if drive in upload_targets
+        and str(getattr(args, f"sync_{drive}", "") or "").strip()
+    }
 
     if args.cookies_from_browser:
         args.cookies = args.cookies_from_browser
@@ -7835,6 +8287,7 @@ def main():
         run_post_processing_uploads(
             workdir,
             sync_gdrive=sync_gdrive_target if "gdrive" in upload_targets else None,
+            drive_syncs=drive_sync_targets,
             bili_upload="bilibili" in upload_targets,
             wechat_upload="wechat" in upload_targets,
             xhs_upload="xiaohongshu" in upload_targets,
@@ -7849,6 +8302,7 @@ def main():
             llm_model=getattr(args, 'llm_model', None),
             llm_provider=getattr(args, 'llm_provider', None),
             force_upload=force_upload_targets(args),
+            sanitize_upload=getattr(args, 'sanitize_upload', False),
         )
         print("✅ Upload-only complete!", flush=True)
         return
@@ -7857,21 +8311,107 @@ def main():
     print(f"🏠 [DEV MODE] Root: {PROJECT_ROOT}")
     print(f"📦 Found FFmpeg at: {FFMPEG_EXE}")
 
+    prompt_text = str(getattr(args, "prompt_download", "") or "").strip()
+    prompt_slow = False
+
     if args.input.startswith("http"):
+        prompt_ranges = None
+        prompt_slow = False
+        sections_arg = str(getattr(args, "download_sections", "") or "").strip()
+        if sections_arg:
+            prompt_ranges = []
+            for chunk in sections_arg.split(","):
+                if "-" not in chunk:
+                    continue
+                left, _, right = chunk.partition("-")
+                start_s = parse_time_to_seconds(left.strip())
+                end_s = parse_time_to_seconds(right.strip())
+                if end_s > start_s:
+                    prompt_ranges.append((start_s, end_s))
+            if prompt_ranges:
+                prompt_text = prompt_text or "manual sections"
+                total = sum(b - a for a, b in prompt_ranges)
+                print(
+                    f"✂️ [分段下载] {len(prompt_ranges)} 段，共 "
+                    f"{prompt_download.estimate_minutes(total)}；仅下载这些片段",
+                    flush=True,
+                )
+                fetch_captions_only(args.input, workdir, args.cookies)
+                if len(prompt_ranges) == 1:
+                    args.start = f"{prompt_ranges[0][0]:.0f}"
+                    args.end = f"{prompt_ranges[0][1]:.0f}"
+        if prompt_text and not sections_arg:
+            remote_dur = get_remote_duration(args.input, args.cookies) or 0
+            langs = usable_caption_languages(probe_caption_languages(args.input, args.cookies))
+            if langs:
+                print(
+                    f"🧭 [Prompt 下载] 平台字幕可用（{', '.join(langs[:3])}）："
+                    "先按 Prompt 选段，再只下载命中片段",
+                    flush=True,
+                )
+                prompt_ranges = plan_prompt_download(
+                    args.input,
+                    workdir,
+                    args.cookies,
+                    prompt_text,
+                    llm_model=args.llm_model,
+                    llm_provider=getattr(args, "llm_provider", None),
+                )
+            if prompt_ranges:
+                total = sum(b - a for a, b in prompt_ranges)
+                share = f"，约为全片 {total / remote_dur * 100:.0f}%" if remote_dur else ""
+                print(
+                    f"✂️ [Prompt 下载] 命中 {len(prompt_ranges)} 段，共 "
+                    f"{prompt_download.estimate_minutes(total)}{share}；"
+                    "转录/翻译/烧制都只处理这些片段",
+                    flush=True,
+                )
+                if len(prompt_ranges) == 1:
+                    args.start = f"{prompt_ranges[0][0]:.0f}"
+                    args.end = f"{prompt_ranges[0][1]:.0f}"
+            else:
+                prompt_slow = True
+                eta = f"，预计按全片 {prompt_download.estimate_minutes(remote_dur)} 计" if remote_dur else ""
+                print(
+                    "⚠️ [Prompt 下载] 没有可用平台字幕（或字幕抓取失败）：改为整片下载 → "
+                    f"全片转录 → 按 Prompt 剪裁{eta}。",
+                    flush=True,
+                )
+                if str(getattr(args, "prompt_fallback", "full")) == "abort":
+                    print("❌ [Prompt 下载] 按 --prompt-fallback abort 终止", flush=True)
+                    return 1
         # For URL input, ask yt-dlp for the section directly instead of
         # downloading the full source and cutting it locally.
         download_error = []
-        video_path = download_video(
-            args.input,
-            workdir,
-            args.cookies,
-            quick=args.quick,
-            source_subs=is_source_subtitle_model(args.model),
-            title=title,
-            error_out=download_error,
-            start_time=args.start,
-            end_time=args.end,
-        )
+        if prompt_ranges and len(prompt_ranges) > 1:
+            video_path = download_prompt_sections(
+                args.input,
+                workdir,
+                args.cookies,
+                prompt_ranges,
+                title=title,
+                quick=args.quick,
+                source_subs=is_source_subtitle_model(args.model),
+            )
+            if video_path:
+                args.start = None
+                args.end = None
+        else:
+            video_path = download_video(
+                args.input,
+                workdir,
+                args.cookies,
+                quick=args.quick,
+                source_subs=is_source_subtitle_model(args.model),
+                title=title,
+                error_out=download_error,
+                start_time=args.start,
+                end_time=args.end,
+            )
+        if prompt_ranges and video_path:
+            cut_sub = apply_prompt_subtitle_cut(workdir, video_path, prompt_ranges)
+            if cut_sub:
+                print(f"✂️ [Prompt 下载] 字幕已裁剪对齐: {os.path.basename(cut_sub)}", flush=True)
         
         # Dynamic project folder renaming if title was not pre-fetched (temp fallback case)
         if video_path and os.path.exists(video_path) and not title:
@@ -8040,6 +8580,44 @@ def main():
     if not src_srt:
         print("❌ Transcription failed")
         return 1
+
+    # No platform captions: the whole video had to come down and be
+    # transcribed, so the prompt cut happens here, on local files.
+    if prompt_slow and src_srt and video_path:
+        utterances = prompt_download.load_utterances(src_srt)
+        segments = prompt_download.select_segments(
+            utterances,
+            prompt_text,
+            generate=_prompt_download_generate(
+                args.llm_model, getattr(args, "llm_provider", None)
+            ),
+        )
+        slow_ranges = (
+            prompt_download.merge_ranges(segments, duration=vid_dur or None)
+            if segments else []
+        )
+        if slow_ranges:
+            clipped_path = os.path.join(workdir, f"{base} [promptcut].mp4")
+            if prompt_download.clip_video(video_path, slow_ranges, clipped_path, FFMPEG_EXE):
+                cut_srt = os.path.join(workdir, f"{base} [promptcut].srt")
+                if prompt_download.cut_subtitle(src_srt, slow_ranges, cut_srt):
+                    src_srt = cut_srt
+                video_path = clipped_path
+                clipped = True
+                vid_dur = get_video_duration(video_path)
+                base = os.path.splitext(os.path.basename(video_path))[0]
+                expected_srt = os.path.join(workdir, base + ".srt")
+                expected_en = os.path.join(workdir, base + ".en.srt")
+                expected_cn = os.path.join(workdir, base + ".cn.srt")
+                print(
+                    f"✂️ [Prompt 下载] 全片转录后剪裁为 {len(slow_ranges)} 段 / "
+                    f"{prompt_download.estimate_minutes(vid_dur or 0)}",
+                    flush=True,
+                )
+            else:
+                print("⚠️ [Prompt 下载] 本地剪裁失败，继续使用全片", flush=True)
+        else:
+            print("⚠️ [Prompt 下载] 转录后仍未命中片段，继续使用全片", flush=True)
 
     # --- Integrated Acoustic Spellcheck Middleware ---
     has_translation = bool(local_sub_plan and not local_sub_plan.get("needs_spellcheck", True))
@@ -8257,6 +8835,7 @@ def main():
     run_post_processing_uploads(
         workdir,
         sync_gdrive=sync_gdrive_target if "gdrive" in upload_targets else None,
+        drive_syncs=drive_sync_targets,
         bili_upload="bilibili" in upload_targets,
         wechat_upload="wechat" in upload_targets,
         xhs_upload="xiaohongshu" in upload_targets,
@@ -8276,6 +8855,7 @@ def main():
         llm_model=getattr(args, 'llm_model', None),
         llm_provider=getattr(args, 'llm_provider', None),
         force_upload=force_upload_targets(args),
+        sanitize_upload=getattr(args, 'sanitize_upload', False),
     )
 
     return 0

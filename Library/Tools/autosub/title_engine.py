@@ -821,12 +821,14 @@ def generate_unified_metadata(
     )
 
     main_thesis = ""
+    generation_errors: List[str] = []
     for candidate_model in models:
         try:
             raw = call_llm(prompt, candidate_model)
             payload = _extract_json_payload(raw)
         except Exception as exc:
             _log(f"⚠️ [MetaGen] 一站式生成失败 ({candidate_model}): {exc}")
+            generation_errors.append(str(exc))
             continue
 
         main_thesis = re.sub(r"\s+", " ", str(payload.get("main_thesis") or main_thesis)).strip()
@@ -946,4 +948,6 @@ def generate_unified_metadata(
                 _log(f">>> [MetaGen] 封面标题: {result['cover_title']}")
             return result
 
+    if generation_errors and not all(result.get(k) for k in required_fields):
+        result["metadata_generation_error"] = "; ".join(generation_errors)
     return result

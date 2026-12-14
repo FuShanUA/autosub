@@ -1641,6 +1641,7 @@ def _build_notes_prompt(
     level: str,
     translated_lines: Optional[Dict[str, str]] = None,
     video_context: str = "",
+    glossary: str = "",
 ) -> str:
     density = {
         "minimal": "只注释真正生僻、不解释观众会看不懂的词",
@@ -1653,15 +1654,27 @@ def _build_notes_prompt(
 ### 全片主题（用于判断观众已知信息）
 {video_context}
 """
+    glossary_section = ""
+    if glossary:
+        glossary_section = f"""
+### 术语表（注释措辞必须与之一致）
+{glossary}
+"""
 
     return f"""你是字幕术语注释编辑。下面每行包含源文和当前译文，格式为
 [块编号] EN || CN。你的任务是判断哪些内容必须另加屏幕注释。
 
 {context_section}
+{glossary_section}
 找出中文观众大概率不认识、且译文没有解释清楚的内容，包括：
 - 国外专有名词：人名、机构、产品、地名、奖项、法案等，译名不常见或首次出现的；
 - 复杂或生僻的专业概念、行业黑话、缩写；
-- 文化梗、政治梗、典故、双关、只有本地观众懂的笑点；
+- 化用、引用或戏仿了知名作品台词、历史事件、公共人物名言的说法，以及双关、
+  政治梗、只有本地观众懂的笑点。这类内容通常是一个短语而不是单个词，字面读起来
+  完全通顺，但中文观众看不出它在套用某个出处，话里的分量或笑点就丢了。例如
+  "one company to rule them all" 化用《魔戒》的 "One Ring to rule them all"，
+  应注释点明出处；这类一律用 kind="reference"。只在确有把握认出出处时才标注，
+  认不出就不要凭猜测附会；
 - 译文只给出名称但缺少背景，导致观众无法理解因果或笑点的内容。
 - 译文中保留的陌生缩写、项目代号或机构简称；如果观众无法从上下文推断
   它是什么，应注释（AI、CEO、CFO 这类常识缩写除外）。
@@ -1670,7 +1683,12 @@ def _build_notes_prompt(
 - 全片主题里已经反复出现、观众显然已知的核心对象（例如视频主题公司的名字）；
 - 常识词汇（如 AI、Google、总统、美元）；
 - 疑似 ASR 转写错误、发音不确定或拼写不确定的词；
-- 译文已经把含义解释出来的词；
+- 译文已经给出直白中文、照着字幕读一遍就懂的词。这一条优先于上面所有"要注释"
+  的情形：判断标准不是这个词是否专业，而是观众读完这行中文字幕之后是否还缺背景，
+  不缺就不注释。例如 intel and defense 译作"情报和国防"、DOD budget 译作
+  "国防部预算"，字面即懂，都不该注释。只有特别的概念、文化梗、典故，
+  或者中文确实说不清的术语才例外。注意字面通顺不等于看得懂出处，典故和化用
+  不适用本条；
 - 有共识中文译名且应在正文中翻译的常识人名/机构（例如 Mike Tyson、HSBC）。
 
 实体判断使用“普通中文观众”基线，不使用硅谷/金融从业者基线。
@@ -1683,10 +1701,15 @@ Figma、Balyasny、Crocs、Kimberly Clark、Murad 这类名称对普通观众仍
 
 判断原则：能在正文中自然翻译或解释的，不单独注释；正文无法自然解释、
 观众又需要背景才能理解的，才单独注释。{density}。
+缩写词的注释要先给出完整中文译名，再说它做什么；术语表里已有译名的直接采用
+术语表的写法，不要另造说法，也不要只写半截（例如 FDE 写"前线部署工程师"，
+不要写成"现场部署工程师"或"部署工程师"）。
 每条解释控制在 {NOTES_MAX_NOTE_CHARS} 个汉字以内，直接说明它是什么，口语化，不写"指的是""即"这类套话，也不重复词语本身。
 同一个词全片只注释第一次出现。
 仅返回 JSON 数组（不要 markdown 围栏、不要解释），元素格式：
-{{"index": <块编号>, "term": "<原文词语>", "note": "<中文一句话解释>", "kind": "proper_noun|concept|reference", "should_annotate": true, "is_asr_error": false, "already_explained": false}}
+{{"index": <块编号>, "term": "<原文词语或短语>", "note": "<中文一句话解释>", "kind": "proper_noun|concept|reference", "should_annotate": true, "is_asr_error": false, "already_explained": false}}
+kind 取值：proper_noun 是人名机构产品地名等专有名词，concept 是专业概念或行业
+黑话，reference 是典故、化用、双关这类需要点明出处的内容。
 没有需要解释的内容时返回 []。
 
 ### 字幕：
@@ -1720,11 +1743,27 @@ def _normalize_note(item: Dict, idx_map: Dict[str, Dict]) -> Optional[Dict]:
         return None
 
 
+def _note_term_key(term: str) -> str:
+    """Dedup key for an on-screen gloss term.
+
+    Casefolds and collapses whitespace, and treats a plural acronym as the same
+    term as its singular so FDE and FDEs are glossed once instead of twice.
+    Only an all-caps stem with a lowercase plural "s" is stemmed, so AWS stays
+    AWS and ordinary English plurals keep their own meaning.
+    """
+    stripped = term.strip()
+    key = re.sub(r"\s+", " ", stripped).casefold()
+    if len(stripped) >= 3 and re.fullmatch(r"[A-Z0-9]+s", stripped):
+        key = key[:-1]
+    return key
+
+
 def detect_annotation_terms(source_lines: Dict[str, str], blocks: List[Dict],
                             client, model: str, provider=None,
                             level: str = "standard",
                             translated_lines: Optional[Dict[str, str]] = None,
-                            video_context: str = "") -> List[Dict]:
+                            video_context: str = "",
+                            glossary: str = "") -> List[Dict]:
     """Flag source terms that need a one-line Chinese gloss on screen.
 
     Scans the SOURCE transcript in windows (timings come from the source
@@ -1755,6 +1794,7 @@ def detect_annotation_terms(source_lines: Dict[str, str], blocks: List[Dict],
                     level,
                     translated_lines=translated_lines,
                     video_context=video_context,
+                    glossary=glossary,
                 ),
                 model_name=model,
                 fallback=True,
@@ -1779,7 +1819,7 @@ def detect_annotation_terms(source_lines: Dict[str, str], blocks: List[Dict],
             continue
         if item.get("is_asr_error") is True or item.get("already_explained") is True:
             continue
-        key = note["term"].lower()
+        key = _note_term_key(note["term"])
         term_tokens = note["term"].split()
         if len(term_tokens) > 1 and any(
             len(re.sub(r"[^A-Za-z0-9]", "", token)) == 1 for token in term_tokens
@@ -2388,6 +2428,10 @@ def main():
     humanizer_snippet = HUMANIZER_RULES if HUMANIZER_RULES else "Do not sound robotic."
     knowledge_snippet = ""
     trans_mode_snippet = ""
+    # Terminology only, kept separate from knowledge_snippet because the notes
+    # prompt must not inherit the translation-stage constraints. Glosses need
+    # the established Chinese wording (FDE -> 前线部署工程师), not the style rules.
+    notes_glossary = ""
 
     if untranslated_blocks:
         # Pre-load rules for efficiency
@@ -2426,6 +2470,7 @@ def main():
 - Zyphra / Thinking Machines / OpenAI: keep the established company spelling unless a standard Chinese name is explicitly required
 """
         knowledge_snippet = (knowledge_snippet or "") + PREBUILT_GLOSSARY
+        notes_glossary = PREBUILT_GLOSSARY
         knowledge_snippet = knowledge_snippet + "\n" + LEADER_TITLE_CONSTRAINT
         if conversation_profile:
             knowledge_snippet = knowledge_snippet + "\n" + conversation_profile
@@ -2437,6 +2482,7 @@ def main():
             terms_glossary = load_terms()
             if terms_glossary:
                 knowledge_snippet = knowledge_snippet + "\n" + terms_glossary
+                notes_glossary = (notes_glossary + "\n" + terms_glossary).strip()
                 print(f"📖 Loaded terms.yml glossary into translation prompt.")
 
         # Dynamic terminology scan: detect domain-specific phrases in the source
@@ -2449,6 +2495,7 @@ def main():
             dynamic_glossary = scan_source_terminology(blocks, client, target_model, provider=provider_enum)
             if dynamic_glossary:
                 knowledge_snippet = (knowledge_snippet or "") + dynamic_glossary
+                notes_glossary = (notes_glossary + "\n" + dynamic_glossary).strip()
         else:
             print("⏩ Skipping terminology scan (cached run).")
 
@@ -2815,6 +2862,7 @@ def main():
                 provider=provider_enum, level=notes_level,
                 translated_lines=translated_lines,
                 video_context=video_context,
+                glossary=notes_glossary,
             )
             written = write_annotation_outputs(notes, notes_base)
             if written:

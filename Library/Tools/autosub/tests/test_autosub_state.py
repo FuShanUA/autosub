@@ -438,6 +438,8 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui.output_dir_var = SimpleNamespace(get=lambda: "")
         gui.sync_gdrive_var = SimpleNamespace(get=lambda: "")
         gui.gdrive_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.download_start_var = SimpleNamespace(get=lambda: "")
+        gui.download_end_var = SimpleNamespace(get=lambda: "")
         gui._persist_input_value = MagicMock()
 
         with patch.object(autosub_gui.threading, "Thread") as mock_thread:
@@ -514,6 +516,8 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui.output_dir_var = SimpleNamespace(get=lambda: "")
         gui.sync_gdrive_var = SimpleNamespace(get=lambda: "")
         gui.gdrive_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.download_start_var = SimpleNamespace(get=lambda: "")
+        gui.download_end_var = SimpleNamespace(get=lambda: "")
         gui._persist_input_value = lambda _value: None
 
         with patch.object(autosub_gui.threading, "Thread") as mock_thread:
@@ -570,6 +574,48 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         gui.translation_enabled_var = SimpleNamespace(get=lambda: True)
         gui.burn_enabled_var = SimpleNamespace(get=lambda: False)
         self.assertIn("--skip-burn", gui._pipeline_stage_flags())
+
+    def test_gui_stage_flags_upload_only_when_production_stages_off(self):
+        """只上传 (upload ticked, production stages unticked) skips the pipeline."""
+        import autosub_gui
+
+        gui = autosub_gui.AutoSubGUI.__new__(autosub_gui.AutoSubGUI)
+        gui.transcription_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.translation_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.burn_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.remove_ads_var = SimpleNamespace(get=lambda: False)
+        gui.remove_sensitive_var = SimpleNamespace(get=lambda: False)
+        gui.upload_enabled_var = SimpleNamespace(get=lambda: True)
+        self.assertEqual(gui._pipeline_stage_flags(), ["--upload-only"])
+
+    def test_gui_stage_flags_upload_only_requires_upload_enabled(self):
+        """With upload unticked as well, the run is not an upload-only retry."""
+        import autosub_gui
+
+        gui = autosub_gui.AutoSubGUI.__new__(autosub_gui.AutoSubGUI)
+        gui.transcription_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.translation_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.burn_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.remove_ads_var = SimpleNamespace(get=lambda: False)
+        gui.remove_sensitive_var = SimpleNamespace(get=lambda: False)
+        gui.upload_enabled_var = SimpleNamespace(get=lambda: False)
+        self.assertEqual(
+            gui._pipeline_stage_flags(),
+            ["--skip-transcription", "--skip-translation", "--skip-burn"],
+        )
+
+    def test_gui_stage_flags_cutting_stage_blocks_upload_only(self):
+        """A ticked cutting stage still needs the pipeline output."""
+        import autosub_gui
+
+        gui = autosub_gui.AutoSubGUI.__new__(autosub_gui.AutoSubGUI)
+        gui.transcription_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.translation_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.burn_enabled_var = SimpleNamespace(get=lambda: False)
+        gui.remove_ads_var = SimpleNamespace(get=lambda: True)
+        gui.remove_sensitive_var = SimpleNamespace(get=lambda: False)
+        gui.upload_enabled_var = SimpleNamespace(get=lambda: True)
+        self.assertNotIn("--upload-only", gui._pipeline_stage_flags())
 
     def test_history_requirements_ignore_uploads_when_disabled(self):
         """A disabled upload stage must not keep completed tasks pending."""
@@ -2794,6 +2840,70 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
             if call.kwargs.get("title_style") == "plain"
         ]
         self.assertEqual(plain_title_calls, [])
+
+    def test_generate_upload_metadata_survives_content_filter_block(self):
+        """A blocked metadata LLM still gets grounded local upload fields."""
+        workdir = os.path.join(self.temp_dir, "metadata_content_filter")
+        os.makedirs(workdir)
+        hardsub = os.path.join(workdir, "video_hardsub.mp4")
+        with open(hardsub, "w") as handle:
+            handle.write("video")
+        subtitle_text = (
+            "Dario Amodei谈人工智能的发展节奏。\n"
+            "他说安全风险和治理问题必须与技术进步一起处理。\n"
+            "访谈还讨论芯片竞争、医学突破和就业影响。"
+        )
+        subtitle_title = MagicMock()
+        subtitle_title.read_full_subtitle_text.return_value = (
+            subtitle_text,
+            "subtitle.srt",
+        )
+        title_engine = MagicMock()
+        title_engine.load_source_video_context.return_value = {
+            "source_title": "Dario Amodei Is TIME’s 2026 Person of the Year",
+            "channel": "TIME",
+            "chapters": [],
+            "source_description": "",
+        }
+        title_engine.generate_unified_metadata.return_value = {
+            "metadata_generation_error": (
+                "dashscope: API Error (Status 400): "
+                "Input data may contain inappropriate content"
+            )
+        }
+
+        with patch.object(autosub, "find_upload_hardsub_video", return_value=hardsub), \
+             patch.object(
+                 autosub,
+                 "_load_llm_defaults",
+                 return_value=("glm-5.2", "dashscope"),
+             ), \
+             patch.object(
+                 autosub,
+                 "_fallback_cover_title_from_subtitle",
+                 return_value="AI要加速，也要接住风险",
+             ), \
+             patch.dict(
+                 sys.modules,
+                 {
+                     "subtitle_title": subtitle_title,
+                     "title_engine": title_engine,
+                     "llm_utils": MagicMock(get_client=lambda: MagicMock()),
+                 },
+             ):
+            metadata = autosub.generate_upload_metadata(
+                workdir,
+                source_title="Dario Amodei Is TIME’s 2026 Person of the Year",
+            )
+
+        self.assertEqual(
+            metadata["description"],
+            "本期视频来自TIME，原标题为Dario Amodei Is TIME’s 2026 Person of the Year。"
+            "字幕内容显示，讨论围绕人工智能、风险、安全、治理展开。",
+        )
+        self.assertEqual(metadata["title"], "Dario Amodei谈人工智能与风险")
+        self.assertEqual(metadata["wechat_title"], "DarioAmodei谈人工智能")
+        self.assertEqual(metadata["cover_title"], "AI要加速，也要接住风险")
 
     def test_metadata_description_proper_nouns_must_be_grounded(self):
         """A summary cannot invent or misspell subtitle proper nouns."""

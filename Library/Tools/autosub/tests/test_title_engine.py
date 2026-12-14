@@ -209,6 +209,26 @@ class TitleEngineTests(unittest.TestCase):
         self.assertLessEqual(len(res["wechat_title"]), 16)
         self.assertEqual(res["title"], "物理AI如何打通仿真与现实：世界模型与传统仿真协同路径")
 
+    def test_generate_unified_metadata_reports_content_filter_error(self):
+        video = os.path.join(self.temp_dir, "Blocked_hardsub.mp4")
+        with open(video, "w", encoding="utf-8") as handle:
+            handle.write("v")
+        llm_client = MagicMock()
+        llm_client.generate_content.side_effect = RuntimeError(
+            "API Error (Status 400): Input data may contain inappropriate content"
+        )
+
+        res = title_engine.generate_unified_metadata(
+            sub_text="讨论人工智能安全、风险和治理。",
+            full_sub_text="讨论人工智能安全、风险和治理。",
+            video_path=video,
+            llm_client=llm_client,
+            model_candidates=["glm-5.2"],
+            include_wechat=False,
+        )
+
+        self.assertIn("inappropriate content", res["metadata_generation_error"])
+
     def test_passive_clipcut_plan_never_spawns_subprocess_by_default(self):
         hardsub = os.path.join(self.temp_dir, "video_hardsub.mp4")
         subtitle = os.path.join(self.temp_dir, "video.bi.srt")

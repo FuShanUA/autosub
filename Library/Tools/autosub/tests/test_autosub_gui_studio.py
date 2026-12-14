@@ -318,6 +318,35 @@ class TestAutoSubStudioGUI(_IsolatedSettings, unittest.TestCase):
             root.destroy()
             Style.instance = None
 
+    def test_timeline_settles_when_the_run_finishes(self):
+        root, gui = self._build_studio()
+        try:
+            _card, _lbl, sub_lbl, st_lbl = gui._studio_timeline_cards["upload"]
+            gui.log("📤 开始上传到 Bilibili ...")
+            self.assertEqual(st_lbl.cget("text"), "进行中")
+            self.assertEqual(sub_lbl.cget("text"), "正在执行中...")
+
+            gui._finish_progress(True)
+            self.assertEqual(st_lbl.cget("text"), "已完成")
+            self.assertEqual(sub_lbl.cget("text"), "已完成")
+            self.assertIsNone(gui._studio_active_stage)
+
+            # A failed end settles the same card without claiming success.
+            gui._reset_progress()
+            self.assertEqual(st_lbl.cget("text"), "待命")
+            gui.log("📤 开始上传到 Bilibili ...")
+            gui._finish_progress(False)
+            self.assertEqual(st_lbl.cget("text"), "未完成")
+            self.assertEqual(sub_lbl.cget("text"), "已结束")
+
+            # Resetting straight into a stage re-activates its card.
+            gui._reset_progress(stage="upload")
+            self.assertEqual(st_lbl.cget("text"), "进行中")
+            self.assertEqual(gui._studio_active_stage, "upload")
+        finally:
+            root.destroy()
+            Style.instance = None
+
     def test_studio_timeline_styling_handles_and_interactions(self):
         from types import SimpleNamespace
 
@@ -441,7 +470,7 @@ class TestAutoSubStudioGUI(_IsolatedSettings, unittest.TestCase):
             self.assertNotEqual(off_color, on_color)
             self.assertEqual(on_color, STUDIO_PALETTES["light"]["accent"])
 
-            _card, out_sw, _sub, out_var, _pub = gui._studio_platform_cards["bili"]
+            _key, _card, out_sw, _sub, out_var, _pub = gui._studio_platform_cards["bili"]
             self.assertIsInstance(out_sw, _StudioToggleSwitch)
             self.assertEqual(out_sw.winfo_class(), "Frame")
 
@@ -651,7 +680,7 @@ class TestAutoSubStudioGUI(_IsolatedSettings, unittest.TestCase):
 
             gui.notebook.set("输出")
             root.update_idletasks()
-            _card, out_sw, _sub, out_var, _pub = gui._studio_platform_cards["bili"]
+            _key, _card, out_sw, _sub, out_var, _pub = gui._studio_platform_cards["bili"]
             self.assertIsNot(out_sw._switch_canvas, out_sw._canvas)
             out_bindings = [
                 line for line in out_sw._switch_canvas.bind("<Button-1>").splitlines()

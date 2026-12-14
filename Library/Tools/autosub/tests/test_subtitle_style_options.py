@@ -21,6 +21,12 @@ AutoSubGUI = autosub_gui.AutoSubGUI
 
 
 class SystemFontTests(unittest.TestCase):
+    def tearDown(self):
+        # The fake fc-list output must not leak into later GUI builds, or
+        # their font dropdowns would offer the canned four families only.
+        autosub_gui._SYSTEM_FONT_CACHE.clear()
+        autosub_gui._SYSTEM_FONT_LABELS.clear()
+
     def test_fontconfig_results_are_deduplicated_and_sorted(self):
         autosub_gui._SYSTEM_FONT_CACHE.clear()
         outputs = {
@@ -279,7 +285,16 @@ class StyleSectionLayoutTests(unittest.TestCase):
         self.root.destroy()
 
     def cell_width(self, row, column):
-        return int(self.content.grid_slaves(row=row, column=column)[0].cget("width"))
+        widget = self.content.grid_slaves(row=row, column=column)[0]
+        # The English row wraps its combo plus the auto-pairing hint in a
+        # transparent frame; measure the combo inside it.
+        combos = [
+            c for c in widget.winfo_children()
+            if type(c).__name__ == "CTkComboBox"
+        ]
+        if combos:
+            widget = combos[0]
+        return int(widget.cget("width"))
 
     def cell_pady(self, row, column):
         return int(self.content.grid_slaves(row=row, column=column)[0].grid_info()["pady"])

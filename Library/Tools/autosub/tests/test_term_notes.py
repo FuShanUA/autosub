@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -89,6 +90,31 @@ class DetectAnnotationTermsTests(unittest.TestCase):
         )
         self.assertEqual([n["term"] for n in notes], ["A"])
 
+    def test_min_gap_keeps_a_reference_next_to_a_kept_note(self):
+        """An allusion is not a concept; one neighbour must not suppress it."""
+        client = FakeNotesClient([
+            {"index": 1, "term": "FDE", "note": "前线部署工程师", "kind": "proper_noun"},
+            {"index": 2, "term": "one company to rule them all",
+             "note": "化用《魔戒》台词", "kind": "reference"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="standard",
+        )
+        self.assertEqual([n["term"] for n in notes],
+                         ["FDE", "one company to rule them all"])
+
+    def test_note_prompt_defines_reference_kind_and_allusion_rule(self):
+        client = FakeNotesClient([])
+        smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="rich",
+        )
+        prompt = client.prompts[0]
+        # The kind enum offered a "reference" slot that nothing ever defined,
+        # so allusions had nowhere to go and were never proposed.
+        self.assertIn("reference 是典故", prompt)
+        self.assertIn("one company to rule them all", prompt)
+        self.assertIn("原文词语或短语", prompt)
+
     def test_clustered_proper_nouns_use_both_note_lanes(self):
         client = FakeNotesClient([
             {"index": 1, "term": "Pop Cat", "note": "加密货币项目", "kind": "proper_noun"},
@@ -156,6 +182,46 @@ class DetectAnnotationTermsTests(unittest.TestCase):
 
     def test_off_level_is_not_a_budget(self):
         self.assertNotIn("off", smart_translate.NOTES_BUDGETS)
+
+    def test_plural_acronym_is_glossed_once(self):
+        """FDE and FDEs are one term; the first gloss wins."""
+        client = FakeNotesClient([
+            {"index": 1, "term": "FDE", "note": "前线部署工程师，常驻客户现场", "kind": "concept"},
+            {"index": 6, "term": "FDEs", "note": "不应再注释第二次", "kind": "proper_noun"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="rich",
+        )
+        self.assertEqual([n["term"] for n in notes], ["FDE"])
+
+    def test_note_term_key_stems_only_acronyms(self):
+        self.assertEqual(smart_translate._note_term_key("FDEs"), "fde")
+        self.assertEqual(smart_translate._note_term_key("FDE"), "fde")
+        self.assertEqual(smart_translate._note_term_key("  Foundry "), "foundry")
+        # An all-caps acronym ending in S is a term of its own, not a plural.
+        self.assertEqual(smart_translate._note_term_key("AWS"), "aws")
+        # Ordinary English plurals are not stemmed into a different word.
+        self.assertNotEqual(smart_translate._note_term_key("partners"),
+                            smart_translate._note_term_key("partner"))
+
+    def test_note_prompt_receives_glossary(self):
+        client = FakeNotesClient([])
+        smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="rich",
+            glossary='"FDE": "前线部署工程师"',
+        )
+        self.assertIn("术语表", client.prompts[0])
+        self.assertIn("前线部署工程师", client.prompts[0])
+
+    def test_note_prompt_excludes_terms_the_subtitle_already_translates(self):
+        client = FakeNotesClient([])
+        smart_translate.detect_annotation_terms(
+            self.source_lines, self.blocks, client, "m", level="rich",
+        )
+        prompt = client.prompts[0]
+        self.assertIn("照着字幕读一遍就懂", prompt)
+        self.assertIn("intel and defense", prompt)
+        self.assertIn("DOD budget", prompt)
 
     def test_translation_constraints_use_established_chinese_names(self):
         constraints = smart_translate.ALIGNMENT_CONSTRAINTS
@@ -284,6 +350,43 @@ class NoteOverlayRenderTests(unittest.TestCase):
                             "note": "常规起降构型", "kind": "concept"}], f)
             notes = srt_to_ass.parse_annotations(js)
             self.assertEqual(notes[0]["text"], "CTOL：常规起降构型")
+
+
+    def test_configured_note_size_scales_with_resolution(self):
+        notes = [{"start": 1.0, "end": 4.0, "text": "托马斯·潘恩广场是费城的老集会地"}]
+        config = self._config(notes)
+        config.note_size = "50"
+        config.width = 480
+        config.height = 852
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.ass")
+            srt_to_ass.generate_ass([], out, config)
+            with open(out, encoding="utf-8") as f:
+                ass = f.read()
+        style = next(l for l in ass.splitlines() if l.startswith("Style: NoteText"))
+        self.assertLess(int(style.split(",")[2]), 32)
+
+    def test_note_box_stays_inside_a_narrow_frame(self):
+        notes = [{
+            "start": 1.0, "end": 4.0,
+            "text": "托马斯·潘恩广场是费城的老集会地，也是这次游行的集合点",
+        }]
+        config = self._config(notes)
+        config.note_size = "50"
+        config.note_box = True
+        config.width = 480
+        config.height = 852
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.ass")
+            srt_to_ass.generate_ass([], out, config)
+            with open(out, encoding="utf-8") as f:
+                ass = f.read()
+        box_lines = [l for l in ass.splitlines() if ",NoteBox," in l]
+        self.assertTrue(box_lines)
+        coords = re.findall(r"[ml] (-?\d+) (-?\d+)", "\n".join(box_lines))
+        xs = [int(x) for x, _ in coords]
+        self.assertLessEqual(max(xs), config.width)
+        self.assertGreaterEqual(min(xs), 0)
 
 
 class SubtitleTypeAndMarginTests(unittest.TestCase):
