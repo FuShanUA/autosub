@@ -79,17 +79,19 @@ def sanitize_tool_available():
 
 
 def sanitize_enabled(settings=None):
-    """Opt-in switch: the env var wins, then settings.json, otherwise off.
+    """On by default; the env var wins, then an explicit settings.json key.
 
-Desensitization costs an LLM compliance scan plus a full re-encode, so it stays
-off unless a project asks for it, matching how remove_ads/remove_sensitive behave.
+    Publishing an unredacted cut by accident costs more than the extra compliance
+    scan and re-encode, so the default is on and callers opt out explicitly with
+    --no-sanitize-upload, AUTOSUB_SANITIZE_UPLOAD=0, or "sanitize_upload": false.
+    A settings dict without the key inherits the default rather than disabling it.
     """
     raw = os.environ.get("AUTOSUB_SANITIZE_UPLOAD", "").strip().lower()
     if raw:
         return raw in {"1", "true", "yes", "on"}
-    if isinstance(settings, dict):
-        return bool(settings.get("sanitize_upload", False))
-    return False
+    if isinstance(settings, dict) and "sanitize_upload" in settings:
+        return bool(settings.get("sanitize_upload"))
+    return True
 
 
 def sanitize_action(settings=None):
@@ -158,6 +160,17 @@ def find_bilingual_srt(workdir):
         if fn.endswith(".bi.srt") and not fn.endswith(".notes.bi.srt")
     ]
     return _newest(workdir, names)
+
+
+def sanitize_inputs_present(workdir):
+    """True when there is a clean plate and a bilingual track to desensitize.
+
+    Without both, ClipCut has nothing to re-burn the starred ASS onto. That is a
+    structural "not applicable", kept distinct from a scan that ran and failed:
+    the latter means safety is unproven and must block publishing, while the
+    former only means this project was never a candidate.
+    """
+    return bool(find_source_video(workdir)) and bool(find_bilingual_srt(workdir))
 
 
 def sanitize_dir(workdir):
@@ -370,7 +383,13 @@ def ensure_sanitized_upload(
     source_video = find_source_video(workdir)
     bi_srt = find_bilingual_srt(workdir)
     if not source_video or not bi_srt:
-        _log("⚠️ [脱敏] 缺少原始视频或 .bi.srt，本次不生成上传净版")
+        # Without a clean plate there is nothing to re-burn the starred ASS onto,
+        # so this project cannot be desensitized at all. Say what to do rather
+        # than leaving a bare warning above a blocked upload.
+        _log(
+            "⚠️ [脱敏] 缺少未压字幕的原始视频或 .bi.srt，无法生成净版；"
+            "这一支确实要发布时用 --no-sanitize-upload 显式跳过脱敏"
+        )
         return None
 
     effective_action = str(action or sanitize_action(settings))
@@ -430,3 +449,75 @@ def ensure_sanitized_upload(
         _log("✅ [脱敏] 扫描完成，未命中敏感内容，原版可直接发布")
     _log(f"    审计报告: {report_path(workdir)}")
     return pointer
+
+
+def sanitized_upload_gate(
+    workdir,
+    on_log=None,
+    force=False,
+    action=None,
+    sensitivity=None,
+    title=None,
+    remove_ads=False,
+    allow_subprocess=None,
+    settings=None,
+):
+    """Run desensitization and decide whether public uploads may proceed.
+
+    Returns ``(allow_public_upload, pointer)``:
+
+    * ``(True, pointer)`` a net version is ready, or the scan flagged nothing and
+      the original is publishable as-is.
+    * ``(False, None)`` ClipCut is installed but the scan or render failed, so
+      nothing can be proven safe to publish.
+    * ``(True, None)`` desensitization is switched off, or ClipCut is not
+      installed here, so the feature does not apply to this run.
+
+    That last case matters now that desensitization defaults to on: a machine
+    without ClipCut must not have every upload blocked by a feature it cannot
+    run. A present-but-failing ClipCut is the opposite situation, where publishing
+    the unredacted cut is exactly what the default is meant to prevent.
+    """
+    _log = on_log or (lambda msg: print(msg, flush=True))
+
+    if allow_subprocess is None:
+        allow_subprocess = sanitize_enabled(settings)
+    if not allow_subprocess:
+        pointer = (
+            load_sanitized_pointer(workdir)
+            if sanitized_is_current(workdir)
+            else None
+        )
+        return True, pointer
+
+    available, reason = sanitize_tool_available()
+    if not available:
+        _log(f"⚠️ [脱敏] {reason}，本机无法脱敏，按原版上传")
+        return True, None
+
+    if not sanitize_inputs_present(workdir):
+        _log(
+            "⚠️ [脱敏] 缺少未压字幕的原始视频或 .bi.srt，这一支无法脱敏，按原版上传"
+        )
+        return True, None
+
+    pointer = ensure_sanitized_upload(
+        workdir,
+        on_log=_log,
+        force=force,
+        action=action,
+        sensitivity=sensitivity,
+        title=title,
+        remove_ads=remove_ads,
+        allow_subprocess=True,
+        settings=settings,
+    )
+    if pointer is not None:
+        return True, pointer
+
+    _log(
+        "❌ [脱敏] ClipCut 已安装但扫描或渲染失败，无法确认内容安全，"
+        "已停止公开平台上传；本地原版保持不变。"
+        "确认这一支无需脱敏时可用 --no-sanitize-upload 跳过。"
+    )
+    return False, None

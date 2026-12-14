@@ -146,10 +146,10 @@ import filecmp
 from cloud_drives import CLOUD_DRIVES, drive_marker, upload_tree
 import prompt_download
 from sanitize_upload import (
-    ensure_sanitized_upload,
     find_sanitized_hardsub_video,
     find_sanitized_subtitle,
     sanitize_enabled,
+    sanitized_upload_gate,
 )
 multiprocessing.freeze_support()
 
@@ -498,6 +498,8 @@ def find_publish_video(workdir):
     files must keep using find_upload_hardsub_video, because the net version
     lives in ClipCut's own output directory with a different filename.
     """
+    if not sanitize_enabled():
+        return find_upload_hardsub_video(workdir)
     return find_sanitized_hardsub_video(workdir) or find_upload_hardsub_video(workdir)
 
 def build_bili_title(hardsub_path):
@@ -6238,7 +6240,7 @@ def run_post_processing_uploads(
     llm_provider=None,
     force_upload=False,
     drive_syncs=None,
-    sanitize_upload=False,
+    sanitize_upload=None,
 ):
     """Run GD/BI/WX/XHS/drive uploads with platform-specific metadata preflight."""
     need_sync = bool(sync_gdrive) and not os.path.exists(os.path.join(workdir, ".synced"))
@@ -6272,20 +6274,14 @@ def run_post_processing_uploads(
 
     # Desensitization has to finish before any metadata preflight: the metadata
     # prompt is exactly what the provider-side content filter screens, so it must
-    # be built from the starred track. When a net version was requested but could
-    # not be produced, public uploads stop and only the local original remains.
-    # The env/settings switch lets a project opt in without changing the command
-    # line, so a caller that passes nothing still honours it.
-    if not sanitize_upload:
-        sanitize_upload = sanitize_enabled()
-    if sanitize_upload and (need_bili or need_wechat or need_xhs):
-        sanitized = ensure_sanitized_upload(workdir, allow_subprocess=True)
-        if sanitized is None:
-            print(
-                "❌ [脱敏] 敏感内容扫描未完成，已停止 B站/视频号/小红书上传；"
-                "本地原版保持不变。",
-                flush=True,
-            )
+    # be built from the starred track. sanitize_upload=None means "no explicit
+    # choice", which the gate resolves from the env var and settings.json.
+    if need_bili or need_wechat or need_xhs:
+        allow_public, _pointer = sanitized_upload_gate(
+            workdir,
+            allow_subprocess=sanitize_upload,
+        )
+        if not allow_public:
             need_bili = need_wechat = need_xhs = False
 
     bili_kwargs = {}
@@ -7995,11 +7991,20 @@ def main():
     parser.add_argument("--xhs-collection", help="Xiaohongshu collection name (created if missing)")
     parser.add_argument(
         "--sanitize-upload",
+        dest="sanitize_upload",
         action="store_true",
+        default=None,
         help=(
             "Publish a desensitized cut built by ClipCut (sensitive words starred "
-            "in the subtitle, matching audio muted); the original stays local"
+            "in the subtitle, matching audio muted); the original stays local. "
+            "On by default"
         ),
+    )
+    parser.add_argument(
+        "--no-sanitize-upload",
+        dest="sanitize_upload",
+        action="store_false",
+        help="Publish the original hardsub without ClipCut desensitization",
     )
     parser.add_argument(
         "--quick",
@@ -8131,6 +8136,17 @@ def main():
     parser.add_argument("--note-box-opacity", type=int, default=DEFAULTS.get("note_box_opacity", 62), help="Glossary note background opacity percentage")
     parser.add_argument("--note-border-color", default=DEFAULTS.get("note_border_color", ""), help="Glossary note box border colour (empty: no border)")
     args = parser.parse_args()
+
+    # Normalize the desensitization decision into the environment once so every
+    # later lookup agrees with the command line. Without this, find_publish_video
+    # would keep preferring a net version produced by an earlier run even after
+    # --no-sanitize-upload asked for the original.
+    resolved_sanitize = (
+        args.sanitize_upload
+        if args.sanitize_upload is not None
+        else sanitize_enabled()
+    )
+    os.environ["AUTOSUB_SANITIZE_UPLOAD"] = "1" if resolved_sanitize else "0"
 
     upload_targets = resolve_upload_targets(args)
     if args.upload_only and args.no_upload:

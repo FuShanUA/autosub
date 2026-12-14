@@ -38,6 +38,8 @@
     "remove_ads": false,
     "remove_sensitive": false,
     "sensitive_level": "balanced",
+    "sanitize_upload": true,
+    "sanitize_action": "precise_mask",
     "ad_detector": "auto",
     "ad_cut_mode": "auto",
     "notes_level": "standard",

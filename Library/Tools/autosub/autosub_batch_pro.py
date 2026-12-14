@@ -264,10 +264,16 @@ from autosub import (  # noqa: E402
     run_wechat_cmd,
     prepare_bili_upload_metadata,
     prepare_wechat_upload_metadata,
-    ensure_sanitized_upload,
     wrap_upload_cmd_with_sleep_guard,
     UPLOAD_STALL_TIMEOUT,
     UPLOAD_SILENCE_TIMEOUT,
+)
+
+# Imported straight from the module rather than re-exported through autosub, so
+# the desensitization gate does not depend on what autosub happens to import.
+from sanitize_upload import (  # noqa: E402
+    sanitize_enabled,
+    sanitized_upload_gate,
 )
 
 BROWSER_COOKIE_NAMES = {"chrome", "firefox", "safari", "edge"}
@@ -2847,26 +2853,27 @@ class BatchEngine:
                         # Desensitization must finish before any metadata preflight:
                         # the metadata prompt is exactly what the provider-side
                         # content filter screens, so it has to be built from the
-                        # starred track. If no net version comes out, public uploads
-                        # stop and only the local original remains.
+                        # starred track. The gate distinguishes "ClipCut is not
+                        # installed here" from "ClipCut ran and failed", and only
+                        # the latter holds the public uploads back.
                         if self.do_sanitize and (need_bi or need_wx):
                             def _sanitize_log(message):
                                 logger.info(f"Task {task.uid} | DS | {message}")
 
-                            sanitized = ensure_sanitized_upload(
+                            allow_public, _pointer = sanitized_upload_gate(
                                 workdir,
                                 on_log=_sanitize_log,
                                 title=task.title,
                                 allow_subprocess=True,
                                 settings=self._load_global_settings(),
                             )
-                            if sanitized is None:
+                            if not allow_public:
                                 logger.error(
-                                    f"Task {task.uid} | DS | 敏感内容扫描未完成，"
+                                    f"Task {task.uid} | DS | 脱敏未完成，"
                                     "已停止公开平台上传（本地原版保留）"
                                 )
                                 upload_failure_reasons.append(
-                                    "上传脱敏扫描失败，B站/视频号上传未启动"
+                                    "上传脱敏未完成，B站/视频号上传未启动"
                                 )
                                 need_bi = False
                                 need_wx = False
@@ -3191,22 +3198,20 @@ class BatchEngine:
         A lone BI/WX retry goes through _build_bili_cmd/_build_wechat_cmd instead
         of the overlapping pipeline, so it needs the same guard: when the project
         asked for desensitization, never let the unredacted hardsub reach a
-        public platform. ensure_sanitized_upload is idempotent, so this reuses
-        the existing net version when the inputs have not changed.
+        public platform. The gate is idempotent, so this reuses the existing net
+        version when the inputs have not changed.
         """
         if not self.do_sanitize:
             return True
-        sanitized = ensure_sanitized_upload(
+        allow_public, _pointer = sanitized_upload_gate(
             workdir,
             on_log=lambda msg: logger.info(f"DS | {msg}"),
             allow_subprocess=True,
             settings=self._load_global_settings(),
         )
-        if sanitized is not None:
+        if allow_public:
             return True
-        logger.error(
-            f"敏感内容扫描未完成，已停止公开平台上传（本地原版保留）: {workdir}"
-        )
+        logger.error(f"脱敏未完成，已停止公开平台上传（本地原版保留）: {workdir}")
         return False
 
     def _build_bili_cmd(self, workdir, llm_model=None, llm_provider=None):
@@ -3697,11 +3702,20 @@ def main():
     parser.add_argument("--wechat-upload", action="store_true", help="Upload each hardsub video to WeChat Channels as a draft")
     parser.add_argument(
         "--sanitize-upload",
+        dest="sanitize_upload",
         action="store_true",
+        default=None,
         help=(
             "Publish a ClipCut-desensitized cut (sensitive words starred in the "
-            "subtitle, matching audio muted); the original hardsub stays local"
+            "subtitle, matching audio muted); the original hardsub stays local. "
+            "On by default"
         ),
+    )
+    parser.add_argument(
+        "--no-sanitize-upload",
+        dest="sanitize_upload",
+        action="store_false",
+        help="Publish the original hardsub without ClipCut desensitization",
     )
     parser.add_argument("--wechat-public", action="store_true", help="Publish WeChat Channels uploads publicly instead of saving drafts")
     parser.add_argument("--urls", nargs="*")
@@ -3733,7 +3747,14 @@ def main():
     engine.do_bili = args.bili_upload
     engine.do_wechat = args.wechat_upload
     engine.wechat_public = args.wechat_public
-    engine.do_sanitize = args.sanitize_upload
+    engine.do_sanitize = (
+        args.sanitize_upload
+        if args.sanitize_upload is not None
+        else sanitize_enabled(engine._load_global_settings())
+    )
+    # Publish the resolved decision process-wide so find_publish_video agrees with
+    # the flag instead of reusing a net version left over from an earlier run.
+    os.environ["AUTOSUB_SANITIZE_UPLOAD"] = "1" if engine.do_sanitize else "0"
     engine.no_sequence = args.no_sequence
 
     # 1. 加载既有状态

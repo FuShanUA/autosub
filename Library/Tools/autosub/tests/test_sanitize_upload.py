@@ -155,13 +155,32 @@ class EnsureSanitizedUploadTests(unittest.TestCase):
             handle.write(content)
         return path
 
-    def test_disabled_by_default_returns_none(self):
+    def test_enabled_by_default(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("AUTOSUB_SANITIZE_UPLOAD", None)
-            self.assertFalse(su.sanitize_enabled())
-            self.assertIsNone(
-                su.ensure_sanitized_upload(self.temp_dir, allow_subprocess=False)
+            self.assertTrue(su.sanitize_enabled())
+            self.assertTrue(su.sanitize_enabled({}))
+
+    def test_settings_and_env_can_opt_out(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AUTOSUB_SANITIZE_UPLOAD", None)
+            self.assertFalse(su.sanitize_enabled({"sanitize_upload": False}))
+            self.assertTrue(su.sanitize_enabled({"sanitize_upload": True}))
+            os.environ["AUTOSUB_SANITIZE_UPLOAD"] = "0"
+            try:
+                self.assertFalse(su.sanitize_enabled())
+                self.assertFalse(su.sanitize_enabled({"sanitize_upload": True}))
+            finally:
+                os.environ.pop("AUTOSUB_SANITIZE_UPLOAD", None)
+
+    def test_disabled_run_does_not_invoke_the_driver(self):
+        with patch.object(su, "_run_driver") as driver:
+            result = su.ensure_sanitized_upload(
+                self.temp_dir, allow_subprocess=False
             )
+
+        self.assertIsNone(result)
+        driver.assert_not_called()
 
     def test_missing_clipcut_is_reported_not_raised(self):
         logs = []
@@ -241,6 +260,131 @@ class EnsureSanitizedUploadTests(unittest.TestCase):
         self.assertEqual(driver.call_count, 1)
 
 
+class SanitizedUploadGateTests(unittest.TestCase):
+    """The gate decides whether a public upload may proceed.
+
+    Desensitization is on by default now, so the distinction that matters is
+    between "ClipCut cannot run here" (upload the original) and "ClipCut ran and
+    failed" (publish nothing, because safety is unproven).
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.source_video = self._write("Talk [abc] [1080p].mp4", b"clean-video")
+        self.source_srt = self._write("Talk [abc] [1080p].bi.srt", b"cue")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _write(self, relpath, content):
+        path = os.path.join(self.temp_dir, relpath)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(content)
+        return path
+
+    def test_missing_clipcut_allows_the_original_upload(self):
+        logs = []
+        with patch.object(
+            su, "sanitize_tool_available", return_value=(False, "没有 ClipCut")
+        ), patch.object(su, "_run_driver") as driver:
+            allow, pointer = su.sanitized_upload_gate(
+                self.temp_dir, on_log=logs.append, allow_subprocess=True
+            )
+
+        self.assertTrue(allow)
+        self.assertIsNone(pointer)
+        driver.assert_not_called()
+        self.assertTrue(any("按原版上传" in line for line in logs))
+
+    def test_missing_clean_plate_is_not_applicable_and_allows_upload(self):
+        """A project with only a hardsub cannot be re-burned, so do not brick it.
+
+        This is deliberately different from a scan that ran and failed: nothing
+        here was checked, but nothing could have been, so the upload proceeds
+        with a loud warning instead of silently stopping the pipeline.
+        """
+        hardsub_only = tempfile.mkdtemp()
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(hardsub_only, ignore_errors=True)
+        )
+        with open(os.path.join(hardsub_only, "Talk_hardsub.mp4"), "wb") as handle:
+            handle.write(b"burned")
+
+        logs = []
+        with patch.object(su, "sanitize_tool_available", return_value=(True, "")), \
+             patch.object(su, "_run_driver") as driver:
+            allow, pointer = su.sanitized_upload_gate(
+                hardsub_only, on_log=logs.append, allow_subprocess=True
+            )
+
+        self.assertTrue(allow)
+        self.assertIsNone(pointer)
+        driver.assert_not_called()
+        self.assertTrue(any("无法脱敏" in line for line in logs))
+
+    def test_inputs_present_requires_both_plate_and_bilingual_track(self):
+        self.assertTrue(su.sanitize_inputs_present(self.temp_dir))
+        os.remove(self.source_srt)
+        self.assertFalse(su.sanitize_inputs_present(self.temp_dir))
+
+    def test_failed_scan_blocks_public_upload(self):
+        logs = []
+        with patch.object(su, "sanitize_tool_available", return_value=(True, "")), \
+             patch.object(su, "_run_driver", return_value=None):
+            allow, pointer = su.sanitized_upload_gate(
+                self.temp_dir, on_log=logs.append, allow_subprocess=True
+            )
+
+        self.assertFalse(allow)
+        self.assertIsNone(pointer)
+        self.assertTrue(any("已停止公开平台上传" in line for line in logs))
+
+    def test_successful_scan_allows_upload_and_returns_pointer(self):
+        net_video = self._write("clips/net.mp4", b"net-video")
+        payload = {
+            "ok": True,
+            "video_path": net_video,
+            "segment_count": 1,
+            "audio_mute_span_count": 2,
+            "source_video": self.source_video,
+            "source_subtitle": self.source_srt,
+        }
+        with patch.object(su, "sanitize_tool_available", return_value=(True, "")), \
+             patch.object(su, "_run_driver", return_value=payload):
+            allow, pointer = su.sanitized_upload_gate(
+                self.temp_dir, allow_subprocess=True
+            )
+
+        self.assertTrue(allow)
+        self.assertIsNotNone(pointer)
+        self.assertEqual(pointer["video_path"], net_video)
+        self.assertEqual(
+            su.find_sanitized_hardsub_video(self.temp_dir), net_video
+        )
+
+    def test_switched_off_never_invokes_clipcut(self):
+        with patch.object(su, "_run_driver") as driver:
+            allow, pointer = su.sanitized_upload_gate(
+                self.temp_dir, allow_subprocess=False
+            )
+
+        self.assertTrue(allow)
+        self.assertIsNone(pointer)
+        driver.assert_not_called()
+
+    def test_default_resolution_happens_inside_the_gate(self):
+        """allow_subprocess=None must consult the env/settings default."""
+        with patch.object(su, "sanitize_enabled", return_value=False) as enabled, \
+             patch.object(su, "_run_driver") as driver:
+            allow, _pointer = su.sanitized_upload_gate(self.temp_dir)
+
+        self.assertTrue(allow)
+        enabled.assert_called_once()
+        driver.assert_not_called()
+
+
 class PublishVideoSelectionTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
@@ -252,7 +396,8 @@ class PublishVideoSelectionTests(unittest.TestCase):
         sys.modules.pop("autosub_sanitize_under_test", None)
 
     def test_publish_prefers_sanitized_then_noads_then_hardsub(self):
-        with patch.object(
+        with patch.object(self.module, "sanitize_enabled", return_value=True), \
+             patch.object(
             self.module, "find_sanitized_hardsub_video", return_value="/tmp/net.mp4"
         ), patch.object(
             self.module, "find_noads_hardsub_video", return_value="/tmp/noads.mp4"
@@ -263,7 +408,8 @@ class PublishVideoSelectionTests(unittest.TestCase):
                 self.module.find_publish_video(self.temp_dir), "/tmp/net.mp4"
             )
 
-        with patch.object(
+        with patch.object(self.module, "sanitize_enabled", return_value=True), \
+             patch.object(
             self.module, "find_sanitized_hardsub_video", return_value=None
         ), patch.object(
             self.module, "find_noads_hardsub_video", return_value="/tmp/noads.mp4"
@@ -285,6 +431,7 @@ class PublishVideoSelectionTests(unittest.TestCase):
 
         with patch.object(self.module, "BILI_SCRIPT", script), \
              patch.object(self.module, "BILI_PYTHON", python), \
+             patch.object(self.module, "sanitize_enabled", return_value=True), \
              patch.object(self.module, "find_upload_hardsub_video", return_value=local), \
              patch.object(
                  self.module, "find_sanitized_hardsub_video", return_value=net_video
@@ -303,9 +450,36 @@ class PublishVideoSelectionTests(unittest.TestCase):
 
         with patch.object(self.module, "BILI_SCRIPT", script), \
              patch.object(self.module, "BILI_PYTHON", python), \
+             patch.object(self.module, "sanitize_enabled", return_value=True), \
              patch.object(self.module, "find_upload_hardsub_video", return_value=local), \
              patch.object(
                  self.module, "find_sanitized_hardsub_video", return_value=None
+             ):
+            cmd = self.module.build_bili_cmd(self.temp_dir, title="标题")
+
+        self.assertEqual(cmd[3], local)
+
+    def test_switched_off_publishes_original_even_if_a_net_version_exists(self):
+        """--no-sanitize-upload must win over a net version left by an earlier run.
+
+        Otherwise the flag looks broken: the user asks for the original and still
+        gets the starred cut, with no way to tell why.
+        """
+        python = os.path.join(self.temp_dir, "python")
+        script = os.path.join(self.temp_dir, "bili_upload.py")
+        local = os.path.join(self.temp_dir, "Talk_hardsub.mp4")
+        for path in (python, script, local):
+            with open(path, "wb") as handle:
+                handle.write(b"1")
+
+        with patch.object(self.module, "BILI_SCRIPT", script), \
+             patch.object(self.module, "BILI_PYTHON", python), \
+             patch.object(self.module, "sanitize_enabled", return_value=False), \
+             patch.object(self.module, "find_upload_hardsub_video", return_value=local), \
+             patch.object(
+                 self.module,
+                 "find_sanitized_hardsub_video",
+                 return_value="/tmp/leftover-net.mp4",
              ):
             cmd = self.module.build_bili_cmd(self.temp_dir, title="标题")
 
