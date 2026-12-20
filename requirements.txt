@@ -1,6 +1,6 @@
 
 yt-dlp
-yt-dlp-ejs
+yt-dlp-ejs>=0.9.0
 faster-whisper
 mlx-whisper
 google-generativeai

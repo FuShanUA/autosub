@@ -140,6 +140,23 @@ class TestBiliUploadCovers(unittest.TestCase):
             )
         )
 
+    def test_new_partition_mode_maps_legacy_tid_to_human_type2(self):
+        typelist = self._typelist()
+        typelist["type_mode"] = 2
+
+        self.assertEqual(self.module.resolve_human_type2(typelist, 231), 1011)
+        self.assertEqual(self.module.resolve_human_type2(typelist, 95), 1012)
+        self.assertEqual(self.module.resolve_human_type2(typelist, 207), 1010)
+        self.assertEqual(
+            self.module.resolve_human_type2(
+                typelist, None, "科技-计算机技术 (231)"
+            ),
+            1011,
+        )
+
+        typelist["type_mode"] = 0
+        self.assertIsNone(self.module.resolve_human_type2(typelist, 231))
+
     def test_bili_covers_use_shared_platform_generator(self):
         calls = []
         wide = os.path.join(self.temp_dir, "video.cover.bili.jpg")
