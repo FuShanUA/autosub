@@ -3399,8 +3399,11 @@ async def _verify_wechat_cover_previews(page, expected_previews):
     for orientation, label in (("portrait", "个人主页"), ("share", "分享")):
         expected = expected_previews.get(orientation)
         if not expected:
-            print(f">>> 缺少{label}封面回读基准")
-            return False
+            # A portrait (9:16) video has no share-card editor at all, so the
+            # caller never produces a share baseline. Requiring one here made
+            # every vertical upload fail its post-save check and left the
+            # video stranded in the draft box.
+            continue
         result = await _verify_cover_preview_matches(page, expected, orientation)
         if result is None:
             missing_previews.append(label)
@@ -3409,10 +3412,13 @@ async def _verify_wechat_cover_previews(page, expected_previews):
         if result is False:
             print(f">>> {label}封面回读校验失败")
             return False
+    if not any(expected_previews.get(key) for key in ("portrait", "share")):
+        print(">>> 没有任何封面回读基准")
+        return False
     if missing_previews:
         print(f">>> 封面预览缺失: {', '.join(missing_previews)}；草稿已保存，不判失败")
     else:
-        print(">>> 横竖双封面均已回读确认")
+        print(">>> 封面均已回读确认")
     return True
 
 
@@ -3931,12 +3937,36 @@ def _generate_wechat_covers(video_path, title, cover_title=None):
         return None, None
 
 
-async def _wait_published(page, timeout=30):
+async def _verify_published_on_manage_page(page, title):
+    """Confirm the published video appears in the manage list."""
+    needle = str(title or "").strip()[:10]
+    if not needle:
+        return False
+    try:
+        await page.goto(
+            "https://channels.weixin.qq.com/platform/post/manage",
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        await asyncio.sleep(3)
+        return needle in await _wujie_text(page)
+    except Exception as exc:
+        print(f">>> 无法打开视频管理页核验发布结果: {exc}")
+        return False
+
+
+async def _wait_published(page, timeout=30, strict=False, title=None):
     """等待发布完成（检测成功提示或页面跳转）。"""
     print(">>> 等待发布完成...")
     start = time.time()
     while time.time() - start < timeout:
-        for indicator in ['text="发布成功"', 'text="已发布"', '[class*="success"]', '[class*="publish-success"]']:
+        for indicator in [
+            'text="发布成功"',
+            'text="已发布"',
+            'text="已发表"',
+            '[class*="success"]',
+            '[class*="publish-success"]',
+        ]:
             try:
                 if await page.locator(indicator).count() > 0:
                     print(">>> 发布成功！")
@@ -3948,6 +3978,14 @@ async def _wait_published(page, timeout=30):
             print(">>> 页面已跳转，发布可能成功")
             return True
         await asyncio.sleep(1)
+    if strict:
+        # The success toast can disappear before the poll sees it. Confirm on
+        # the manage page before reporting a failure, so a published video is
+        # not recorded as failed.
+        if title and await _verify_published_on_manage_page(page, title):
+            print(">>> 视频管理页已确认本次发布")
+            return True
+        raise RuntimeError("点击发表后未检测到发布成功提示，请到视频号助手确认是否已发布")
     print(">>> 未检测到明确的成功提示（可能已发布，建议人工确认）")
     return True  # 宽松返回，让批量流程继续
 
@@ -4217,8 +4255,8 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                     # 8. 设置可见性（公开 vs 仅自己可见）
                     resources_ready = await _wait_publish_resources_ready(page)
                     if not resources_ready:
-                        if is_public:
-                            raise RuntimeError("封面或分享卡片生成超时")
+                        # Both modes preserve the uploaded video as a draft
+                        # first; the cover sequence below reopens it.
                         await _save_draft_after_resource_timeout(
                             page, title, desc, known_drafts
                         )
@@ -4265,11 +4303,22 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                         print(">>> 存草稿完成！")
                         return True
 
-                    cover_previews = await _set_wechat_covers_for_upload(
+                    # WeChat's editor reliably accepts only one uploaded cover
+                    # per editing session, so public mode finishes both covers
+                    # through the same save/reopen cycle the draft flow uses.
+                    # The cycle ends with the finalized draft reopened in the
+                    # editor, ready to publish.
+                    if not portrait_cover or not share_cover:
+                        raise RuntimeError("微信上传需要横竖两张封面，封面生成结果不完整")
+                    cover_previews = await _set_wechat_covers_sequentially(
                         page,
                         portrait_cover,
                         share_cover,
                         cover_headline,
+                        title,
+                        desc,
+                        known_drafts,
+                        video_path=video_path,
                     )
                     # 尝试找到"公开"选项
                     try:
@@ -4299,7 +4348,7 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                         print(f">>> 保存调试截图失败: {e}")
 
                     # 10. 等待发布结果。
-                    await _wait_published(page, timeout=30)
+                    await _wait_published(page, timeout=30, strict=True, title=title)
 
                     # 11. 标记完成
                     marker = os.path.join(os.path.dirname(video_path), ".wechat_uploaded")
@@ -4319,7 +4368,7 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                         if active_exception is not None:
                             draft_state = await _draft_exists_for(page, desc)
                             ambiguous_draft_checked = draft_state is not None
-                            if draft_state:
+                            if draft_state and not is_public:
                                 marker = os.path.join(
                                     os.path.dirname(video_path), ".wechat_uploaded"
                                 )
@@ -4330,6 +4379,11 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                                     ">>> 异常后草稿箱已确认存在本次草稿；"
                                     "上传按成功记录，封面差异请用 --repair-covers "
                                     "或目视核对"
+                                )
+                            elif draft_state and is_public:
+                                print(
+                                    ">>> 异常后草稿箱存在本次草稿，但公开发布未完成；"
+                                    "视频已保存在草稿箱，可手动发表"
                                 )
                             elif draft_state is False:
                                 print(
@@ -4366,7 +4420,7 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                 draft_state = (
                     await _draft_exists_for(page, desc) if page_is_open else None
                 )
-                if draft_state:
+                if draft_state and not is_public:
                     marker = os.path.join(os.path.dirname(video_path), ".wechat_uploaded")
                     with open(marker, "w", encoding="utf-8") as handle:
                         handle.write("1")
@@ -4375,6 +4429,12 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                         "封面差异请用 --repair-covers 或目视核对"
                     )
                     return True
+                if draft_state and is_public:
+                    print(
+                        ">>> 草稿箱已确认存在本次草稿，但公开发布未完成；"
+                        "请在草稿箱手动发表，或修正后重跑"
+                    )
+                    return False
                 if draft_state is False:
                     print(
                         ">>> 草稿箱已核验，未找到本次草稿；请用 --repair-covers 或重跑，"
@@ -4598,6 +4658,106 @@ async def repair_existing_draft(
             with open(marker, "w", encoding="utf-8") as handle:
                 handle.write("1")
             print(f">>> {action}完成，草稿封面已修复！")
+            return True
+        finally:
+            try:
+                await context.close()
+            finally:
+                await profile_lock.release()
+
+
+async def publish_existing_draft(
+    video_path,
+    title=None,
+    desc=None,
+    draft_time=None,
+    headless=False,
+):
+    """Publish a draft that is already in the draft box, without re-uploading.
+
+    A run can save the draft and then fail before the publish click (a cover
+    read-back hiccup, a dropped request). Re-uploading the whole video would
+    waste the transfer and risk a duplicate, so this opens the saved draft and
+    submits it as-is.
+    """
+    if not os.path.exists(video_path):
+        print(f">>> 视频文件不存在: {video_path}")
+        return False
+
+    cached_metadata = _load_cached_upload_metadata(video_path)
+    title = _normalize_wechat_title(
+        str(title or cached_metadata.get("wechat_title") or "").strip()
+    )
+    desc = str(desc or cached_metadata.get("description") or "").strip()
+    draft_time = str(draft_time or cached_metadata.get("wechat_draft_time") or "").strip() or None
+    if not desc:
+        print(">>> 发布已有草稿需要描述文本用于匹配草稿箱条目；请传入 --desc 或提供 upload_metadata.json")
+        return False
+
+    print(f"\n{'=' * 60}")
+    print("📤 视频号草稿补发")
+    print(f"   文件: {video_path}")
+    print(f"   标题: {title or '(沿用草稿)'}")
+    print(f"   草稿时间: {draft_time or '自动匹配唯一描述'}")
+    print(f"{'=' * 60}")
+
+    from playwright.async_api import async_playwright
+    async with async_playwright() as p:
+        context, page, profile_lock = await _ensure_browser(p, headless=headless)
+        try:
+            await _goto_wechat_page(page, WECHAT_HOME_URL)
+            await asyncio.sleep(2)
+            if not await _ensure_logged_in(page, allow_qr=not headless):
+                return False
+            if not await _open_draft_list(page):
+                print(">>> 无法打开草稿箱")
+                return False
+
+            entries = await _draft_entries_all_pages(page)
+            target = _select_repair_draft_entry(entries, desc, draft_time)
+            if not target:
+                candidates = _repair_draft_candidates(entries, desc)
+                print(
+                    f">>> 描述匹配到 {len(candidates)} 条草稿，"
+                    "请用 --draft-time 指定其中一条: "
+                    + "; ".join(
+                        f"{entry.get('time')} (index={entry.get('index')})"
+                        for entry in candidates
+                    )
+                )
+                return False
+
+            print(f">>> 打开待发布草稿: {target.get('time')} (index={target.get('index')})")
+            if not await _open_draft_entry_ref(page, target):
+                return False
+            if not await _wait_cover_editor_ready(page, timeout=1800):
+                print(">>> 草稿编辑器未就绪")
+                await _save_cover_editor_debug(page)
+                return False
+            # The draft's own title is authoritative here: it may differ from the
+            # requested title after WeChat's character normalisation, and the
+            # manage-page check needs the text that was actually published.
+            draft_title = await _read_form_text(page, TITLE_SELECTORS)
+            if title and draft_title and _normalize_draft_text(draft_title) != _normalize_draft_text(title):
+                print(
+                    f">>> 草稿标题与传入标题不一致，以草稿为准: "
+                    f"草稿={draft_title!r} 传入={title!r}"
+                )
+            effective_title = draft_title or title
+            if not await _verify_required_publish_settings(page):
+                if not await _set_required_publish_settings(page):
+                    print(">>> 位置、视频标注或原创标志未设置成功")
+                    return False
+
+            action = await _click_final_action(page, True)
+            await asyncio.sleep(5)
+            print(f">>> 点击后页面: {page.url}")
+            await _wait_published(page, timeout=30, strict=True, title=effective_title)
+
+            marker = os.path.join(os.path.dirname(video_path), ".wechat_uploaded")
+            with open(marker, "w", encoding="utf-8") as handle:
+                handle.write("1")
+            print(f">>> {action}完成！")
             return True
         finally:
             try:
@@ -4874,6 +5034,11 @@ def main():
         help="改写已保存草稿的表单标题；不会重新上传视频或改动封面",
     )
     parser.add_argument(
+        "--publish-draft",
+        action="store_true",
+        help="把草稿箱里已有的草稿直接发布；不会重新上传视频",
+    )
+    parser.add_argument(
         "--list-drafts",
         action="store_true",
         help="只读列出草稿箱条目，用于核对任务与草稿是否一致",
@@ -4963,6 +5128,18 @@ def main():
         if not args.path:
             parser.error("--repair-title 需要视频文件路径")
         ok = asyncio.run(repair_existing_draft_title(
+            args.path,
+            title=args.title,
+            desc=args.desc,
+            draft_time=args.draft_time,
+            headless=args.headless,
+        ))
+        sys.exit(0 if ok else 1)
+
+    if args.publish_draft:
+        if not args.path:
+            parser.error("--publish-draft 需要视频文件路径")
+        ok = asyncio.run(publish_existing_draft(
             args.path,
             title=args.title,
             desc=args.desc,

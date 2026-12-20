@@ -2094,6 +2094,40 @@ class TestWechatUploadTitle(unittest.TestCase):
 
         self.assertFalse(ok)
 
+    def test_vertical_video_verifies_only_the_portrait_cover(self):
+        """A 9:16 video has no share-card editor, so no share baseline exists."""
+        seen = []
+
+        async def fake_verify(page, expected, orientation):
+            seen.append(orientation)
+            return True
+
+        with patch.object(
+            self.module, "_verify_cover_preview_matches", fake_verify
+        ):
+            ok = asyncio.run(
+                self.module._verify_wechat_cover_previews(
+                    object(),
+                    {"portrait": {"local_path": "/tmp/portrait.jpg"}},
+                )
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(seen, ["portrait"])
+
+    def test_no_cover_baseline_at_all_is_failure(self):
+        async def fake_verify(page, expected, orientation):
+            return True
+
+        with patch.object(
+            self.module, "_verify_cover_preview_matches", fake_verify
+        ):
+            ok = asyncio.run(
+                self.module._verify_wechat_cover_previews(object(), {})
+            )
+
+        self.assertFalse(ok)
+
     def test_upload_rejects_unconfirmed_covers(self):
         async def fake_same_page(*args, **kwargs):
             return False
@@ -2762,8 +2796,75 @@ async def _noop_sleep(_delay):
     return None
 
 
+async def _noop_async_false(*_args, **_kwargs):
+    return False
+
+
 async def _noop_async_true(*_args, **_kwargs):
     return True
+
+
+class TestWechatPublicPublish(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "wechat_upload_public_test", WECHAT_SCRIPT
+        )
+        self.module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = self.module
+        spec.loader.exec_module(self.module)
+
+    def tearDown(self):
+        sys.modules.pop("wechat_upload_public_test", None)
+
+    def _page(self, url, toast=None):
+        class FakeLocator:
+            def __init__(self, selector):
+                self.selector = selector
+
+            async def count(self):
+                return 1 if toast and toast in self.selector else 0
+
+        return SimpleNamespace(url=url, locator=FakeLocator)
+
+    def test_strict_wait_raises_without_success_signal(self):
+        page = self._page(self.module.WECHAT_CREATE_URL)
+        with patch.object(
+            self.module, "_verify_published_on_manage_page", _noop_async_false
+        ), patch.object(self.module.asyncio, "sleep", _noop_sleep):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(
+                    self.module._wait_published(
+                        page, timeout=0, strict=True, title="测试标题"
+                    )
+                )
+
+    def test_strict_wait_accepts_manage_page_confirmation(self):
+        page = self._page(self.module.WECHAT_CREATE_URL)
+        with patch.object(
+            self.module, "_verify_published_on_manage_page", _noop_async_true
+        ), patch.object(self.module.asyncio, "sleep", _noop_sleep):
+            ok = asyncio.run(
+                self.module._wait_published(
+                    page, timeout=0, strict=True, title="测试标题"
+                )
+            )
+        self.assertTrue(ok)
+
+    def test_strict_wait_accepts_published_toast(self):
+        page = self._page(self.module.WECHAT_CREATE_URL, toast='text="已发表"')
+        with patch.object(self.module.asyncio, "sleep", _noop_sleep):
+            ok = asyncio.run(
+                self.module._wait_published(
+                    page, timeout=1, strict=True, title="测试标题"
+                )
+            )
+        self.assertTrue(ok)
+
+    def test_lenient_wait_keeps_batch_flow_alive(self):
+        page = self._page(self.module.WECHAT_CREATE_URL)
+        with patch.object(self.module.asyncio, "sleep", _noop_sleep):
+            ok = asyncio.run(self.module._wait_published(page, timeout=0))
+        self.assertTrue(ok)
 
 
 if __name__ == "__main__":
