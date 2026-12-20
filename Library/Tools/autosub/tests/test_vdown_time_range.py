@@ -148,6 +148,45 @@ class TestVdownTimeRange(unittest.TestCase):
 
     @patch("download.write_publish_date_metadata")
     @patch("download.subprocess.Popen")
+    def test_youtube_safari_failure_retries_default_clients(
+        self, mock_popen, _mock_metadata
+    ):
+        """A bad web_safari response must not leave only storyboard formats."""
+        def make_proc(lines, code):
+            proc = MagicMock()
+            proc.stdout.readline.side_effect = lines + [""]
+            proc.wait.return_value = code
+            proc.returncode = code
+            return proc
+
+        failure_lines = [
+            "WARNING: [youtube] The provided YouTube account cookies are no longer valid.",
+            "WARNING: Only images are available for download. use --list-formats",
+            "ERROR: [youtube] Requested format is not available.",
+        ]
+        mock_popen.side_effect = [
+            make_proc(failure_lines, 1),
+            make_proc(["[info] Writing video metadata"], 0),
+        ]
+
+        with tempfile.TemporaryDirectory() as out_dir:
+            result = vdown_download.download_video(
+                "https://www.youtube.com/watch?v=drOg1MMECHI",
+                custom_cookies="chrome",
+                out_dir=out_dir,
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(mock_popen.call_count, 2)
+        first_cmd = mock_popen.call_args_list[0].args[0]
+        retry_cmd = mock_popen.call_args_list[1].args[0]
+        self.assertIn("--cookies-from-browser", first_cmd)
+        self.assertIn("youtube:player_client=web_safari", first_cmd)
+        self.assertNotIn("--cookies-from-browser", retry_cmd)
+        self.assertNotIn("--extractor-args", retry_cmd)
+
+    @patch("download.write_publish_date_metadata")
+    @patch("download.subprocess.Popen")
     def test_child_env_carries_system_proxy(self, mock_popen, _mock_metadata):
         process = MagicMock()
         process.stdout.readline.return_value = ""

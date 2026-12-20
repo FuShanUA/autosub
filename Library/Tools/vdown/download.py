@@ -230,9 +230,12 @@ def system_proxy_env():
         env["no_proxy"] = no_proxy
     return env
 
-def get_youtube_args(url):
+def get_youtube_args(url, use_default_clients=False):
     """Returns necessary yt-dlp arguments for resolving YouTube challenges."""
     if not ("youtube.com" in url or "youtu.be" in url):
+        return []
+
+    if use_default_clients:
         return []
 
     args = [
@@ -556,7 +559,12 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
     # Handle cookies and platform specific optimizations
     resolved_cookies = find_cookies(custom_cookies)
     if not subs_only:
-        cmd.extend(get_youtube_args(url))
+        cmd.extend(
+            get_youtube_args(
+                url,
+                use_default_clients=bool(kwargs.get("_youtube_default_client_retry")),
+            )
+        )
 
     if resolved_cookies and resolved_cookies.startswith("browser:"):
         browser_name = resolved_cookies.split(":")[1]
@@ -717,6 +725,32 @@ def download_video(url, custom_cookies=None, out_dir=None, title=None, start_tim
             write_publish_date_metadata(target_dir)
 
             joined_output = "".join(output_lines)
+            youtube_safari_failure = (
+                "youtube.com" in url
+                or "youtu.be" in url
+            ) and not kwargs.get("_youtube_default_client_retry") and any(
+                marker in joined_output
+                for marker in (
+                    "HTTP Error 404",
+                    "Only images are available for download",
+                    "cookies are no longer valid",
+                    "could not find chrome cookies database",
+                    "operation not permitted",
+                )
+            )
+            if youtube_safari_failure:
+                log("⚠️  YouTube web_safari path failed. Retrying with default clients and no cookies...")
+                return download_video(
+                    url,
+                    custom_cookies="NONE",
+                    out_dir=out_dir,
+                    title=title,
+                    start_time=start_time,
+                    end_time=end_time,
+                    _youtube_default_client_retry=True,
+                    **kwargs,
+                )
+
             # An expired cookies.txt makes yt-dlp authenticate as a dead account
             # and hard-fail, while the same video downloads fine anonymously.
             # Treat that as a cookie problem rather than a dead URL.
