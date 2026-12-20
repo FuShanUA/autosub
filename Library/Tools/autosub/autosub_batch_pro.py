@@ -1030,6 +1030,8 @@ class BatchEngine:
         self.do_wechat = False
         self.wechat_public = False
         self.do_sanitize = False
+        # Tristate CLI choice: None means no explicit --sanitize-upload flag.
+        self.sanitize_choice = None
         self.gdsync_id = "18iAFFSuHQmZlxVN0dri1Gbje9SmpS96f"
         self.playlist_title = sub_dir_name or "AutoSub Batch Pro"
         self.quality = "high"
@@ -1411,6 +1413,7 @@ class BatchEngine:
                              "bili": self.do_bili, "gdsync": self.do_gdsync,
                              "wechat": self.do_wechat, "wechat_public": self.wechat_public,
                              "sanitize": self.do_sanitize,
+                             "sanitize_source": "cli" if self.sanitize_choice is not None else "settings",
                              **cookie_state}
                 with open(self.state_file, "w", encoding="utf-8") as f:
                     json.dump(flat_data, f, ensure_ascii=False, indent=2)
@@ -1624,7 +1627,14 @@ class BatchEngine:
                 self.do_gdsync = bool(data.get("gdsync", self.do_gdsync))
                 self.do_wechat = bool(data.get("wechat", self.do_wechat))
                 self.wechat_public = bool(data.get("wechat_public", self.wechat_public))
-                self.do_sanitize = bool(data.get("sanitize", self.do_sanitize))
+                # Sanitize has a tristate CLI and a global default. Restore only
+                # an explicit persisted CLI opt-in/opt-out; legacy state values
+                # written before default-on must not override the resolved default.
+                if (
+                    self.sanitize_choice is None
+                    and data.get("sanitize_source") == "cli"
+                ):
+                    self.do_sanitize = bool(data.get("sanitize", self.do_sanitize))
                 browser_cookie = data.get("browser")
                 cookie_file = data.get("cookies") or data.get("cookie_path")
                 if browser_cookie in BROWSER_COOKIE_NAMES:
@@ -3747,18 +3757,19 @@ def main():
     engine.do_bili = args.bili_upload
     engine.do_wechat = args.wechat_upload
     engine.wechat_public = args.wechat_public
+    engine.sanitize_choice = args.sanitize_upload
     engine.do_sanitize = (
         args.sanitize_upload
         if args.sanitize_upload is not None
         else sanitize_enabled(engine._load_global_settings())
     )
-    # Publish the resolved decision process-wide so find_publish_video agrees with
-    # the flag instead of reusing a net version left over from an earlier run.
-    os.environ["AUTOSUB_SANITIZE_UPLOAD"] = "1" if engine.do_sanitize else "0"
     engine.no_sequence = args.no_sequence
 
     # 1. 加载既有状态
     engine.load_state()
+    # Publish the post-load decision process-wide so find_publish_video agrees
+    # with the flag instead of reusing a net version left over from an earlier run.
+    os.environ["AUTOSUB_SANITIZE_UPLOAD"] = "1" if engine.do_sanitize else "0"
     if args.cookies:
         engine.cookie_path = args.cookies
     elif args.cookies_from_browser:

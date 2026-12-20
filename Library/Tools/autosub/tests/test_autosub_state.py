@@ -6105,6 +6105,67 @@ class TestAutoSubStateAndLauncher(unittest.TestCase):
         resumed.load_state()
         self.assertEqual(resumed.cookie_path, "chrome")
 
+    def test_legacy_state_does_not_override_default_sanitize(self):
+        """A pre-default-on sanitize:false value must not disable uploads."""
+        state_file = os.path.join(self.temp_dir, "batch_state.json")
+        with open(state_file, "w", encoding="utf-8") as handle:
+            json.dump({"sanitize": False}, handle)
+
+        engine = BatchEngine(
+            output_dir=self.temp_dir,
+            sub_dir_name="project",
+            state_file=state_file,
+        )
+        engine.do_sanitize = True
+        engine.load_state()
+
+        self.assertTrue(engine.do_sanitize)
+        engine.save_state()
+        with open(state_file, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+        self.assertTrue(state["sanitize"])
+        self.assertEqual(state["sanitize_source"], "settings")
+
+    def test_explicit_sanitize_choice_overrides_persisted_cli_state(self):
+        """A current CLI flag wins over a persisted CLI opt-in or opt-out."""
+        for choice, persisted, expected in ((True, False, True), (False, True, False)):
+            with self.subTest(choice=choice):
+                case_dir = os.path.join(self.temp_dir, f"sanitize-{choice}")
+                os.makedirs(case_dir, exist_ok=True)
+                state_file = os.path.join(case_dir, "batch_state.json")
+                with open(state_file, "w", encoding="utf-8") as handle:
+                    json.dump(
+                        {"sanitize": persisted, "sanitize_source": "cli"},
+                        handle,
+                    )
+
+                engine = BatchEngine(
+                    output_dir=self.temp_dir,
+                    sub_dir_name="project",
+                    state_file=state_file,
+                )
+                engine.sanitize_choice = choice
+                engine.do_sanitize = choice
+                engine.load_state()
+
+                self.assertEqual(engine.do_sanitize, expected)
+
+    def test_persisted_cli_opt_out_survives_restart_without_flag(self):
+        """A deliberate CLI opt-out remains stable across an unflagged restart."""
+        state_file = os.path.join(self.temp_dir, "batch_state.json")
+        with open(state_file, "w", encoding="utf-8") as handle:
+            json.dump({"sanitize": False, "sanitize_source": "cli"}, handle)
+
+        engine = BatchEngine(
+            output_dir=self.temp_dir,
+            sub_dir_name="project",
+            state_file=state_file,
+        )
+        engine.do_sanitize = True
+        engine.load_state()
+
+        self.assertFalse(engine.do_sanitize)
+
     def test_monitor_state_restores_flags_and_marker_truth(self):
         """Live Monitor must show enabled upload stages and disk-truth completion."""
         workdir = os.path.join(self.temp_dir, "task")
