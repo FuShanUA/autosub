@@ -32,18 +32,9 @@ except ModuleNotFoundError:
     import autosub_batch_pro as batch_pro
     from autosub_batch_pro import BatchEngine, SubTask
     import srt_utils
-    smart_translate = SimpleNamespace(
-        apply_translated_lines=apply_translated_lines,
-        audit_second_person_references=audit_second_person_references,
-        clean_untranslated_english=clean_untranslated_english,
-        detect_misaligned_blocks=detect_misaligned_blocks,
-        humanize_text=humanize_text,
-        is_untranslated=is_untranslated,
-        merge_processed_blocks=merge_processed_blocks,
-        parse_translated_lines=parse_translated_lines,
-        postprocess_retry_loop=postprocess_retry_loop,
-        _llm_alignment_check=_llm_alignment_check,
-    )
+    # Bind the module itself so tests can reach helpers added later without
+    # this fallback list drifting out of sync with smart_translate.py.
+    import smart_translate as smart_translate
 
 
 class TranslationDetectionTests(unittest.TestCase):
@@ -920,6 +911,131 @@ class QualityDeadlineTests(unittest.TestCase):
         self.assertEqual(result, blocks)
         client.generate_batch.assert_not_called()
         client.generate_content.assert_not_called()
+
+
+class FragmentationRepairTests(unittest.TestCase):
+    """The fragmentation detector and repair gate must be deterministic."""
+
+    def _pair(self, index, en, cn):
+        return {"index": index, "lines": [cn]}, {str(index): en}
+
+    def test_detects_block_that_stops_on_a_dangling_word(self):
+        blocks, source = [], {}
+        for index, en, cn in (
+            (10, "If you have that then you have true", "你就实现了真正的"),
+            (11, "acceleration in a way that matters.", "加速，这很重要。"),
+        ):
+            block, src = self._pair(index, en, cn)
+            blocks.append(block)
+            source.update(src)
+
+        spans = smart_translate.detect_fragmented_spans(blocks, source)
+
+        self.assertEqual(spans, [(0, 1)])
+
+    def test_ignores_a_block_that_already_closes_its_sentence(self):
+        blocks, source = [], {}
+        for index, en, cn in (
+            (10, "And then it works.", "然后就成了。"),
+            (11, "That is the point.", "这就是重点。"),
+        ):
+            block, src = self._pair(index, en, cn)
+            blocks.append(block)
+            source.update(src)
+
+        self.assertEqual(smart_translate.detect_fragmented_spans(blocks, source), [])
+
+    def test_detects_word_repeated_across_the_boundary(self):
+        blocks, source = [], {}
+        for index, en, cn in (
+            (10, "my prediction, which may be wrong, is that", "我的预测，可能是错的，"),
+            (11, "outside of media attention nothing changes.", "可能是错的，除了媒体关注。"),
+        ):
+            block, src = self._pair(index, en, cn)
+            blocks.append(block)
+            source.update(src)
+
+        self.assertEqual(smart_translate.detect_fragmented_spans(blocks, source), [(0, 1)])
+
+    def test_repair_rejects_a_block_that_still_ends_dangling(self):
+        span = [{"index": 1, "lines": ["甲"]}, {"index": 2, "lines": ["乙"]}]
+        reason = smart_translate._validate_repaired_span(
+            span, {"1": "你还是实现了真正的", "2": "加速。"}
+        )
+
+        self.assertEqual(reason, "still ends on a dangling word")
+
+    def test_repair_rejects_a_block_that_starts_with_punctuation(self):
+        span = [{"index": 1, "lines": ["甲"]}, {"index": 2, "lines": ["乙"]}]
+        reason = smart_translate._validate_repaired_span(
+            span, {"1": "你实现了加速", "2": "，这很重要。"}
+        )
+
+        self.assertEqual(reason, "block starts with punctuation")
+
+    def test_repair_accepts_a_clean_resegmentation(self):
+        span = [{"index": 1, "lines": ["甲"]}, {"index": 2, "lines": ["乙"]}]
+        reason = smart_translate._validate_repaired_span(
+            span, {"1": "你实现了真正的加速，", "2": "这值得我们认真思考。"}
+        )
+
+        self.assertIsNone(reason)
+
+    def test_all_spans_go_out_in_a_single_request(self):
+        blocks, source = [], {}
+        for index, en, cn in (
+            (10, "If you have that then you have true", "你就实现了真正的"),
+            (11, "acceleration in a way that matters.", "加速，这很重要。"),
+            (12, "That is settled.", "这件事已经定了。"),
+            (13, "Nothing else changed.", "其他没有变化。"),
+            (20, "And the second case also has a", "第二种情况也有一个"),
+            (21, "problem that we should solve.", "需要解决的问题。"),
+        ):
+            block, src = self._pair(index, en, cn)
+            blocks.append(block)
+            source.update(src)
+
+        class RecordingClient:
+            def __init__(self):
+                self.calls = []
+
+            def generate_content(self, prompt, **kwargs):
+                self.calls.append(prompt)
+                return (
+                    "[10] 你实现了真正的加速，\n[11] 这很重要。\n"
+                    "[20] 第二种情况也有一个问题，\n[21] 我们应该解决。"
+                )
+
+        client = RecordingClient()
+        smart_translate.repair_fragmented_spans(blocks, source, client, "m")
+
+        self.assertEqual(len(client.calls), 1)
+        self.assertIn("SPAN 1", client.calls[0])
+        self.assertIn("SPAN 2", client.calls[0])
+        self.assertEqual(blocks[0]["lines"], ["你实现了真正的加速，"])
+
+
+class ParticleBudgetTests(unittest.TestCase):
+    def test_density_is_reported_per_hundred_cues(self):
+        blocks = [{"index": i, "lines": ["我觉得这很好。"]} for i in range(10)]
+
+        density = smart_translate.particle_density(blocks)
+
+        # One hedge in each of 10 cues is 100 hedges per 100 cues.
+        self.assertEqual(density["hedges"], 100.0)
+
+    def test_budget_violation_is_reported_once_per_family(self):
+        blocks = [{"index": i, "lines": ["我觉得对吧。"]} for i in range(10)]
+
+        reasons = smart_translate.particle_budget_violations(blocks)
+
+        self.assertEqual(len(reasons), 2)
+        self.assertTrue(all("exceeds budget" in reason for reason in reasons))
+
+    def test_clean_transcript_has_no_violations(self):
+        blocks = [{"index": i, "lines": ["这个方法有效。"]} for i in range(10)]
+
+        self.assertEqual(smart_translate.particle_budget_violations(blocks), [])
 
 
 if __name__ == "__main__":

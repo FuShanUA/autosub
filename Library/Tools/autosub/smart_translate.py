@@ -5,7 +5,7 @@ import math
 import time
 import re
 import json
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import io
 
 # Force UTF-8 for stdout/stderr to handle emojis in logs on Windows (essential for pythonw)
@@ -190,11 +190,34 @@ SPOKEN_FILLER_CONSTRAINTS = f"""### STEP 1.5: SPOKEN FILLER WORDS (口头语处�
 These markers carry rhythm and stance, not content. Translate the FUNCTION, never the words.
 {FILLER_RULES}"""
 
+# Particle budget. The filler rules above say how to render a marker once it is
+# kept; they never say how many to keep, so a speaker who says "I think" 60 times
+# produced 54 我觉得 in one 28-minute video. Cap the density explicitly.
+PARTICLE_BUDGET_CONSTRAINTS = """### STEP 1.6: PARTICLE BUDGET (语气词配额 — HARD RULE)
+Spoken particles are seasoning, not structure. Stacking them is the most visible
+defect in Chinese subtitles, so treat every one as a cost.
+- **"I think" / "I feel like" / "I'd say"**: drop it when it only marks the
+  speaker's turn ("I think it's great" -> "这很好"). Across a 20-block batch,
+  我觉得 / 我认为 / 我看 / 依我看 / 估计 combined may appear at most 3 times, and
+  never in three consecutive blocks.
+- **"right?" / "you know?" / "yeah?"**: drop it by default. When the speaker is
+  genuinely seeking agreement, use 对吧 / 是不是 / 你说是不是, at most 2 times per
+  20-block batch.
+- **"actually" / "really" / "basically" / "I mean" / "like"**: drop by default.
+  其实 / 真的 / 说白了 / 也就是 may each appear at most 2 times per 20-block batch.
+- **Never stack**: one block carries at most one discourse particle. A block that
+  opens with 我觉得 and closes with 对吧 is a defect even when both are in the English.
+- **Vary the rendering**: when a hedge must stay, rotate 我认为 / 我看 / 依我看 /
+  照我看 / 估计 instead of repeating 我觉得.
+- **Count before writing**: if a 20-block draft contains more than 3 hedge phrases
+  or more than 2 tag questions, delete the extras. The Chinese must still read as
+  natural speech after the deletion."""
+
 # Stronger alignment constraints block - shared across all translation prompts
 ALIGNMENT_CONSTRAINTS = """### STEP 3.8: SYNCHRONIZATION & ALIGNMENT CONSTRAINTS
 - **Strict ID Alignment**: Every input ID in `[ID]` format MUST have its corresponding translated line in the output. Never skip block IDs or merge consecutive blocks into one line.
 - **No Content Skipping (CRITICAL)**: The Chinese translation of block N must correspond to the English content of block N. Do NOT skip an English block entirely and translate the NEXT block's content instead. If the English is a partial sentence fragment, translate exactly that fragment - do not jump ahead to translate a later block's content.
-- **Partial Translations Are OK**: Subtitle blocks often contain sentence fragments (a sentence split across 2-3 blocks by timing). It is perfectly fine for the Chinese to also be a fragment. Do NOT pull content from the next block to make the current block "more complete." A partial, fragmentary translation that matches its EN block is BETTER than a complete translation that steals content from the next block.
+- **Sentence-Span Re-segmentation (CRITICAL)**: Subtitle timing splits one English sentence across 2-4 blocks at arbitrary points. Do NOT translate each fragment in isolation and do NOT mirror the English break points. Read the whole sentence span first, write one natural Chinese sentence, then divide that Chinese across the same blocks at natural Chinese clause boundaries. The Chinese break point is allowed to move: block N may carry a few more or fewer characters than its English counterpart, as long as (a) every block still holds part of this same sentence, (b) no block ends with a dangling 的 / 将 / 把 / 被 / 因为 / 如果 / 和 / 与 / 或 / 在 / 对 / 从 / 向 / 为 / 以 / 而 / 但 / 而且 / 然后 / 所以 / 就是 / 一个 / 这种 / 那种 / 更 / 最 / 也 / 都 / 还 / 就 / 才 / 又 / 再, and (c) no content crosses a sentence boundary into a different sentence. A Chinese block that stops mid-phrase is a defect even when it "matches" its English fragment.
 - **Sense-For-Sense Over Word-For-Word**: When a speaker is colloquial, halting, or speaks in fragments (incomplete sentences, mid-sentence corrections, run-on trains of thought), translate the MEANING of each fragment, not the individual words. Do not mechanically render each English word into Chinese — understand what the speaker is trying to say at that moment, then express it in natural spoken Chinese. A fragment like "and you can\'t put it back in the / bag" should read "你没法把它 / 塞回袋子里" as one coherent thought across two blocks, not "你收不回来了" + "袋子里". The Chinese fragment should make sense as part of the running sentence, even if each block alone is incomplete.
 - **Cross-Block Coherence**: When the same sentence spans 2-3 blocks, translate it as a coherent unit first, then split the Chinese across blocks at natural break points. Each block\'s Chinese should read as a natural continuation of the previous block, not as an isolated translation. The listener reads subtitles sequentially — each block should feel connected to the one before and after it.
 - **Natural Reorganization Within Sentences**: When a sentence spans multiple blocks, you may redistribute the Chinese across those blocks in a way that reads naturally. The key constraint is: each CN block must still correspond to roughly the same span of meaning as its EN block. Moving words between adjacent blocks for fluency is acceptable; wholesale replacing block N\'s content with block N+1\'s content is not.
@@ -1322,6 +1345,7 @@ The source language may be English, Japanese, Korean, or a mix of them.
 TARGET STYLE: {style}
 
 {SPOKEN_FILLER_CONSTRAINTS}
+{PARTICLE_BUDGET_CONSTRAINTS}
 
 ### STEP 2: DOMAIN KNOWLEDGE & ASR CORRECTION
 {knowledge_snippet}
@@ -1878,6 +1902,299 @@ def write_annotation_outputs(notes: List[Dict], base_path: str) -> Optional[str]
             f.write(f"{i}\n{_srt_timestamp(note['start'])} --> {_srt_timestamp(end)}\n")
             f.write(f"{note['term']}：{note['note']}\n\n")
     return srt_path
+
+
+CN_TERMINAL_PUNCT = "。！？…"
+EN_TERMINAL_PUNCT = ".!?…"
+
+# Endings that cannot close a Chinese clause. A block stopping here while the
+# English sentence is still running was split at the wrong place: the reader
+# hits "就是真正" and the noun only arrives in the next block.
+DANGLING_CN_ENDINGS = (
+    "的", "地", "得", "将", "把", "被", "让", "使", "给", "跟", "和", "与",
+    "或", "在", "对", "从", "向", "为", "以", "而", "但", "并", "且", "就",
+    "才", "也", "都", "还", "又", "再", "更", "最", "会", "能", "要", "想",
+    "可以", "应该", "必须", "可能", "因为", "所以", "如果", "虽然", "但是",
+    "而且", "然后", "并且", "或者", "以及", "就是", "一个", "这种", "那种",
+    "非常", "十分", "相当", "越来越", "更加", "关于", "通过", "根据", "按照",
+    "不过", "只是", "了", "着",
+)
+
+# Openings that cannot start a Chinese clause: they only continue the previous
+# block. "...就是真正" + "的加速" is the same defect seen from the other side.
+CONTINUATION_CN_OPENINGS = (
+    "的", "地", "得", "而", "且", "以及", "或者", "并且", "而且", "然后",
+    "所以", "但是", "不过", "只是", "因为", "如果", "虽然", "即使", "尽管",
+    "无论", "不管", "只要", "只有", "除非", "以便", "从而", "进而", "否则",
+    "来说", "来讲", "而言",
+)
+
+
+def _cn_ends_dangling(cn_text: str) -> bool:
+    """True when a Chinese block stops on a word that cannot end a clause."""
+    value = (cn_text or "").strip()
+    if not value or value[-1] in CN_TERMINAL_PUNCT:
+        return False
+    return any(value.endswith(token) for token in DANGLING_CN_ENDINGS)
+
+
+# The subset that unambiguously cannot close a clause. Used to decide whether a
+# span is worth an LLM repair call; the wider list above only feeds reporting.
+STRONG_DANGLING_CN_ENDINGS = (
+    "的", "地", "得", "将", "把", "被", "让", "使", "因为", "所以", "如果",
+    "虽然", "但是", "而且", "然后", "并且", "或者", "以及", "就是", "一个",
+    "这种", "那种", "关于", "通过", "根据", "按照", "和", "与", "或", "在",
+    "对", "从", "向", "为", "以", "而", "但",
+)
+
+
+def _cn_ends_strongly_dangling(cn_text: str) -> bool:
+    value = (cn_text or "").strip()
+    if not value or value[-1] in CN_TERMINAL_PUNCT:
+        return False
+    return any(value.endswith(token) for token in STRONG_DANGLING_CN_ENDINGS)
+
+
+# Discourse markers that read as filler when they appear in most blocks. The
+# budget is per 100 cues so it scales with transcript length.
+PARTICLE_BUDGET = {
+    "hedges": (("我觉得", "我认为", "我看", "依我看", "照我看", "估计"), 15),
+    "tag_questions": (("对吧", "是吧", "是不是", "对不对"), 8),
+    "fillers": (("其实", "真的", "说白了", "也就是", "就是", "你知道", "你懂的"), 20),
+}
+
+
+def particle_density(blocks: List[Dict]) -> Dict[str, float]:
+    """Count each particle family per 100 cues. Pure function, no LLM."""
+    total = max(1, len(blocks))
+    text = " ".join(" ".join(b.get("lines", [])) for b in blocks)
+    return {
+        name: round(sum(text.count(word) for word in words) * 100.0 / total, 2)
+        for name, (words, _) in PARTICLE_BUDGET.items()
+    }
+
+
+def particle_budget_violations(blocks: List[Dict]) -> List[str]:
+    """Return human-readable reasons when a transcript exceeds the particle budget."""
+    density = particle_density(blocks)
+    reasons = []
+    for name, (_, limit) in PARTICLE_BUDGET.items():
+        if density[name] > limit:
+            reasons.append(
+                f"{name} {density[name]:.1f}/100 cues exceeds budget {limit}/100"
+            )
+    return reasons
+
+
+def _cn_opens_continuation(cn_text: str) -> bool:
+    """True when a Chinese block can only continue the previous block."""
+    value = (cn_text or "").strip()
+    if not value:
+        return False
+    return any(value.startswith(token) for token in CONTINUATION_CN_OPENINGS)
+
+
+def _en_sentence_continues(en_text: str) -> bool:
+    """True when the English block does not close its sentence."""
+    value = (en_text or "").rstrip()
+    return bool(value) and value[-1] not in EN_TERMINAL_PUNCT
+
+
+def _repeats_neighbour_head(cn_text: str, next_cn: str) -> bool:
+    """Detect a word duplicated across a block boundary ("...被社会或经济" / "立即的话")."""
+    head = (next_cn or "").strip()
+    tail = (cn_text or "").strip()
+    if len(head) < 2 or len(tail) < 2:
+        return False
+    if tail[-2:] == head[:2]:
+        return True
+    # Longer duplication: "...我的预测可能是错的，" / "可能是错的，那就是..."
+    probe = head[:6]
+    return len(probe) >= 4 and probe in tail[-12:]
+
+
+def detect_fragmented_spans(final_blocks: List[Dict],
+                            source_lines: Dict[str, str]) -> List[Tuple[int, int]]:
+    """
+    Return (start, end) positions of block runs whose Chinese is split at a
+    non-clause boundary. A run is grown from each defective block to the full
+    English sentence so the repair prompt can re-segment the whole sentence
+    instead of patching one fragment in isolation.
+    """
+    spans: List[Tuple[int, int]] = []
+    total = len(final_blocks)
+    for pos, block in enumerate(final_blocks):
+        idx = str(block["index"])
+        cn = " ".join(block.get("lines", [])).strip()
+        en = source_lines.get(idx, "")
+        if not re.search(r"[\u4e00-\u9fff]", cn):
+            continue
+        broken = _cn_ends_strongly_dangling(cn) and _en_sentence_continues(en)
+        if not broken and pos + 1 < total:
+            next_cn = " ".join(final_blocks[pos + 1].get("lines", [])).strip()
+            # A continuation word only matters when this block did not already
+            # close its sentence; "然后" starting a fresh sentence is normal.
+            if cn and cn[-1] not in CN_TERMINAL_PUNCT:
+                broken = (
+                    next_cn.startswith(("的", "地", "得"))
+                    or _repeats_neighbour_head(cn, next_cn)
+                )
+        if not broken:
+            continue
+
+        start = pos
+        while start > 0 and _en_sentence_continues(
+            source_lines.get(str(final_blocks[start - 1]["index"]), "")
+        ):
+            start -= 1
+        end = pos
+        while end + 1 < total and _en_sentence_continues(
+            source_lines.get(str(final_blocks[end]["index"]), "")
+        ):
+            end += 1
+        # Keep the repair prompt small enough to stay reliable.
+        start = max(start, pos - 3)
+        end = min(end, pos + 3)
+        if spans and start <= spans[-1][1]:
+            continue
+        spans.append((start, end))
+    return spans
+
+
+def _merge_spans_into_windows(spans: List[Tuple[int, int]],
+                              max_blocks: int = 8) -> List[Tuple[int, int]]:
+    """Group nearby defective spans so one repair call covers several of them."""
+    windows: List[Tuple[int, int]] = []
+    for start, end in spans:
+        if windows and start - windows[-1][1] <= 2 and end - windows[-1][0] + 1 <= max_blocks:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+            continue
+        windows.append((start, end))
+    return windows
+
+
+def _span_repair_block(span: List[Dict], source_lines: Dict[str, str]) -> str:
+    return "\n".join(
+        f"[{b['index']}] EN: {source_lines.get(str(b['index']), '')}\n"
+        f"    CN: {' '.join(b.get('lines', []))}"
+        for b in span
+    )
+
+
+def _validate_repaired_span(span: List[Dict], parsed: Dict[str, str]) -> Optional[str]:
+    """Return a rejection reason, or None when the repaired span is usable."""
+    expected = {str(b["index"]) for b in span}
+    if set(parsed) != expected:
+        return f"expected {len(expected)} lines, got {len(parsed)}"
+    if any(not re.search(r"[\u4e00-\u9fff]", text) for text in parsed.values()):
+        return "non-Chinese output"
+    if any(text.lstrip()[:1] in "，。！？；：、" for text in parsed.values()):
+        return "block starts with punctuation"
+    if any(_cn_ends_strongly_dangling(text) for text in parsed.values()):
+        return "still ends on a dangling word"
+    if any(text.lstrip().startswith((
+        "将", "把", "被", "让", "使", "的", "地", "得", "而", "且",
+        "以及", "或者", "并且", "而且",
+    )) for text in parsed.values()):
+        return "block starts with a continuation word"
+    return None
+
+
+def repair_fragmented_spans(final_blocks: List[Dict], source_lines: Dict[str, str],
+                            client, model: str, provider=None,
+                            conversation_profile: str = "",
+                            deadline: Optional[float] = None) -> List[Dict]:
+    """
+    Re-translate sentence spans whose Chinese broke at a non-clause boundary.
+
+    All spans go out in ONE request. An earlier version issued one request per
+    span, which turned a 20-span transcript into 20 sequential round trips and
+    made the stage the slowest part of the pipeline.
+    """
+    if deadline is None:
+        deadline = _quality_deadline_from_env()
+    spans = [
+        (start, end)
+        for start, end in _merge_spans_into_windows(
+            detect_fragmented_spans(final_blocks, source_lines)
+        )
+        if end - start >= 1
+    ]
+    if not spans:
+        return final_blocks
+
+    print(f"\U0001f9f9 Fragmentation check: re-segmenting {len(spans)} sentence span(s) "
+          f"in one batch.")
+    groups = []
+    for number, (start, end) in enumerate(spans, start=1):
+        span = final_blocks[start:end + 1]
+        groups.append(
+            f"### SPAN {number} ({len(span)} blocks)\n"
+            f"{_span_repair_block(span, source_lines)}"
+        )
+    prompt = f"""You are repairing Simplified Chinese subtitles that were split at the wrong
+place. Each SPAN below is a run of consecutive timing slices of ONE running English
+sentence. In the current Chinese a block stops mid-phrase: it ends on a dangling word
+such as 真正的 / 将 / 把 / 被 / 因为 / 如果 / 和 / 与 / 或 / 在 / 对 / 从 / 向 / 为 / 而 / 但,
+or repeats a word across the boundary.
+
+For each SPAN: rewrite the Chinese for the WHOLE sentence first, as one natural
+spoken Chinese sentence. Then divide that sentence across the SAME blocks at natural
+Chinese clause boundaries. The Chinese break points do NOT have to match the English
+break points: move a few characters between adjacent blocks so that no block ends on a
+dangling word and no block repeats its neighbour's opening.
+
+Hard rules:
+- Output every ID from every SPAN, one line per block, in the original order.
+  Never merge, drop, or reorder IDs, and never mix IDs from different SPANs.
+- Keep every block anchored to its own English meaning; do not move content across
+  a sentence boundary into a different sentence.
+- Never start a block with punctuation. A comma or full stop belongs at the END of
+  the block that finishes the clause, never at the start of the next one.
+- Every block must end at a natural Chinese pause: either a clause boundary with
+  its own punctuation, or a complete phrase. No block may end on 的 / 将 / 把 /
+  被 / 因为 / 如果 / 和 / 与 / 或 / 在 / 对 / 从 / 向 / 为 / 而 / 但.
+- Every block must also be able to START a clause. No block may begin with 将 /
+  把 / 被 / 让 / 使 / 的 / 地 / 得 / 而 / 且 / 以及 / 或者 / 并且 / 而且.
+- Do not add discourse particles. No 我觉得 / 对吧 / 其实 unless the English has it.
+- No em-dashes. No residual English except brand names and acronyms.
+
+{conversation_profile}
+
+{chr(10).join(groups)}
+
+Output format, one line per block, all SPANs in order:
+[ID] Chinese text
+"""
+    try:
+        out = client.generate_content(
+            prompt,
+            model_name=model,
+            provider=provider,
+            request_timeout=_quality_request_timeout(deadline, cap=300),
+            max_retries=1,
+        )
+    except Exception as exc:
+        print(f"   ✗ fragmentation repair failed: {exc}")
+        return final_blocks
+    if not out:
+        return final_blocks
+
+    parsed = parse_translated_lines(out)
+    repaired = 0
+    for start, end in spans:
+        span = final_blocks[start:end + 1]
+        expected = {str(b["index"]) for b in span}
+        chunk = {idx: text for idx, text in parsed.items() if idx in expected}
+        reason = _validate_repaired_span(span, chunk)
+        if reason:
+            print(f"   ✗ span {span[0]['index']}-{span[-1]['index']}: {reason}; kept original")
+            continue
+        for b in span:
+            b["lines"] = [chunk[str(b["index"])]]
+        repaired += 1
+    print(f"   ✔ re-segmented {repaired}/{len(spans)} span(s)")
+    return final_blocks
 
 
 def detect_misaligned_blocks(final_blocks: List[Dict], source_lines: Dict[str, str],
@@ -2550,6 +2867,7 @@ def main():
     TARGET STYLE: {effective_style}
 
     {SPOKEN_FILLER_CONSTRAINTS}
+    {PARTICLE_BUDGET_CONSTRAINTS}
 
     ### STEP 2: DOMAIN KNOWLEDGE & ASR CORRECTION
     {knowledge_snippet}
@@ -2772,6 +3090,12 @@ def main():
             provider=provider_enum,
             deadline=quality_deadline
         )
+        final_blocks = repair_fragmented_spans(
+            final_blocks, source_lines, client, target_model,
+            provider=provider_enum,
+            conversation_profile=conversation_profile,
+            deadline=quality_deadline
+        )
    # Persist any re-translated blocks from the backstop into the cache.
     for b in final_blocks:
         if not is_untranslated(b):
@@ -2805,6 +3129,17 @@ def main():
         )
         print("No .cn.srt output was written. Reset TL to retry these blocks.", flush=True)
         sys.exit(1)
+
+    # 5.5 Particle density report. Deterministic, so it costs nothing and gives
+    # every run a comparable number instead of relying on the prompt alone.
+    density = particle_density(final_blocks)
+    print(
+        "📊 Particle density per 100 cues: "
+        + ", ".join(f"{name}={value}" for name, value in density.items()),
+        flush=True,
+    )
+    for reason in particle_budget_violations(final_blocks):
+        print(f"⚠️ Particle budget exceeded: {reason}", flush=True)
 
     # 6. Save Output
     if input_path.lower().endswith(".en.srt"):

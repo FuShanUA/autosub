@@ -9,10 +9,15 @@ translated prose. Consumed by `smart_translate.py` via `load_skill_rules`.
   over compound sentences. If an English line is a sentence fragment, the
   Chinese stays a fragment too — do not "complete" it by pulling in content
   from adjacent blocks.
-- Use contractions of spoken rhythm: 也就是、其实、对吧、就是说、你懂的、对、嗯.
-  Match the speaker's energy — interview/casual = loose; keynote = tighter.
-- Drop filler only when it adds nothing; keep "you know", "I mean" as 对吧/就是说
-  when the speaker leans on them for tone.
+- Spoken rhythm comes from short clauses and plain verbs, not from stacking
+  particles. 也就是 / 其实 / 对吧 / 就是说 / 你懂的 are seasoning: use each at most
+  a handful of times per video, and never in consecutive blocks.
+- Drop filler by default. "I think" usually disappears entirely ("I think it's
+  great" -> "这很好"); keep a hedge only when the speaker is genuinely hedging a
+  claim, and then vary it (我认为 / 我看 / 依我看 / 估计) instead of repeating 我觉得.
+- "right?" / "you know?" are tag questions: drop them unless the speaker is
+  actually asking the other person to agree, then use 对吧 / 是不是 at most a few
+  times per video.
 - **Filler & Transition Words**: Do not translate spoken fillers and transitions
   word-by-word. Common fillers (but, so, well, I just, you know, I mean, sorry,
   look, I can tell you) should be absorbed into the sentence's natural flow:
