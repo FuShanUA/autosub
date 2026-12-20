@@ -6527,6 +6527,32 @@ if os.path.exists(env_path):
                     if k and v: os.environ[k] = v.strip('"\'')
     except: pass
 
+def _resolve_folder_input(folder):
+    """Pick the source video inside a project folder, preferring the original."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return ""
+    original = []
+    hardsub = []
+    for name in names:
+        root, ext = os.path.splitext(name)
+        if ext.lower() not in BILI_VIDEO_EXTS or name.endswith(".part"):
+            continue
+        if "hardsub" in root.lower():
+            hardsub.append(name)
+        else:
+            original.append(name)
+    for group in (original, hardsub):
+        if group:
+            group.sort(
+                key=lambda item: os.path.getsize(os.path.join(folder, item)),
+                reverse=True,
+            )
+            return os.path.join(folder, group[0])
+    return ""
+
+
 def get_workdir(input_val, base_output_dir):
     if input_val.startswith("http"):
         return os.path.join(base_output_dir, "temp_" + str(int(time.time())))
@@ -8191,6 +8217,18 @@ def main():
         
     if not args.input:
         return parser.print_help()
+
+    # A project folder is not a video. get_workdir() maps a folder under the
+    # output root to its parent, so the run would land in the wrong project
+    # and pick up a neighbouring task's video; the transcriber then fails with
+    # IsADirectoryError. Narrow the folder to the video inside it instead.
+    if not args.input.startswith("http") and os.path.isdir(args.input):
+        resolved = _resolve_folder_input(args.input)
+        if not resolved:
+            print(f"❌ 输入是目录，且其中没有视频文件: {args.input}", flush=True)
+            return 1
+        print(f"ℹ️ 输入为项目目录，使用其中的视频: {os.path.basename(resolved)}", flush=True)
+        args.input = resolved
 
     # --- Directory Logic ---
     final_output_dir = args.output_dir or DEFAULTS.get("output_dir") or BASE_OUTPUT_DIR

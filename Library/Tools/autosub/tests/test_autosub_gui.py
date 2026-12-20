@@ -596,5 +596,77 @@ class TestAutoSubGUIEditing(unittest.TestCase):
 
         self.assertEqual(self.gui.input_var.get(), "https://example.com/video")
 
+
+class TestHistoryInputResolution(unittest.TestCase):
+    """A resumed task must narrow its project folder to a real video file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workdir = os.path.join(self.tmp.name, "project")
+        os.makedirs(self.workdir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_upload_only_log_yields_its_recorded_input(self):
+        with open(os.path.join(self.workdir, "workflow.log"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "📤 Upload-only mode: /tmp/clips/clip_01m24s.mp4\n"
+                "❌ No hardsub video found in /tmp/project\n"
+            )
+
+        self.assertEqual(
+            autosub_gui._read_history_source(self.workdir),
+            "/tmp/clips/clip_01m24s.mp4",
+        )
+
+    def test_task_start_log_still_wins(self):
+        with open(os.path.join(self.workdir, "workflow.log"), "w", encoding="utf-8") as handle:
+            handle.write("--- 任务启动: https://youtu.be/abc ---\n")
+
+        self.assertEqual(
+            autosub_gui._read_history_source(self.workdir),
+            "https://youtu.be/abc",
+        )
+
+    def test_directory_source_falls_back_to_the_video_in_the_folder(self):
+        video = os.path.join(self.workdir, "clip.mp4")
+        with open(video, "wb") as handle:
+            handle.write(b"x" * 2048)
+        hardsub = os.path.join(self.workdir, "clip_hardsub.mp4")
+        with open(hardsub, "wb") as handle:
+            handle.write(b"x" * 4096)
+
+        value = autosub_gui._history_input_value(
+            {"source": "", "workdir": self.workdir}
+        )
+
+        self.assertEqual(value, video)
+
+    def test_missing_source_file_is_passed_through(self):
+        self.assertEqual(
+            autosub_gui._history_input_value(
+                {"source": "/tmp/clip.mp4", "workdir": self.workdir}
+            ),
+            "/tmp/clip.mp4",
+        )
+
+    def test_empty_folder_resolves_to_nothing(self):
+        self.assertEqual(
+            autosub_gui._history_input_value(
+                {"source": "", "workdir": self.workdir}
+            ),
+            "",
+        )
+
+    def test_url_source_is_kept_verbatim(self):
+        self.assertEqual(
+            autosub_gui._history_input_value(
+                {"source": "https://youtu.be/abc", "workdir": self.workdir}
+            ),
+            "https://youtu.be/abc",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

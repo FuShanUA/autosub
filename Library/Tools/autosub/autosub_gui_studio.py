@@ -56,6 +56,7 @@ from autosub_gui import (
     VideoRangeSelector,
     _clamp_note_top,
     _clamp_sub_bottom,
+    _history_input_value,
     ass_box_color_map,
     ass_color_map,
     ass_color_to_rgb,
@@ -1170,15 +1171,25 @@ class AutoSubStudioGUI(AutoSubGUI):
         right_col = ctk.CTkFrame(drawer, fg_color="transparent")
         right_col.pack(side="left", fill="both", expand=True)
 
-        body = ctk.CTkFrame(right_col, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=16, pady=(16, 8))
-
+        # The footer and divider are packed first from the bottom so a tall
+        # inspector body can never squeeze them out on a short window.
+        footer = ctk.CTkFrame(right_col, fg_color="transparent")
+        footer.pack(side="bottom", fill="x", padx=16, pady=(12, 16))
         ctk.CTkFrame(
             right_col, height=1, corner_radius=0, fg_color=pal["border"]
-        ).pack(fill="x", padx=16)
+        ).pack(side="bottom", fill="x", padx=16)
 
-        footer = ctk.CTkFrame(right_col, fg_color="transparent")
-        footer.pack(fill="x", padx=16, pady=(12, 16))
+        # Pages pack their inspector content straight into this frame, so it
+        # has to scroll: the output checklist alone is taller than the
+        # minimum window, and clipping it hid the footer buttons.
+        body = ctk.CTkScrollableFrame(
+            right_col,
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color=pal["scroll_btn"],
+            scrollbar_button_hover_color=pal["scroll_hover"],
+        )
+        body.pack(fill="both", expand=True, padx=16, pady=(16, 8))
         return center, body, footer
 
     # --- Top-level UI setup ---
@@ -2045,14 +2056,7 @@ class AutoSubStudioGUI(AutoSubGUI):
         ).pack(side="right")
 
         # Right Inspector: Pipeline switches + Quality + Conditional Cut Strategy
-        insp_scroll = ctk.CTkScrollableFrame(
-            body,
-            fg_color="transparent",
-            corner_radius=0,
-            scrollbar_button_color=pal["scroll_btn"],
-            scrollbar_button_hover_color=pal["scroll_hover"],
-        )
-        insp_scroll.pack(fill="both", expand=True)
+        insp_scroll = body
 
         hdr = ctk.CTkFrame(insp_scroll, fg_color="transparent")
         hdr.pack(fill="x", pady=(0, 8))
@@ -2446,14 +2450,7 @@ class AutoSubStudioGUI(AutoSubGUI):
             self._studio_track_summary_labels[pfx] = lbl
 
         # Right Inspector: scrollable interior
-        scroll = ctk.CTkScrollableFrame(
-            body,
-            fg_color="transparent",
-            corner_radius=0,
-            scrollbar_button_color=pal["scroll_btn"],
-            scrollbar_button_hover_color=pal["scroll_hover"],
-        )
-        scroll.pack(fill="both", expand=True)
+        scroll = body
 
         # Layout & Main Language
         ctk.CTkLabel(
@@ -4064,6 +4061,7 @@ class AutoSubStudioGUI(AutoSubGUI):
         )
         self._history_col_widths = {i: w for i, (_, _, w) in enumerate(self.history_columns)}
         self._history_selected = None
+        self._history_selected_explicit = False
         self._history_rows = []
         self._history_row_texts = {}
         self._history_cells = {}
@@ -4270,15 +4268,21 @@ class AutoSubStudioGUI(AutoSubGUI):
                 ).pack(fill="x")
 
             for widget in (row, inner, t_lbl, info, n_lbl, s_lbl, badge):
-                widget.bind("<Button-1>", lambda _e, i=rec_idx: self._select_studio_history(i))
+                widget.bind(
+                    "<Button-1>",
+                    lambda _e, i=rec_idx: self._select_studio_history(i, explicit=True),
+                )
             self._studio_history_row_frames.append((rec_idx, row))
 
-        self._select_studio_history(matched[0][0])
+        # Keep the newest row highlighted for orientation, but do not treat it
+        # as a resume target: resuming must follow an explicit click.
+        self._select_studio_history(matched[0][0], explicit=False)
         self._refresh_header_meta()
 
-    def _select_studio_history(self, rec_index):
+    def _select_studio_history(self, rec_index, explicit=False):
         pal = self._palette()
         self._history_selected = rec_index
+        self._history_selected_explicit = bool(explicit)
         for idx, row in self._studio_history_row_frames:
             active = idx == rec_index
             row.configure(
@@ -4288,10 +4292,13 @@ class AutoSubStudioGUI(AutoSubGUI):
             self._update_history_detail(self.task_history[rec_index])
 
     def resume_selected_history(self):
-        index = self._history_selected
-        if index is None or index >= len(self.task_history):
+        record = self._resume_target_record()
+        if record is None:
+            messagebox.showwarning(
+                "未选择要续跑的任务",
+                "请先在历史列表中点击一条记录，再续跑未完成的环节。",
+            )
             return
-        record = self.task_history[index]
         missing = set(record.get("missing") or [])
         if missing:
             self.transcription_enabled_var.set(any(k in missing for k in ("字幕", "转录")))
@@ -4300,9 +4307,48 @@ class AutoSubStudioGUI(AutoSubGUI):
             self.upload_enabled_var.set(
                 any(k in missing for k in ("GDrive", "B站", "微信", "小红书", "上传"))
             )
-        self.load_selected_history_input()
-        if getattr(self, "_run_state", "idle") == "idle" and self.input_var.get().strip():
+        value = _history_input_value(record)
+        if not value or not os.path.exists(value):
+            self._report_missing_resume_source(record, value)
+            return
+        self._input_interacted = True
+        self.input_var.set(value)
+        self._persist_input_value(value)
+        self._select_studio_page("task")
+        if getattr(self, "_run_state", "idle") == "idle":
             self.start_process()
+
+    def _resume_target_record(self):
+        """The record a resume may act on.
+
+        Only two sources are legitimate: a row the user clicked in History, or
+        the run that just finished in this session. A row that is merely
+        highlighted because it sorts first must never start a pipeline.
+        """
+        if getattr(self, "_history_selected_explicit", False):
+            index = self._history_selected
+            if index is not None and 0 <= index < len(self.task_history):
+                return self.task_history[index]
+            return None
+        workdir = str(getattr(self, "last_run_workdir", "") or "").strip()
+        if not workdir:
+            return None
+        for record in self.task_history:
+            if os.path.abspath(str(record.get("workdir") or "")) == os.path.abspath(workdir):
+                return record
+        return None
+
+    def _report_missing_resume_source(self, record, value):
+        """Tell the user the source is gone instead of launching a doomed run."""
+        name = record.get("name") or os.path.basename(str(record.get("workdir") or ""))
+        detail = value or "项目文件夹里也没有视频文件"
+        self.log(f"⚠️ 无法续跑「{name}」：源视频不存在（{detail}）")
+        self.status_label.configure(text="⚠️ 源视频不存在，无法续跑")
+        messagebox.showwarning(
+            "源视频不存在",
+            f"「{name}」的源视频已经不在原位置：\n{detail}\n\n"
+            "请重新选择视频文件后再运行。",
+        )
 
     def _update_history_detail(self, record):
         if not hasattr(self, "hist_detail_name"):

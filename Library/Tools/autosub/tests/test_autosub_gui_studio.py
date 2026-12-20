@@ -278,12 +278,15 @@ class TestAutoSubStudioGUI(_IsolatedSettings, unittest.TestCase):
             self.assertNotIn("Downloading", rendered)
 
             # History detail, specific badge, contextual header meta, load & resume
+            demo_src = os.path.join(tempfile.gettempdir(), "studio_demo_resume.mp4")
+            with open(demo_src, "wb") as handle:
+                handle.write(b"x" * 2048)
             gui.task_history = [
                 {
                     "updated_at": "12-06 08:42",
                     "name": "CleanCut Demo",
-                    "source": "/tmp/demo.mp4",
-                    "workdir": "/tmp",
+                    "source": demo_src,
+                    "workdir": os.path.dirname(demo_src),
                     "completed": ["下载", "转录"],
                     "missing": ["上传"],
                 }
@@ -294,9 +297,10 @@ class TestAutoSubStudioGUI(_IsolatedSettings, unittest.TestCase):
             self.assertIn("待上传", str(gui._studio_history_row_frames[0][1].winfo_children()[0].winfo_children()[-1].cget("text")))
             self.assertEqual(gui.hist_detail_name.cget("text"), "CleanCut Demo")
             gui.load_selected_history_input()
-            self.assertEqual(gui.input_var.get(), "/tmp/demo.mp4")
+            self.assertEqual(gui.input_var.get(), demo_src)
             self.assertEqual(gui._studio_active_page, "task")
             with patch.object(gui, "start_process") as mock_start:
+                gui._select_studio_history(0, explicit=True)
                 gui.resume_selected_history()
                 self.assertTrue(gui.upload_enabled_var.get())
                 self.assertFalse(gui.burn_enabled_var.get())
@@ -781,6 +785,135 @@ class TestAutoSubStudioGUI(_IsolatedSettings, unittest.TestCase):
         finally:
             os.environ.pop("ASR_API_BASE", None)
             os.environ.pop("ASR_API_KEY", None)
+            root.destroy()
+            Style.instance = None
+
+
+class TestStudioResumeRules(_IsolatedSettings, unittest.TestCase):
+    """Resume only follows an explicit pick or the run that just finished."""
+
+    def setUp(self):
+        self._isolate_settings()
+
+    def _build(self):
+        root = tk.Tk()
+        root.withdraw()
+        with patch.object(AutoSubStudioGUI, "restore_pending_input", lambda _s: None), \
+             patch.object(AutoSubStudioGUI, "fetch_bili_seasons_async", lambda _s: None), \
+             patch.object(AutoSubStudioGUI, "on_vendor_change", lambda _s, _e=None: None), \
+             patch.object(
+                 AutoSubStudioGUI,
+                 "load_settings",
+                 lambda _s: {
+                     **AutoSubGUI.load_settings(_s),
+                     "ui_mode": "studio",
+                     "studio_theme": "light",
+                     "remove_ads": False,
+                     "remove_sensitive": False,
+                 },
+             ):
+            gui = create_gui(root, ui_mode="studio")
+        return root, gui
+
+    def test_highlighted_first_row_is_not_a_resume_target(self):
+        root, gui = self._build()
+        try:
+            gui.task_history = [
+                {
+                    "updated_at": "12-19 17:16",
+                    "name": "Old Project",
+                    "source": "",
+                    "workdir": "/tmp/old-project",
+                    "completed": [],
+                    "missing": ["字幕"],
+                }
+            ]
+            gui._render_studio_history_rows()
+            self.assertFalse(gui._history_selected_explicit)
+            self.assertIsNone(gui._resume_target_record())
+            with patch.object(gui, "start_process") as mock_start, \
+                 patch("autosub_gui_studio.messagebox.showwarning") as warn:
+                gui.resume_selected_history()
+                mock_start.assert_not_called()
+                warn.assert_called_once()
+        finally:
+            root.destroy()
+            Style.instance = None
+
+    def test_explicit_pick_resumes_that_record(self):
+        root, gui = self._build()
+        try:
+            workdir = tempfile.mkdtemp()
+            video = os.path.join(workdir, "clip.mp4")
+            with open(video, "wb") as handle:
+                handle.write(b"x" * 2048)
+            gui.task_history = [
+                {
+                    "updated_at": "12-19 17:16",
+                    "name": "Picked Project",
+                    "source": "",
+                    "workdir": workdir,
+                    "completed": [],
+                    "missing": ["字幕"],
+                }
+            ]
+            gui._render_studio_history_rows()
+            gui._select_studio_history(0, explicit=True)
+            self.assertEqual(gui._resume_target_record()["workdir"], workdir)
+            with patch.object(gui, "start_process") as mock_start:
+                gui.resume_selected_history()
+                self.assertEqual(gui.input_var.get(), video)
+                mock_start.assert_called_once()
+        finally:
+            root.destroy()
+            Style.instance = None
+
+    def test_missing_source_reports_and_stops(self):
+        root, gui = self._build()
+        try:
+            workdir = tempfile.mkdtemp()
+            gui.task_history = [
+                {
+                    "updated_at": "12-19 17:16",
+                    "name": "Vanished Project",
+                    "source": "/tmp/definitely-gone.mp4",
+                    "workdir": workdir,
+                    "completed": [],
+                    "missing": ["字幕"],
+                }
+            ]
+            gui._render_studio_history_rows()
+            gui._select_studio_history(0, explicit=True)
+            with patch.object(gui, "start_process") as mock_start, \
+                 patch("autosub_gui_studio.messagebox.showwarning") as warn:
+                gui.resume_selected_history()
+                mock_start.assert_not_called()
+                warn.assert_called_once()
+                self.assertIn("源视频不存在", warn.call_args[0][0])
+        finally:
+            root.destroy()
+            Style.instance = None
+
+    def test_just_finished_run_is_a_resume_target(self):
+        root, gui = self._build()
+        try:
+            workdir = tempfile.mkdtemp()
+            video = os.path.join(workdir, "clip.mp4")
+            with open(video, "wb") as handle:
+                handle.write(b"x" * 2048)
+            gui.task_history = [
+                {
+                    "updated_at": "12-19 17:16",
+                    "name": "Just Finished",
+                    "source": "",
+                    "workdir": workdir,
+                    "completed": ["字幕"],
+                    "missing": ["上传"],
+                }
+            ]
+            gui.last_run_workdir = workdir
+            self.assertEqual(gui._resume_target_record()["name"], "Just Finished")
+        finally:
             root.destroy()
             Style.instance = None
 

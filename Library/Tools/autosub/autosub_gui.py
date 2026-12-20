@@ -307,10 +307,60 @@ def _read_history_source(workdir):
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
             head = handle.read(8192)
-        match = re.search(r"^--- 任务启动: (.+?) ---$", head, re.MULTILINE)
-        return match.group(1).strip() if match else ""
     except OSError:
         return ""
+    # Upload-only runs never reach the "任务启动" line; they log their input
+    # on the upload-only banner instead, so both spellings have to be read.
+    for pattern in (r"^--- 任务启动: (.+?) ---$", r"^📤 Upload-only mode: (.+)$"):
+        match = re.search(pattern, head, re.MULTILINE)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def _history_video_path(workdir):
+    """Full path of the source video inside a project folder, or "".
+
+    The original file is preferred over the burned copy so a resumed run
+    re-processes the source instead of a hardsub output.
+    """
+    try:
+        names = os.listdir(workdir)
+    except OSError:
+        return ""
+    original = []
+    hardsub = []
+    for name in names:
+        root, ext = os.path.splitext(name)
+        if ext.lower() not in VIDEO_EXTS or name.endswith(".part"):
+            continue
+        if "hardsub" in root.lower():
+            hardsub.append(name)
+        else:
+            original.append(name)
+    for group in (original, hardsub):
+        if group:
+            group.sort(
+                key=lambda item: os.path.getsize(os.path.join(workdir, item)),
+                reverse=True,
+            )
+            return os.path.join(workdir, group[0])
+    return ""
+
+
+def _history_input_value(record):
+    """Resolve a history record to a usable pipeline input, or "".
+
+    A record can carry no source at all (upload-only runs), in which case it
+    falls back to the project folder. That folder has to be narrowed to the
+    video inside it: handing the folder itself to the pipeline makes the
+    workdir collapse to its parent and pick up another project's video.
+    """
+    source = str(record.get("source") or "").strip()
+    value = source or str(record.get("workdir") or "").strip()
+    if value and os.path.isdir(value):
+        return _history_video_path(value)
+    return value
 
 
 def _history_video_name(workdir):
@@ -1535,6 +1585,9 @@ class AutoSubGUI:
         self.last_was_progress = False
         self.is_paused = False
         self.task_history = []
+        # Workdir of the run that just finished in this session. Resuming is
+        # limited to it or to a row the user explicitly picked in History.
+        self.last_run_workdir = None
         self.progress_stage = None
         self.progress_stage_start = 0.0
         self.progress_stage_end = 1.0
@@ -4310,11 +4363,19 @@ class AutoSubGUI:
         if index is None or index >= len(self.task_history):
             return
         record = self.task_history[index]
-        value = record["source"] or record["workdir"]
+        value = _history_input_value(record)
+        if not value:
+            messagebox.showwarning(
+                "找不到源视频",
+                "这条历史记录没有记录原始输入，项目文件夹里也没有视频文件。\n"
+                "请重新选择视频文件后再运行。",
+            )
+            return
         self._input_interacted = True
         self.input_var.set(value)
         self._persist_input_value(value)
         self.notebook.select(self.tab1)
+        return value
 
     def browse_video(self):
         f = filedialog.askopenfilename()
@@ -6333,6 +6394,10 @@ class AutoSubGUI:
                     workdir = best
                 # Locate the hardsub inside the resolved workdir.
                 newest_video = find_hardsub_video(workdir) if workdir else None
+                if workdir:
+                    self.root.after(
+                        0, lambda w=workdir: setattr(self, "last_run_workdir", w)
+                    )
                 if newest_video:
                     self.root.after(0, self.log, f"📺 定位到本任务 hardsub: {os.path.basename(newest_video)}")
                 else:
