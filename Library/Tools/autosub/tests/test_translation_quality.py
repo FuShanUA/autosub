@@ -1038,5 +1038,46 @@ class ParticleBudgetTests(unittest.TestCase):
         self.assertEqual(smart_translate.particle_budget_violations(blocks), [])
 
 
+class TerminologyScanSourceTests(unittest.TestCase):
+    """The dynamic glossary scan must see ASR-corrected source text."""
+
+    def _capture_prompt(self, blocks):
+        captured = {}
+
+        class _Client:
+            def generate_content(self, prompt, **kwargs):
+                captured["prompt"] = prompt
+                return ""
+
+        smart_translate.scan_source_terminology(blocks, _Client(), "test-model")
+        return captured.get("prompt", "")
+
+    def test_asr_errors_are_corrected_before_candidates_are_extracted(self):
+        # "Cloud Code" is an ASR error the pre-LLM pass rewrites to "Claude
+        # Code". Scanning the raw transcript proposed it as a term and stored it
+        # in the cross-video term memory alongside real terminology.
+        blocks = [
+            {"index": i, "lines": [line]}
+            for i, line in enumerate([
+                "Cloud Code is fast and Cloud Code is cheap",
+                "We shipped Cloud Code last week",
+            ], start=1)
+        ]
+        prompt = self._capture_prompt(blocks)
+        self.assertIn("Claude Code", prompt)
+        self.assertNotIn("Cloud Code", prompt)
+
+    def test_scan_still_sees_ordinary_source_text(self):
+        blocks = [
+            {"index": i, "lines": [line]}
+            for i, line in enumerate([
+                "Palantir Foundry is the product",
+                "Palantir Foundry runs the ontology",
+            ], start=1)
+        ]
+        prompt = self._capture_prompt(blocks)
+        self.assertIn("Palantir Foundry", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

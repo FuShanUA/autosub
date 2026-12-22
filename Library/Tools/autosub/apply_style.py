@@ -1,4 +1,16 @@
 
+"""DEAD CODE, kept for reference. Nothing in the pipeline imports this.
+
+The live post-processing path is ``smart_translate.humanize_text``, which loads
+the same ``HARD_CONSTRAINTS.md`` but classifies each row as ``asr`` / ``term`` /
+``cleanup`` so terminology rules never touch source text. The parser here has no
+such classification and applies every row to whatever it is given. It also
+predates the HTML-comment and header-row fixes, so it loads retired rules and
+table headers as substitutions.
+
+``main()`` refuses to run unless ``AUTOSUB_ALLOW_DEPRECATED_APPLY_STYLE=1``.
+"""
+
 import os
 import re
 import argparse
@@ -82,6 +94,15 @@ def process_line(line):
     return text
 
 def main():
+    if os.environ.get("AUTOSUB_ALLOW_DEPRECATED_APPLY_STYLE") != "1":
+        print(
+            "apply_style.py is deprecated and applies rules without the "
+            "asr/term/cleanup classification.\n"
+            "Use smart_translate.humanize_text instead, or set "
+            "AUTOSUB_ALLOW_DEPRECATED_APPLY_STYLE=1 to run it anyway.",
+            file=sys.stderr,
+        )
+        return 2
     parser = argparse.ArgumentParser()
     parser.add_argument("input_file")
     args = parser.parse_args()

@@ -69,6 +69,12 @@ from autosub_gui import (
 )
 from autosub_gui import EN_FONT_AUTO_LABEL, ass_module
 
+try:
+    from review_page import ReviewPageMixin
+except ImportError:  # imported as Library.Tools.autosub.autosub_gui_studio
+    sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+    from review_page import ReviewPageMixin
+
 
 def _fit_16_9(avail_w, avail_h, min_w=320, min_h=180):
     """Return the largest 16:9 (w, h) integer rect fitting inside (avail_w, avail_h)."""
@@ -691,7 +697,7 @@ class _StudioToggleSwitch(ctk.CTkFrame):
         )
 
 
-class AutoSubStudioGUI(AutoSubGUI):
+class AutoSubStudioGUI(AutoSubGUI, ReviewPageMixin):
     # The editor edits exactly one destination at a time; the checklist on
     # the right only switches destinations on and off.
     STUDIO_EDITOR_TARGETS = (
@@ -777,6 +783,7 @@ class AutoSubStudioGUI(AutoSubGUI):
             "model": "模型",
             "log": "日志",
             "history": "历史",
+            "review": "审阅",
         }
         return mapping.get(self._studio_active_page, "任务")
 
@@ -789,6 +796,7 @@ class AutoSubStudioGUI(AutoSubGUI):
             "模型": "model",
             "日志": "log",
             "历史": "history",
+            "审阅": "review",
         }
         self._select_studio_page(mapping.get(str(name), "task"))
 
@@ -1218,7 +1226,7 @@ class AutoSubStudioGUI(AutoSubGUI):
         )
         self.stage_host.pack(fill="both", expand=True)
 
-        for key in ("task", "style", "output", "model", "log", "history"):
+        for key in ("task", "style", "output", "model", "log", "history", "review"):
             self._studio_pages[key] = ctk.CTkFrame(
                 self.stage_host, corner_radius=0, fg_color=pal["app_bg"]
             )
@@ -1237,6 +1245,7 @@ class AutoSubStudioGUI(AutoSubGUI):
         self._build_model_page()
         self._build_log_page()
         self._build_history_page()
+        self._build_review_page()
 
         self._watch_style_preview()
         self._bind_live_studio_summaries()
@@ -1378,6 +1387,19 @@ class AutoSubStudioGUI(AutoSubGUI):
         self.force_xhs_var = tk.BooleanVar(
             value=bool(self.settings.get("force_xhs", False))
         )
+        # Draft switches are the same question the uploaders already answer
+        # with their `public` flag, asked the other way round: a ticked box
+        # saves to that platform's draft box. Mirroring the existing flags
+        # keeps one source of truth instead of a second persisted setting.
+        self.draft_bili_var = self._inverted_bool_var(self.bili_public_var)
+        self.draft_wechat_var = self._inverted_bool_var(self.wechat_public_var)
+        self.draft_xhs_var = self._inverted_bool_var(self.xhs_public_var)
+        self.draft_vars = {
+            "bili": self.draft_bili_var,
+            "wechat": self.draft_wechat_var,
+            "xhs": self.draft_xhs_var,
+        }
+        self.draft_all_var = self._group_bool_var(list(self.draft_vars.values()))
 
         self.gdrive_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("gdrive_enabled", True))
@@ -1404,6 +1426,58 @@ class AutoSubStudioGUI(AutoSubGUI):
         # Progress & run state
         self.progress_var = tk.DoubleVar(value=0.0)
         self._run_state = "idle"
+
+    def _inverted_bool_var(self, source):
+        """A BooleanVar that reads and writes as the inverse of `source`."""
+        mirror = tk.BooleanVar(value=not source.get())
+        busy = []
+
+        def _copy(from_var, to_var):
+            if busy:
+                return
+            busy.append(True)
+            try:
+                to_var.set(not from_var.get())
+            finally:
+                busy.pop()
+
+        source.trace_add("write", lambda *_a: _copy(source, mirror))
+        mirror.trace_add("write", lambda *_a: _copy(mirror, source))
+        return mirror
+
+    def _group_bool_var(self, members):
+        """An "all platforms" switch over `members`.
+
+        It reads as ticked only while every member is ticked, and clicking it
+        writes that one state to all of them.
+        """
+        group = tk.BooleanVar(value=all(var.get() for var in members))
+        busy = []
+
+        def _from_members(*_a):
+            if busy:
+                return
+            busy.append(True)
+            try:
+                group.set(all(var.get() for var in members))
+            finally:
+                busy.pop()
+
+        def _from_group(*_a):
+            if busy:
+                return
+            busy.append(True)
+            try:
+                state = group.get()
+                for var in members:
+                    var.set(state)
+            finally:
+                busy.pop()
+
+        for var in members:
+            var.trace_add("write", _from_members)
+        group.trace_add("write", _from_group)
+        return group
 
     def _build_studio_header(self):
         pal = self._palette()
@@ -1444,7 +1518,8 @@ class AutoSubStudioGUI(AutoSubGUI):
             border_width=1, border_color=pal["border"],
         )
         g1.pack(side="left", pady=11)
-        for key, label in (("task", "任务"), ("log", "日志"), ("history", "历史")):
+        for key, label in (("task", "任务"), ("log", "日志"), ("history", "历史"),
+                           ("review", "审阅")):
             btn = ctk.CTkButton(
                 g1,
                 text=label,
@@ -2855,6 +2930,39 @@ class AutoSubStudioGUI(AutoSubGUI):
         self._refresh_header_meta()
 
     # --- Page 3: Output / Distribution ---
+    def _inspector_check_group(self, parent, title, master_text, master_var, items):
+        """A titled "all platforms + each platform" checkbox block.
+
+        The platforms get their own row: the drawer is 356px wide, and the four
+        boxes on one line asked for 473px, which clipped 微信视频号 in half and
+        pushed 小红书 out of sight. `width=0` drops CTkCheckBox's 100px minimum
+        so each box only takes the width its label needs.
+        """
+        pal = self._palette()
+        box = ctk.CTkFrame(parent, fg_color="transparent")
+        box.pack(fill="x", pady=(2, 10))
+        ctk.CTkLabel(
+            box, text=title, text_color=pal["text_muted"],
+            font=(self.ui_font[0], 11, "bold"), anchor="w",
+        ).pack(anchor="w", pady=(0, 3))
+        grid = ctk.CTkFrame(box, fg_color="transparent")
+        grid.pack(fill="x")
+        style = {
+            "width": 0,
+            "checkbox_width": 16,
+            "checkbox_height": 16,
+            "font": (self.ui_font[0], 12),
+        }
+        boxes = {"all": self._checkbox_sized(grid, master_text, master_var, **style)}
+        boxes["all"].grid(row=0, column=0, sticky="w", pady=1)
+        for col, (key, text, var) in enumerate(items):
+            boxes[key] = self._checkbox_sized(grid, text, var, **style)
+            boxes[key].grid(
+                row=1, column=col, sticky="w",
+                padx=(0, 0) if col == 0 else (14, 0), pady=1,
+            )
+        return box, boxes
+
     def _build_output_page(self):
         pal = self._palette()
         center, body, footer = self._s_inspector_shell(self._studio_pages["output"])
@@ -3127,29 +3235,30 @@ class AutoSubStudioGUI(AutoSubGUI):
             if pub_var is not None:
                 pub_var.trace_add("write", lambda *_a: self._sync_studio_output_ui())
 
-        force_row = ctk.CTkFrame(body, fg_color="transparent")
-        force_row.pack(fill="x", pady=(2, 8))
-        self._checkbox_sized(
-            force_row,
-            "强制重传全部平台",
+        # Publishing mode and re-upload policy share one shape: an "all
+        # platforms" box above the three per-platform boxes.
+        self.draft_group, self.draft_checkboxes = self._inspector_check_group(
+            body,
+            "发草稿（不勾选则直接发布）",
+            "全部平台",
+            self.draft_all_var,
+            (
+                ("bili", "Bilibili", self.draft_bili_var),
+                ("wechat", "微信视频号", self.draft_wechat_var),
+                ("xhs", "小红书", self.draft_xhs_var),
+            ),
+        )
+        self.force_group, self.force_checkboxes = self._inspector_check_group(
+            body,
+            "强制重传（忽略已上传标记）",
+            "全部平台",
             self.force_upload_var,
-            checkbox_width=16,
-            checkbox_height=16,
-            font=(self.ui_font[0], 12),
-        ).pack(side="left")
-        for text, var in (
-            ("Bilibili", self.force_bili_var),
-            ("微信视频号", self.force_wechat_var),
-            ("小红书", self.force_xhs_var),
-        ):
-            self._checkbox_sized(
-                force_row,
-                text,
-                var,
-                checkbox_width=16,
-                checkbox_height=16,
-                font=(self.ui_font[0], 12),
-            ).pack(side="left", padx=(18, 0))
+            (
+                ("bili", "Bilibili", self.force_bili_var),
+                ("wechat", "微信视频号", self.force_wechat_var),
+                ("xhs", "小红书", self.force_xhs_var),
+            ),
+        )
 
         self.gdrive_enabled_var.trace_add("write", lambda *_a: self._sync_studio_output_ui())
 

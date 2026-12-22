@@ -1,7 +1,19 @@
-# Post-Processing Rules for AutoSub
+# Post-Processing Rules for AutoSub (DEAD FILE, do not edit)
 
-These rules are applied to all translated subtitles BEFORE they are burned or merged.
-Feel free to add new rules here.
+> **This file is not loaded by anything.** The live rule set is
+> `HARD_CONSTRAINTS.md` in this same directory, read by
+> `smart_translate.load_regex_rules()`. The only code that ever referenced this
+> file was `autosub/apply_style.py`, which is itself dead.
+>
+> The two files have diverged, and this one is the more dangerous copy: its
+> `Remove Parentheses (En)` pattern is `\([^)]*\)`, which deletes Chinese
+> parenthetical content too, where the live rule is `\([^)\u4e00-\u9fff]*\)`.
+> It also still carries `Fix Andrew to Anduril | (?i)\bAndrew\b`, which would
+> rewrite any person actually named Andrew.
+>
+> Kept for reference only. Edit `HARD_CONSTRAINTS.md`.
+
+These rules were applied to all translated subtitles BEFORE they were burned or merged.
 
 ## 1. Terminology Replacement (Glossary)
 These specific strings will be replaced globally. Case-insensitive matching is preferred.

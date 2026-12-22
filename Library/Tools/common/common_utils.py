@@ -10,10 +10,77 @@ POSTOS_DIR = os.path.dirname(AGENTS_DIR)
 CONFIG_DIR = os.path.join(POSTOS_DIR, "config")
 TERMS_FILE = os.path.join(CONFIG_DIR, "terms.yml")
 
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+def strip_markdown_comments(content: str) -> str:
+    """Drop <!-- ... --> blocks so commented-out rule tables are not parsed.
+
+    The rule loaders below scan for lines starting with "|". Without this step
+    a table parked inside an HTML comment is indistinguishable from a live one,
+    which silently re-activates rules that were retired on purpose and can load
+    the same pattern twice with conflicting replacements.
+    """
+    if not content:
+        return ""
+    return HTML_COMMENT_RE.sub("", content)
+
+
+MD_SEPARATOR_CELL_RE = re.compile(r":?-{2,}:?")
+
+
+MD_HEADER_CELLS = {
+    "description", "pattern", "replacement", "notes", "rule",
+    "original (regex or string)",
+}
+
+
+def _is_header_row(cells: list) -> bool:
+    """True when every cell is a column label rather than rule content.
+
+    Needed because the Section 3 table in HARD_CONSTRAINTS.md omits its
+    "| :--- |" separator row, so its header cannot be found positionally.
+    """
+    return bool(cells) and all(c.strip().lower() in MD_HEADER_CELLS for c in cells)
+
+
+def rule_table_lines(content: str) -> list:
+    """Return only the lines of a rules markdown file that can hold data rows.
+
+    Strips HTML comments, then drops table separator rows and the header row
+    above each of them. The previous filter matched a few hard-coded header
+    spellings ("| Rule", "| description"), so headers such as
+    "| Description | Pattern | Replacement | Notes |" were parsed as rules and
+    injected live substitutions like Replacement -> Notes into the pre-LLM
+    source scrub. Detecting headers structurally keeps working when the column
+    names change.
+    """
+    lines = strip_markdown_comments(content).splitlines()
+    skip = set()
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", stripped) if c.strip()]
+        if _is_header_row(cells):
+            skip.add(i)
+        elif cells and all(MD_SEPARATOR_CELL_RE.fullmatch(c) for c in cells):
+            skip.add(i)
+            if i > 0 and lines[i - 1].strip().startswith("|"):
+                skip.add(i - 1)
+    return [line for i, line in enumerate(lines) if i not in skip]
+
+
 # Added missing globals for skill loading
 ROOT_DIR = os.path.dirname(POSTOS_DIR)
 TOOLS_DIR = os.path.dirname(ROOT_DIR)
-COMMON_DIR = os.path.abspath(os.path.join(ROOT_DIR, "..", "common"))
+# This file lives in common/, so the directory holding HARD_CONSTRAINTS.md and
+# unslop_skills/ is the one it sits in. The previous "ROOT_DIR/../common" walked
+# up out of the tree and landed somewhere else entirely, and where it landed
+# depended on how deeply the checkout was nested: from this repo it resolved to
+# a path that does not exist, so load_style_guide() silently returned no rules
+# and deterministic_scrub() rewrote nothing.
+COMMON_DIR = AGENTS_DIR
 
 class MetadataEngine:
     """Postfdry 统一元数据解析与处理器。"""
@@ -137,11 +204,15 @@ def load_user_style():
             return f.read()
     return ""
 
-def load_terms():
-    """Load terminology glossary from multiple possible locations and format as a Markdown list."""
+def find_terms_file():
+    """Resolve the user-maintained terms.yml, or None when it is absent.
+
+    Shared by the translator and the acoustic spellcheck so both read the same
+    glossary; the spellcheck used to hardcode a postfdry path that no longer
+    exists and therefore ran with an empty glossary.
+    """
     from pathlib import Path
 
-    # Use robust absolute pathing relative to this file
     current_dir = Path(__file__).resolve().parent
     project_root = current_dir.parent
 
@@ -153,14 +224,20 @@ def load_terms():
         Path.home() / "cc" / "config" / "terms.yml",
     ]
 
-    terms_file = None
     for p in possible_paths:
         if p.exists():
-            terms_file = p
-            break
+            return p
 
+    print(f"  [Terms] ❌ CRITICAL: No terms.yml found. Tried: {[str(p) for p in possible_paths]}")
+    return None
+
+
+def load_terms():
+    """Load terminology glossary from multiple possible locations and format as a Markdown list."""
+    from pathlib import Path
+
+    terms_file = find_terms_file()
     if not terms_file:
-        print(f"  [Terms] ❌ CRITICAL: No terms.yml found. Tried: {[str(p) for p in possible_paths]}")
         return ""
 
     print(f"  [Terms] 📖 Loading from: {terms_file}")
@@ -192,7 +269,7 @@ def load_style_guide():
     rules = []
     if os.path.exists(path):
         with open(path, 'r', encoding='utf-8') as f:
-            for line in f:
+            for line in rule_table_lines(f.read()):
                 line = line.strip()
                 if line.startswith("|") and not line.startswith("| Rule") and not line.startswith("| description") and not line.startswith("|---"):
                     parts = [p.strip() for p in re.split(r'(?<!\\)\|', line) if p.strip()]

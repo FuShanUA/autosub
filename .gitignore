@@ -46,3 +46,17 @@ Library/Tools/vdown/cookies.txt
 
 # 视频号上传器的本地浏览器 profile（含登录态）、锁文件与调试产物
 Library/Tools/autosub/wechat-channel-uploader/assets/
+
+# Evals 闭环的运行时产物。
+# compiled_rules.json 由 `rules_lib.py compile` 一秒内重建，
+# dynamic_terms.jsonl 是跨视频累积的词记忆，属于本地数据不入库。
+# golden.jsonl、glossary_scope.yml、glossary_prebuilt.md 是人工维护的，照常跟踪。
+Library/Tools/autosub/rules/compiled_rules.json
+Library/Tools/autosub/rules/dynamic_terms.jsonl
+*.trace.jsonl
+*.review.jsonl
+*.bak_review
+
+# 改造前的文件快照。提交之后 git 历史本身就是回退点，
+# 这些副本只在未提交的工作区里有意义，不入库。
+designs/autosub-evals-loop/_rollback_*/

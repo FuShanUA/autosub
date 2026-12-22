@@ -24,7 +24,14 @@ Rules are auto-classified by the post-processing script based on the replacement
 | OpenClaw Fix | `(?i)Open\s*(Clause\|Cloud\|Clawd?\|Claw)s?` | `OpenClaw` | Fix ASR error for OpenClaw |
 | Clawd Protection | `(?i)\bClawd\b` | `Clawd` | Protect earlier project name |
 | Claw-like | `(?i)claw\s*-like` | `Claw-like` | Ensure consistent terminology |
+<!-- RETIRED 2026-12-22. The alternation matched the ordinary English word
+"clause" (legal, SQL, grammatical), and because the replacement has no CJK the
+loader classified it as an ASR rule, so it rewrote the source text before the
+LLM ever saw it: "The WHERE clause is missing" became "The WHERE Claw is
+missing". Karpathy's agent term needs this only in his own videos. Re-add it
+with scope: video:<id> once the rules library supports scoping.
 | Standalone Claw | `(?i)\b(claws?\|clause)\b` | `Claw` | Standardize Karpathy's agent term (cautious) |
+-->
 | Ondas ASR Fix | `(?i)\b(Andas\|OnDos)\b` | `Ondas` | Fix ASR typo for Ondas |
 | Spracks ASR Fix | `(?i)\bSpracks\b` | `Servers, racks` | Whisper merges "Servers, racks" into "Spracks" when spoken fast. Restore the two-word phrase. |
 | CompleteStack ASR Fix | `(?i)\bCompleteStack\b` | `complete stack` | Whisper merges "complete stack" into camelCase "CompleteStack", making the LLM treat it as a proper noun. Restore to lowercase two-word phrase so LLM translates it normally. |
@@ -66,10 +73,20 @@ These regex patterns will be executed in order by the post-processing script.
 
 ## 3. Absolute Bans (Hardcoded AI Clichés)
 
-All entries are currently commented out pending validation.
-To activate a rule, move it out of the HTML comment and confirm the replacement is a single, context-safe string.
+The table below is LIVE. Every row in it runs mechanically over every translated
+line. An earlier revision of this note claimed the entries were commented out
+pending validation, but they sat outside the HTML comment block and had been
+executing. Only the duplicate table further down is retired.
+
+Before adding a row here, confirm the replacement is a single context-safe
+string. Two shapes are unacceptable and `rules_lib lint` rejects them: a pattern
+containing a greedy `.*`, which deletes everything between the first and the last
+match in a line, and a replacement that is a placeholder rather than text.
+Declarative style preferences belong in WritingStyle/README.md, which reaches the
+model as prompt guidance instead of rewriting its output after the fact.
 
 | Description | Pattern | Replacement | Notes |
+| :--- | :--- | :--- | :--- |
 | Ban 此外 | `此外` | `另外` | |
 | Ban 总而言之 | `总而言之` | `简单说` | |
 | Ban 至关重要 | `至关重要` | `非常重要` | |
@@ -86,15 +103,32 @@ To activate a rule, move it out of the HTML comment and confirm the replacement 
 | Ban 行业格局 | `不断演变的格局` | `行业现状` | |
 | Ban 前所未有 | `前所未有的` | `少见的` | |
 | Ban 相互作用 | `相互作用` | `影响` | |
-| Ban 有一说一 | `有一说一` | `` | |
-| Ban 不得不说 | `不得不说` | `` | |
-| Ban 综上所述 | `综上所述` | `` | |
-| Ban 未来可期 | `未来可期` | `` | |
+| Ban 有一说一 | `有一说一[，,]?` | `` | 连带吞掉尾随逗号，否则删完留下悬空标点 |
+| Ban 不得不说 | `不得不说[，,]?` | `` | 同上 |
+| Ban 综上所述 | `综上所述[，,]?` | `` | 同上 |
+| Ban 未来可期 | `未来可期[，,]?` | `` | 同上 |
 | Ban 降维打击 | `降维打击` | `压制性优势` | 或直接描述具体效果 |
+<!-- RETIRED 2026-12-22.
+
+"提了个醒" was replaced by the literal placeholder "反映了...趋势", which would
+have been burned into the subtitle as-is.
+
+The three contrast patterns carried a greedy ".*" and an empty replacement, so
+they deleted the whole span between the first and the last match in a line. On a
+published Karp subtitle this turned
+"最重要的不是绝对天资，而是对天资的管理，" into "最重要的对天资的管理，",
+destroying a contrast that was genuinely present in the source ("The single
+biggest thing is not absolute aptitude. It's the management of the aptitude").
+WritingStyle/README.md rule 4 already covers the real intent, which is that the
+model should not manufacture a contrast the source does not have. That is a
+prompt-level preference; it cannot be enforced by deleting text after the fact,
+because the same surface form also carries legitimate source contrasts.
+
 | Ban 提了个醒 | `提了个醒` | `反映了...趋势` | 视语境而定 |
 | Ban 不是...而是 | `不是.*而是` | `` | 见 WritingStyle/README.md |
 | Ban 不仅是...更是 | `不仅是.*更是` | `` | 见 WritingStyle/README.md |
 | Ban 不要...而 | `不要.*而` | `` | 见 WritingStyle/README.md |
+-->
 | Ban 深挖 | `深挖` | `深入分析` | 严格禁用 |
 
 <!--

@@ -39,9 +39,18 @@ sys.path.append(os.path.join(TOOLS_DIR, "common"))
 from llm_utils import LLMClient, LLMProvider
 
 try:
-    from common_utils import load_terms
+    from common_utils import load_terms, rule_table_lines
 except ImportError:
     load_terms = None
+
+    def rule_table_lines(content):
+        """Degraded fallback for when common_utils is unavailable.
+
+        Strips HTML comments only; the structural header/separator filtering
+        lives in the canonical copy in common_utils.
+        """
+        return re.sub(r"<!--.*?-->", "", content or "", flags=re.DOTALL).splitlines()
+
     print("Warning: common_utils.load_terms not found; terms.yml glossary will not be loaded.")
 
 try:
@@ -55,6 +64,26 @@ except ImportError as e:
     print(f"❌ Error: srt_utils is mandatory and was not found: {e}")
     print(f"Current sys.path: {sys.path}")
     sys.exit(1)
+
+try:
+    import trace_log
+except ImportError:  # imported as Library.Tools.autosub.smart_translate
+    sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+    import trace_log
+
+try:
+    import rules_lib
+    DEFAULT_GLOSSARY_DOMAINS = rules_lib.DEFAULT_GLOSSARY_DOMAINS
+except ImportError:
+    # Without the rules library the glossary cannot be scoped, so fall back to
+    # injecting every entry, which is the pre-scoping behaviour.
+    rules_lib = None
+    DEFAULT_GLOSSARY_DOMAINS = ("general", "business")
+
+try:
+    import term_memory
+except ImportError:
+    term_memory = None
 
 # --- SKILL INTEGRATION ---
 
@@ -1066,6 +1095,26 @@ OUTPUT FORMAT:
 
 STYLE_GUIDE_PATH = os.path.join(TOOLS_DIR, "common", "HARD_CONSTRAINTS.md")
 
+def _rule_id(description: str, pattern: str, used: set) -> str:
+    """Derive a stable, readable id from a rule table's Description cell.
+
+    The trace and the rules lint both need to name a rule, and a bare
+    (pattern, replacement) pair is unreadable in a log and shifts position
+    whenever a row is added above it.
+    """
+    def slug(value: str) -> str:
+        return re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "_", (value or "").strip().lower()).strip("_")
+
+    base = slug(description) or slug(pattern)[:40] or "rule"
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
 def load_regex_rules(filepath):
     """
     Loads regex rules from HARD_CONSTRAINTS.md and auto-classifies each rule:
@@ -1074,12 +1123,22 @@ def load_regex_rules(filepath):
     - "term": Section 1 rules whose replacement CONTAINS CJK (English→Chinese terminology).
               Post-LLM only — must never touch source text before LLM sees it.
     - "cleanup": Sections 2+ (text cleanup, compliance). Post-LLM only.
+
+    Rows inside <!-- ... --> blocks are skipped. Retired rules are parked in such
+    blocks, and parsing them anyway loaded duplicates whose replacements
+    conflicted with the live row for the same pattern.
+
+    Table header and separator rows are skipped too, so column names such as
+    "Replacement" and "Notes" never become a substitution rule.
+
+    Each rule is returned as ``(pattern, replacement, rule_type, rule_id)``.
     """
     rules = []
+    used_ids = set()
     if os.path.exists(filepath):
         is_section1 = True  # Section 1 = Terminology/Glossary
         with open(filepath, 'r', encoding='utf-8') as f:
-            for line in f:
+            for line in rule_table_lines(f.read()):
                 line = line.strip()
                 if "## 2. Text Cleanup" in line:
                     is_section1 = False
@@ -1098,29 +1157,101 @@ def load_regex_rules(filepath):
                             rule_type = "term" if has_cjk else "asr"
                         else:
                             rule_type = "cleanup"
-                        rules.append((pattern, replacement, rule_type))
+                        rule_id = _rule_id(parts[0].strip('` '), pattern, used_ids)
+                        rules.append((pattern, replacement, rule_type, rule_id))
     return rules
 
 REGEX_RULES = load_regex_rules(STYLE_GUIDE_PATH)
 
-def humanize_text(text: str, is_source: bool = False) -> str:
+PREBUILT_GLOSSARY_PATH = os.path.join(TOOLS_DIR, "common", "glossary_prebuilt.md")
+
+
+def load_prebuilt_glossary(filepath: str = PREBUILT_GLOSSARY_PATH) -> str:
+    """Load the always-applied glossary that used to be an inline string literal.
+
+    The leading newline reproduces the original literal byte for byte, so the
+    prompt the model receives is unchanged. A missing file degrades to an empty
+    glossary rather than failing the run.
+    """
+    try:
+        with open(filepath, "r", encoding="utf-8") as handle:
+            content = handle.read()
+    except OSError:
+        print(f"Warning: pre-built glossary not found at {filepath}", file=sys.stderr)
+        return ""
+    marker = "-->\n\n"
+    if content.startswith("<!--") and marker in content:
+        content = content.split(marker, 1)[1]
+    return ("\n" + content) if content else ""
+
+
+PREBUILT_GLOSSARY = load_prebuilt_glossary()
+
+
+def load_protected_annotations() -> Tuple[List[str], Optional[re.Pattern]]:
+    """Bracketed glossary terms that the cleanup stage must not delete.
+
+    ``terms.yml`` asks for ``技能 (Skills)`` while ``Remove Parentheses (En)``
+    strips any English-only bracket, so the two stores contradicted each other on
+    every video. Masking the annotations the glossaries actually ask for keeps
+    the bracket rule working on stage directions and translator asides.
+    """
+    if rules_lib is None:
+        return [], None
+    try:
+        annotations = rules_lib.protected_annotations()
+    except Exception:
+        return [], None
+    if not annotations:
+        return [], None
+    return annotations, re.compile(
+        "|".join(re.escape(a) for a in annotations)
+    )
+
+
+PROTECTED_ANNOTATIONS, PROTECTED_ANNOTATION_RE = load_protected_annotations()
+
+def humanize_text(text: str, is_source: bool = False, trace: Optional[List[str]] = None) -> str:
     """
     Applies configured Regex rules and basic Humanizer cleanup.
 
     is_source=True:  Pre-LLM ASR correction ONLY (English→English, no CJK injected).
                      This ensures the LLM always receives clean English source text.
     is_source=False: Post-LLM full pipeline (ASR + terminology translation + cleanup).
+
+    trace: optional list that receives the rule_id of every rule that actually
+    changed the text, in application order. Pass None for the old behaviour.
     """
     original_text = text
 
+    # Mask bracketed glossary terms before the cleanup rules run, so a rule
+    # meant for stage directions cannot delete an annotation the glossary asked
+    # for. Post-LLM only: the pre-LLM pass runs ASR fixes, which do not touch
+    # brackets, and keeping it byte-identical is worth more than uniformity.
+    masked: List[str] = []
+    if not is_source and PROTECTED_ANNOTATION_RE is not None:
+        def _mask(match, _sink=masked):
+            _sink.append(match.group(0))
+            return f"\x00A{len(_sink) - 1}\x00"
+        text = PROTECTED_ANNOTATION_RE.sub(_mask, text)
+
+    def _unmask(value: str) -> str:
+        for position, annotation in enumerate(masked):
+            value = value.replace(f"\x00A{position}\x00", annotation)
+        return value
+
     # 0. Apply Regex Rules from STYLE_GUIDE.md
-    for pattern, replacement, rule_type in REGEX_RULES:
+    for pattern, replacement, rule_type, rule_id in REGEX_RULES:
         if is_source and rule_type != "asr":
             continue  # Pre-LLM: only English→English ASR correction
         try:
-            text = re.sub(pattern, replacement, text)
+            rewritten = re.sub(pattern, replacement, text)
         except Exception:
-            pass
+            continue
+        if rewritten != text:
+            text = rewritten
+            if trace is not None:
+                trace.append(rule_id)
 
     if is_source:
         # Safety guard: ASR correction must never introduce CJK into source text.
@@ -1144,9 +1275,9 @@ def humanize_text(text: str, is_source: bool = False) -> str:
     # A cleanup rule must never turn a Chinese translation into an English-only
     # proper noun. If that happens, keep the pre-cleanup translation instead.
     if re.search(r'[\u4e00-\u9fff]', original_text) and not re.search(r'[\u4e00-\u9fff]', text):
-        return original_text.strip()
+        return _unmask(original_text).strip()
 
-    return text
+    return _unmask(text)
 
 
 def is_untranslated(block: Dict) -> bool:
@@ -1557,15 +1688,28 @@ def _en_distinctive_tokens(text: str) -> set:
     return {t.lower() for t in toks}
 
 
-def scan_source_terminology(blocks: List[Dict], client, model: str, provider=None) -> str:
+def scan_source_terminology(blocks: List[Dict], client, model: str, provider=None,
+                            settled: Optional[List[str]] = None) -> str:
     """
     Scans source subtitle text for domain-specific key phrases and asks the LLM
     to produce a glossary of preferred translations. This catches terms like
     "Primacy of Winning" or "Forward Deployed Engineer" that need specific
     translations rather than literal renderings.
+
+    ``settled`` carries the terms the curated glossaries already fixed, as
+    "term: rendering" lines. Without it the scan re-derives them from the source
+    text alone and regularly disagrees: on a real Palantir transcript it returned
+    "Shyam -> 沙姆" and "Karp -> 卡普" while terms.yml asks for the English forms,
+    and both blocks reached the same prompt.
     """
-    # Collect all source text
-    all_text = " ".join([" ".join(b['lines']) for b in blocks])
+    # Collect all source text, after the pre-LLM ASR fixes. The chunk workers
+    # scrub each block before translating, but `blocks` still holds the raw
+    # transcript here, so scanning it unscrubbed proposes glossary entries for
+    # ASR errors: a run produced "Cloud Code -> Cloud Code" and stored it in the
+    # term memory alongside real terms.
+    all_text = " ".join(
+        humanize_text(" ".join(b['lines']), is_source=True) for b in blocks
+    )
     # Extract capitalized runs. Single-word entities are included only when
     # repeated, which avoids turning every sentence-initial word into a term.
     candidates = re.findall(
@@ -1589,6 +1733,16 @@ def scan_source_terminology(blocks: List[Dict], client, model: str, provider=Non
         return ""
 
     phrases_str = "\n".join(f"{i+1}. {p}" for i, p in enumerate(top_phrases))
+    settled_section = ""
+    if settled:
+        settled_section = (
+            "Already-settled terms. These renderings are fixed by the curated\n"
+            "glossaries and are injected into the translation prompt separately.\n"
+            "Do not propose a different rendering for any of them, and do not\n"
+            "repeat them in your output:\n"
+            + "\n".join(f"- {line}" for line in settled)
+            + "\n"
+        )
     prompt = f"""You are preparing a terminology glossary for a video subtitle translation.
 Below are key phrases extracted from the source text. For each phrase, provide the
 preferred Simplified Chinese translation.
@@ -1614,6 +1768,7 @@ Phrases:
 Exclude ordinary sentence-initial words. For entities, use the general Chinese
 viewer as the familiarity baseline, not a Silicon Valley or finance insider.
 
+{settled_section}
 Output format (one per line):
 Phrase -> Translation
 """
@@ -1845,8 +2000,13 @@ def detect_annotation_terms(source_lines: Dict[str, str], blocks: List[Dict],
             continue
         key = _note_term_key(note["term"])
         term_tokens = note["term"].split()
+        # A lowercase single-letter token is the signature of an ASR word split
+        # ("cofounder s", "financial s"). A capitalised one is how real names and
+        # nicknames are written ("Captain D", "Gen Z"), so it must survive; the
+        # old length-only test silently dropped every gloss containing one.
         if len(term_tokens) > 1 and any(
-            len(re.sub(r"[^A-Za-z0-9]", "", token)) == 1 for token in term_tokens
+            re.fullmatch(r"[a-z]", re.sub(r"[^A-Za-z0-9]", "", token))
+            for token in term_tokens
         ):
             continue
         if key in video_context_lower and source_text.count(key) >= 3:
@@ -2366,6 +2526,13 @@ than the EN - for example:
   - The EN says "How do I get more builders?" but the CN says "我觉得这打开了大门" (translating a different block)
   - The CN seems to be translating the NEXT or PREVIOUS block's English instead of its own
   - The CN and EN share no common meaning at all
+  - The CN silently drops a whole clause or sentence of its OWN EN while the rest
+    matches. Example: EN "It's not your friend who doesn't want to join, it's your
+    friend who's 10 IQ" with CN "你那些智商高出10分、" drops the "not your friend who
+    doesn't want to join" half; EN "The single biggest thing is not absolute
+    aptitude. It's the management of the" with CN "最重要的事对天资的管理，" drops the
+    "is not absolute aptitude" half. A fragment EN may produce a fragment CN, but
+    every clause the EN contains must be represented in the CN.
 
 Be conservative about wording differences, but do NOT be conservative about block order.
 For every pair, compare the CN with its own EN and with the PREVIOUS/NEXT EN.
@@ -2470,6 +2637,8 @@ The fragment below is marked as TARGET BLOCK. Translate ONLY that block's text.
 The PREVIOUS and NEXT blocks are provided for context only \u2014 do NOT translate them and
 do NOT include their content in your translation. The target may be a partial sentence;
 translate exactly that fragment so it aligns with this one subtitle block on the timeline.
+Translate EVERY clause the TARGET BLOCK contains: never drop a clause, a negation or a
+contrast from it, even when the fragment is short.
 Resolve second-person references against the conversation profile when provided.
 
 {conversation_profile}
@@ -2616,6 +2785,20 @@ def main():
         choices=["off", "minimal", "standard", "rich"],
         help="On-screen glossary note density (off/minimal/standard/rich)",
     )
+    parser.add_argument(
+        "--glossary-domain",
+        default=os.environ.get(
+            "AUTOSUB_GLOSSARY_DOMAIN",
+            ",".join(DEFAULT_GLOSSARY_DOMAINS),
+        ),
+        help=(
+            "Comma-separated glossary domains to inject from terms.yml. "
+            "Entries scoped to a domain outside this set are dropped, so "
+            "data-governance senses such as Owner->数据主人 no longer reach "
+            "unrelated material. Use '*' for every entry, or set "
+            "AUTOSUB_GLOSSARY_SCOPE=0 to disable filtering entirely."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -2638,6 +2821,25 @@ def main():
     # Needed later by detect_misaligned_blocks / clean_untranslated_english to
     # compare the CN output against its EN source fragment.
     source_lines = {str(b['index']): " ".join(b['lines']).replace("\n", " ").strip() for b in blocks}
+
+    # Durable record of what produced this run. The translation cache is deleted
+    # on success, so without a trace there is no way to attribute a subtitle line
+    # to a model, a rule set or a glossary once the run is over.
+    trace_base = (
+        input_path[:-7] if input_path.lower().endswith(".en.srt")
+        else os.path.splitext(input_path)[0]
+    )
+    trace = trace_log.TraceWriter(trace_base)
+    trace.event(
+        "run_start",
+        input=os.path.basename(input_path),
+        block_count=len(blocks),
+        model=args.model,
+        provider=getattr(args, "provider", None),
+        style=args.style,
+        notes_level=getattr(args, "notes_level", "off"),
+        rules=trace_log.rules_fingerprint(TOOLS_DIR),
+    )
 
     # 1.5 Auto style detection
     effective_style = args.style
@@ -2764,30 +2966,43 @@ def main():
                 # Fallback to general constraints if section not found (or just empty)
                 pass
 
+        # Both glossaries are filtered by the same domain set, so resolve it once
+        # here, above the two injection points.
+        scope_on = os.environ.get("AUTOSUB_GLOSSARY_SCOPE", "1").strip().lower() not in {
+            "0", "false", "no", "off",
+        }
+        active_domains = getattr(args, "glossary_domain", None) if scope_on else None
+
         # Pre-built glossary for common AI/tech terms that LLMs frequently
-        # mistranslate or leave in English. These are injected before the
-        # dynamic scan so they always reach the LLM.
-        PREBUILT_GLOSSARY = """
-### PRE-BUILT GLOSSARY (always apply)
-- Qwen: 通义千问 (Alibaba's LLM; use "千问" after first mention)
-- telemetry: 运行数据 (NOT "遥测"; in enterprise context means operational/usage data)
-- Conviction: Keep in English when referring to Sarah Guo's venture capital FUND/FIRM (e.g. "inside of Conviction", "when you started Conviction", "Conviction内部最大的分歧"). Translate as "确信" or "信念" when used as a common noun meaning personal belief or investment conviction (e.g. "leap of conviction" -> "纵身一跃的确信", "climb to conviction" -> "慢慢建立确信", "behind conviction" -> "在确信的背后", "what conviction looks like" -> "确信是什么样的"). Context determines which sense applies.
-- diffusion model: 扩散模型
-- diffusion-based LLM: 基于扩散模型的大语言模型
-- serve a model / serving models: 提供模型推理服务 (never compress this into fragments such as "快么服务")
-- service (technical deployment context): 服务 (translate the complete word; never truncate or phoneticize it)
-- trial (CEO/job context): 试用期 or 试任 (NOT "审判"; a legal trial is "审判")
-- Varun Mohan: 瓦伦·莫汉 (correct ASR variants include Baron/Barron Millich)
-- John Schulman: 约翰·舒尔曼
-- Charlie O'Neill: 查理·奥尼尔
-- Ali Ghodsi: 阿里·戈德西 (correct ASR variants include Ali Goetze)
-- Stefano Ermon: Stefano Ermon (correct ASR variant "Ermann")
-- Chad Wahlquist: Chad Wahlquist (correct ASR variant "Walkwest")
-- Baseten: Baseten (company name; correct ASR variant "Base10")
-- Zyphra / Thinking Machines / OpenAI: keep the established company spelling unless a standard Chinese name is explicitly required
-"""
-        knowledge_snippet = (knowledge_snippet or "") + PREBUILT_GLOSSARY
-        notes_glossary = PREBUILT_GLOSSARY
+        # mistranslate or leave in English. Injected before the dynamic scan so
+        # it always reaches the LLM. The text lives in common/glossary_prebuilt.md
+        # and is loaded once at import as the module-level PREBUILT_GLOSSARY, so
+        # the rules lint can read it and a review surface can append to it.
+        # Same domain filter as terms.yml. An entry whose own text declares a
+        # context ("telemetry ... in enterprise context means operational data")
+        # is scoped in glossary_scope.yml so it stops applying everywhere.
+        prebuilt_glossary = PREBUILT_GLOSSARY
+        prebuilt_dropped: List[Dict] = []
+        if scope_on and rules_lib is not None:
+            try:
+                filtered = rules_lib.filter_glossary_block(
+                    PREBUILT_GLOSSARY,
+                    active_domains,
+                )
+                prebuilt_glossary = filtered["text"]
+                prebuilt_dropped = filtered["dropped"]
+            except Exception:
+                prebuilt_glossary = PREBUILT_GLOSSARY
+        knowledge_snippet = (knowledge_snippet or "") + prebuilt_glossary
+        notes_glossary = prebuilt_glossary
+        if prebuilt_dropped:
+            skipped = ", ".join(d["term"] for d in prebuilt_dropped)
+            print(f"📖 Pre-built glossary: out-of-domain skipped: {skipped}")
+        trace.event(
+            "prebuilt_glossary_scope",
+            domains=active_domains,
+            dropped=prebuilt_dropped,
+        )
         knowledge_snippet = knowledge_snippet + "\n" + LEADER_TITLE_CONSTRAINT
         if conversation_profile:
             knowledge_snippet = knowledge_snippet + "\n" + conversation_profile
@@ -2795,12 +3010,36 @@ def main():
         # Load user-maintained terms.yml glossary (same file used by PostOS).
         # This ensures names like 黄仁勋 and business terms like alpha are
         # consistently translated across all videos.
-        if load_terms:
+        glossary_scope = None
+        terms_glossary = ""
+        if scope_on and rules_lib is not None:
+            glossary_scope = rules_lib.render_terms_glossary(
+                active_domains
+            )
+            terms_glossary = glossary_scope["text"]
+        elif load_terms:
             terms_glossary = load_terms()
-            if terms_glossary:
-                knowledge_snippet = knowledge_snippet + "\n" + terms_glossary
-                notes_glossary = (notes_glossary + "\n" + terms_glossary).strip()
+        if terms_glossary:
+            knowledge_snippet = knowledge_snippet + "\n" + terms_glossary
+            notes_glossary = (notes_glossary + "\n" + terms_glossary).strip()
+            if glossary_scope and glossary_scope["dropped"]:
+                skipped = ", ".join(d["term"] for d in glossary_scope["dropped"])
+                print(
+                    f"📖 Loaded terms.yml glossary into translation prompt "
+                    f"({glossary_scope['term_count']} terms, domains "
+                    f"{','.join(glossary_scope['domains'] or [])}, "
+                    f"out-of-domain skipped: {skipped})"
+                )
+            else:
                 print(f"📖 Loaded terms.yml glossary into translation prompt.")
+        if glossary_scope:
+            trace.event(
+                "glossary_scope",
+                domains=glossary_scope["domains"],
+                term_count=glossary_scope["term_count"],
+                dropped=glossary_scope["dropped"],
+                terms_file=glossary_scope["terms_file"],
+            )
 
         # Dynamic terminology scan: detect domain-specific phrases in the source
         # text and build a per-video glossary. This prevents mistranslations of
@@ -2809,10 +3048,69 @@ def main():
         # in the previous run and the PREBUILT_GLOSSARY above covers key terms.
         if not _skip_pre_scan:
             print("📖 Scanning source text for domain-specific terminology...")
-            dynamic_glossary = scan_source_terminology(blocks, client, target_model, provider=provider_enum)
+            # Tell the scan what the curated glossaries already settled, so it
+            # stops proposing renderings that contradict them in the same prompt.
+            settled = []
+            if rules_lib is not None:
+                try:
+                    settled = rules_lib.settled_terms(
+                        glossary_scope["domains"] if glossary_scope else None
+                    )
+                except Exception:
+                    settled = []
+            dynamic_glossary = scan_source_terminology(
+                blocks, client, target_model, provider=provider_enum, settled=settled,
+            )
             if dynamic_glossary:
                 knowledge_snippet = (knowledge_snippet or "") + dynamic_glossary
                 notes_glossary = (notes_glossary + "\n" + dynamic_glossary).strip()
+            # The per-video scan used to be discarded here. Recording it lets a
+            # term that several videos agreed on be reused instead of re-derived,
+            # and lets a term they disagreed on be surfaced instead of silently
+            # re-randomised on every run.
+            if term_memory is not None:
+                video_id = os.path.basename(trace_base)
+                added = term_memory.record_glossary(video_id, dynamic_glossary or "")
+                scanned_terms = [
+                    pair["term"] for pair in term_memory.parse_glossary(dynamic_glossary or "")
+                ]
+                recurring_block = term_memory.render_recurring(
+                    exclude=scanned_terms,
+                )
+                # Read the injected terms back out of the rendered block rather
+                # than recomputing the exclusion, so the trace cannot drift from
+                # what actually reached the prompt.
+                injected_terms = [
+                    pair["term"] for pair in term_memory.parse_glossary(recurring_block)
+                ]
+                conflicts = [
+                    {"term": r.term, "variants": r.variants}
+                    for r in term_memory.inconsistent()
+                ]
+                trace.event(
+                    "term_memory",
+                    video=video_id,
+                    recorded=added,
+                    scanned=scanned_terms,
+                    injected=injected_terms,
+                    inconsistent=conflicts,
+                )
+                if recurring_block:
+                    knowledge_snippet = (knowledge_snippet or "") + recurring_block
+                    notes_glossary = (notes_glossary + "\n" + recurring_block).strip()
+                    print(
+                        f"📖 Injected {len(injected_terms)} recurring term(s) "
+                        f"agreed by earlier videos."
+                    )
+                if added:
+                    print(f"🧠 Term memory: recorded {added} term(s) from this video.")
+                if conflicts:
+                    names = ", ".join(c["term"] for c in conflicts[:6])
+                    print(
+                        f"⚠️ Term memory: {len(conflicts)} term(s) translated "
+                        f"inconsistently across videos: {names}"
+                    )
+                    print("   Settle them with: python term_memory.py list --inconsistent")
         else:
             print("⏩ Skipping terminology scan (cached run).")
 
@@ -3107,16 +3405,41 @@ def main():
     # 4. Final Style-Guide Humanization (single pass over all blocks)
     print("\n✨ Applying style guide and humanization to all blocks...")
     print(f"Progress: 99.0% (Applying style guide & humanization)", flush=True)
+    trace_rows = []
     for block in final_blocks:
         new_lines = []
+        block_id = str(block.get("index", ""))
+        cn_pre_humanize = " ".join(block.get("lines", []))
+        post_rules: List[str] = []
         for l in block['lines']:
-            h = humanize_text(l, is_source=False)
+            line_rules: List[str] = []
+            h = humanize_text(l, is_source=False, trace=line_rules)
+            post_rules.extend(line_rules)
             if not h.strip() and l.strip():
                 # Safety: if humanize_text wipes everything, fallback to original
                 new_lines.append(l)
             else:
                 new_lines.append(h)
         block['lines'] = new_lines
+
+        # The pre-LLM scrub already happened inside the chunk workers, which have
+        # no handle on the writer. It is a pure function of the raw source text
+        # and the rule set, so recomputing it here reproduces exactly what the
+        # model was shown.
+        src_raw = source_lines.get(block_id, "")
+        pre_rules: List[str] = []
+        src_scrubbed = humanize_text(src_raw, is_source=True, trace=pre_rules) if src_raw else ""
+        trace_rows.append({
+            "block": block_id,
+            "src_raw": src_raw,
+            "src_scrubbed": src_scrubbed,
+            "pre_rules": pre_rules,
+            "cn_pre_humanize": cn_pre_humanize,
+            "cn_final": " ".join(new_lines),
+            "post_rules": post_rules,
+        })
+
+    trace.blocks("block_translation", trace_rows)
 
     # 5. Final validation: check if there are any untranslated blocks remaining
     untranslated_count = sum(1 for b in final_blocks if is_untranslated(b))
@@ -3128,6 +3451,13 @@ def main():
             flush=True,
         )
         print("No .cn.srt output was written. Reset TL to retry these blocks.", flush=True)
+        trace.event(
+            "run_end",
+            status="failed_validation",
+            untranslated=stuck,
+            rules_fired_pre=trace_log.summarize_rules_fired(trace_rows, "pre_rules"),
+            rules_fired_post=trace_log.summarize_rules_fired(trace_rows, "post_rules"),
+        )
         sys.exit(1)
 
     # 5.5 Particle density report. Deterministic, so it costs nothing and gives
@@ -3165,6 +3495,24 @@ def main():
     srt_utils.write_srt(final_blocks, output_path)
     print(f"Progress: 100.0% (Translation successfully completed)", flush=True)
     print(f"✅ Translation Saved to: {output_path}", flush=True)
+
+    trace.event(
+        "run_end",
+        status="ok",
+        output=os.path.basename(output_path),
+        block_count=len(final_blocks),
+        rules=trace_log.rules_fingerprint(
+            TOOLS_DIR,
+            extra={
+                "prebuilt_glossary": PREBUILT_GLOSSARY,
+                "glossary_injected": notes_glossary,
+                "knowledge_snippet": knowledge_snippet,
+            },
+        ),
+        rules_fired_pre=trace_log.summarize_rules_fired(trace_rows, "pre_rules"),
+        rules_fired_post=trace_log.summarize_rules_fired(trace_rows, "post_rules"),
+        trace_events=trace.count,
+    )
 
     # 6.5 On-screen glossary notes. Timings come from the source blocks, so
     # this runs independently of the translation cache: a cached re-run with

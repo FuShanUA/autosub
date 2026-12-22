@@ -1,0 +1,41 @@
+# 给 terms.yml 里的条目指定适用域。
+#
+# terms.yml 是 PostOS 共享的扁平词表（"术语": "译法"），改它的格式会波及别的工具，
+# 所以域信息放在这个旁挂文件里。没有列出的条目按 global 处理，行为与之前完全一致。
+#
+# 收录标准只有一条：这条映射换个语境就是错译。
+# 仅仅是"只在某个领域才会出现"不算，比如 Data Steward、Governance Plane、DCMM，
+# 它们的键本身就自带领域限定，留在 global 不会误伤，收进来反而增加维护成本。
+# 同理 Quality→质量、Security→安全、Metadata→元数据 在一般语境下也是对的，不收。
+#
+# 一个条目可以属于多个域，写成列表。翻译时用 --glossary-domain 给出激活的域，
+# 逗号分隔；条目的域与激活集合有交集才注入。autosub 的默认激活集合是
+# general,business，因为素材以 Palantir / AI / 商业访谈为主，
+# 数据治理内容走的是 DCMM Audit System 那条链，不经过这里。
+# 处理数据治理素材时加 --glossary-domain general,business,data_governance。
+# 设 AUTOSUB_GLOSSARY_SCOPE=0 可完全关闭过滤，回到旧行为。
+
+version: 1
+
+scopes:
+  # 数据主人 / 认责 是数据治理语境下的专门译法。
+  # 一般语境里 owner 是所有者、业主、物主，ownership 是所有权。
+  "Owner": [data_governance]
+  "Ownership": [data_governance]
+
+  # 数据目录。一般语境里 catalog 是目录、型录、产品册。
+  "Catalog": [data_governance]
+
+  # 数据血缘。一般语境里 lineage 是血统、世系、传承。
+  "Lineage": [data_governance]
+
+  # terms.yml 里的注释写明这是金融借喻，指企业通过 AI/数据获得的独有超额收益，
+  # 也就是 Palantir 那套叙事里的用法，所以归 business 而不是 data_governance。
+  # 一般语境里 alpha 是希腊字母、alpha 版本、alpha 粒子、AlphaGo。
+  "Alpha": [business]
+  "alpha": [business]
+
+  # 这一条来自 glossary_prebuilt.md，不是 terms.yml。两个词表共用这份域标注。
+  # 条目自己写着 "in enterprise context means operational/usage data"，
+  # 也就是说出了企业语境该译回"遥测"（遥测数据、遥感遥测）。
+  "telemetry": [business]
