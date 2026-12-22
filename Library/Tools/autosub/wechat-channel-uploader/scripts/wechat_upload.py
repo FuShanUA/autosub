@@ -911,6 +911,36 @@ async def _set_text(page, selectors, text, description="字段"):
         return False
 
 
+async def _set_text_verified(page, selectors, text, description="字段", attempts=2):
+    """填写后回读校验；不一致时强制全选清空重写，防止平台草稿恢复或残留表单偷换内容。"""
+    for attempt in range(1, max(1, attempts) + 1):
+        if await _set_text(page, selectors, text, description):
+            await asyncio.sleep(1)
+            actual = await _read_form_text(page, selectors)
+            if _normalize_draft_text(actual) == _normalize_draft_text(text):
+                return True
+            print(f">>> {description}回读不一致（第 {attempt} 次）: 期望={text!r} 实际={actual!r}")
+        el = await _try_selectors(page, selectors, description)
+        if el is not None:
+            try:
+                await el.click()
+                await page.keyboard.press("ControlOrMeta+a")
+                await page.keyboard.press("Delete")
+                await asyncio.sleep(0.5)
+            except Exception as e:
+                print(f">>> 强制清空{description}失败: {e}")
+    return False
+
+
+async def _assert_form_title_matches(page, title, stage=""):
+    """保存/发布前最后核对表单标题，残留串台在此处立即中止。"""
+    actual = await _read_form_text(page, TITLE_SELECTORS)
+    if _normalize_draft_text(actual) == _normalize_draft_text(title):
+        return True
+    print(f">>> 表单标题与目标不一致{stage}: 期望={title!r} 实际={actual!r}")
+    return False
+
+
 async def _add_tags(page, tags):
     """逐个添加标签。"""
     if not tags:
@@ -4260,12 +4290,17 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
                     if not ok:
                         raise RuntimeError("视频上传超时或失败")
 
-                    # 4. 填写标题
+                    # 4. 填写标题（回读校验：残留表单或平台草稿恢复会在这里立即暴露）
                     await asyncio.sleep(2)
-                    await _set_text(page, TITLE_SELECTORS, title, "标题")
+                    if not await _set_text_verified(page, TITLE_SELECTORS, title, "标题"):
+                        raise RuntimeError(
+                            "发布表单标题写入后回读不一致，疑似浏览器残留上一次发布的表单或平台恢复了旧草稿；"
+                            "请重扫码复位视频号登录态、清理草稿箱后重试"
+                        )
 
                     # 5. 填写描述
-                    await _set_text(page, DESC_SELECTORS, desc, "描述")
+                    if not await _set_text_verified(page, DESC_SELECTORS, desc, "描述"):
+                        raise RuntimeError("发布表单描述写入后回读不一致，请复位视频号登录态后重试")
 
                     # 6. 添加标签
                     await _add_tags(page, tags)
@@ -4360,6 +4395,11 @@ async def upload_one_video(video_path, title, desc=None, tags=None, is_public=Fa
 
                     # 9. 发布
                     await asyncio.sleep(1)
+                    if not await _assert_form_title_matches(page, title, "（发布前核对）"):
+                        raise RuntimeError(
+                            "发布前表单标题核对失败：表单内容疑似被平台草稿恢复覆盖，已停止发布；"
+                            "请复位视频号登录态并清理草稿箱后重试"
+                        )
                     action = await _click_final_action(page, True)
                     await asyncio.sleep(5)
                     print(f">>> 点击后页面: {page.url}")
