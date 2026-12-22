@@ -10,6 +10,7 @@ import json
 import time
 import ctypes
 import re
+import math
 import subprocess
 import argparse
 import io
@@ -1888,6 +1889,55 @@ def _multilang_transcribe_sliding_window(model, file_path, total_duration, clip_
                     pass
     print(f"🌐 Multi-language transcription complete.", flush=True)
 
+def report_speech_gaps(segments_list, file_path, min_gap=5.0, speech_db=-45.0):
+    """Warn when a coverage gap between transcript segments still carries speech.
+
+    Whisper occasionally drops a whole stretch of clear audio (a decoder
+    dropout), which then ships as a silent hole in the burned subtitle. A gap
+    with real speech energy is a transcription loss rather than a pause, so
+    surface it for manual review instead of letting it pass silently.
+    Only gaps of min_gap seconds or more are checked: shorter holes are normal
+    pauses that carry laughter or room tone at a similar energy level, and
+    flagging them would drown the real dropouts.
+    Returns the flagged (start, end, dbfs) windows.
+    """
+    gaps = []
+    prev_end = 0.0
+    for seg in segments_list:
+        start = get_v(seg, "start")
+        if start - prev_end >= min_gap:
+            gaps.append((prev_end, start))
+        prev_end = max(prev_end, get_v(seg, "end"))
+    if not gaps:
+        return []
+    try:
+        import numpy as np
+    except ImportError:
+        return []
+    flagged = []
+    for a, b in gaps:
+        cmd = [FFMPEG_EXE, "-v", "error", "-ss", f"{a:.3f}", "-to", f"{b:.3f}",
+               "-i", file_path, "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=120)
+        except Exception:
+            continue
+        if proc.returncode != 0 or not proc.stdout:
+            continue
+        pcm = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        if pcm.size == 0:
+            continue
+        rms = float(np.sqrt(np.mean(pcm ** 2)))
+        db = 20.0 * math.log10(rms) if rms > 0 else -120.0
+        if db >= speech_db:
+            flagged.append((a, b, db))
+    if flagged:
+        print("⚠️ Possible transcription dropout (speech present but no segment):")
+        for a, b, db in flagged:
+            print(f"   {a:.1f}s - {b:.1f}s ({b - a:.1f}s, {db:.1f} dBFS)")
+    return flagged
+
+
 def main():
     print(f"🚀 Transcriber engine started (PID: {os.getpid()})")
     print(f"Progress: 0.1% (Initializing engine...)", flush=True)
@@ -2234,6 +2284,7 @@ def main():
         primary_language, segments_list = normalize_segments_for_output(segments_list)
         save_checkpoint(checkpoint_path, segments_list)
         print(f"🌐 Primary transcript language: {primary_language}")
+        report_speech_gaps(segments_list, file_path)
 
         srt_path = os.path.join(output_dir, os.path.splitext(os.path.basename(file_path))[0] + ".srt")
         with open(srt_path, "w", encoding="utf-8") as f:

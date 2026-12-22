@@ -19,13 +19,13 @@ sys.path.append(os.path.join(TOOLS_DIR, "common"))
 try:
     import srt_utils
     import llm_utils
+    import common_utils
     from spellcheck_helpers import build_spellcheck_prompt, parse_spellcheck_result
 except ImportError as e:
     print(f"❌ Error: Required library not found: {e}")
     sys.exit(1)
 
 # Default path configurations
-TERMS_YML_PATH = os.path.join(TOOLS_DIR, "postfdry", "config", "terms.yml")
 HARD_CONSTRAINTS_PATH = os.path.join(TOOLS_DIR, "common", "HARD_CONSTRAINTS.md")
 
 
@@ -33,10 +33,12 @@ def load_glossary_terms() -> List[str]:
     """Loads terms from terms.yml and returns them as a list of correct terms."""
     terms_list = []
 
-    # 1. Load from terms.yml
-    if os.path.exists(TERMS_YML_PATH):
+    # 1. Load from terms.yml. Resolve through common_utils so the spellcheck and
+    # the translator always read the same glossary file.
+    terms_yml_path = common_utils.find_terms_file()
+    if terms_yml_path:
         try:
-            with open(TERMS_YML_PATH, 'r', encoding='utf-8') as f:
+            with open(terms_yml_path, 'r', encoding='utf-8') as f:
                 data = yaml.safe_load(f)
                 if isinstance(data, dict):
                     for k, v in data.items():
@@ -182,6 +184,7 @@ Identify all proper nouns and domain terms in the transcript that are likely ASR
 Rules:
 - Only map names that sound phonetically/acoustically similar (e.g., "Trey" → "Trae", "Carp" → "Karp", "Alterman" → "Altman")
 - Do NOT map different names to each other just because they're both in the glossary (e.g., do NOT map "Moxie" to any glossary term)
+- Never map an ordinary English word to a name. If the transcript uses the word inside a normal grammatical phrase ("it's a shame", "what a sham", "a sham deal"), it is the word and not a person, even when a glossary name sounds identical. Only propose the mapping where the word is actually used as a name, such as next to other people.
 - Include partial names (e.g., standalone "Carp" → "Karp" if "Alex Karp" context exists in the transcript)
 - If a name appears correctly in some places but misspelled in others, include only the misspelled→correct mapping
 - Keep game/player names that are NOT public figures as-is (e.g., "Moxie", "Liv" are just game participants)

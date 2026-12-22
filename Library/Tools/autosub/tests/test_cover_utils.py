@@ -28,7 +28,10 @@ from cover_utils import (
     _frame_brightness,
     _frame_is_usable,
     _frame_face_rank,
+    _rank_key,
     _sample_video_frames,
+    _SAMPLE_FRAME_COUNT,
+    _subject_group_fits_crop,
     cover_output_path,
     generate_cover,
     generate_platform_covers,
@@ -94,7 +97,7 @@ class TestCoverUtils(unittest.TestCase):
             )
 
         self.assertEqual(frames, [])
-        self.assertEqual(subprocess_mock.run.call_count, 16)
+        self.assertEqual(subprocess_mock.run.call_count, _SAMPLE_FRAME_COUNT)
         for call in subprocess_mock.run.call_args_list:
             args = call.args[0]
             self.assertIn("-ss", args)
@@ -145,9 +148,9 @@ class TestCoverUtils(unittest.TestCase):
         output = os.path.join(self.temp_dir, "best.jpg")
         completed = type("CompletedProcess", (), {"returncode": 0})()
         ranks = {
-            no_face: (_COMPOSITION_NONE, 100.0, 0, 0),
-            one_face: (_COMPOSITION_SINGLE, 80.0, 1, 1),
-            two_faces: (_COMPOSITION_CONVERSATION, 80.0, 2, 2),
+            no_face: (_COMPOSITION_NONE, 100.0, 0, 0, 0.0),
+            one_face: (_COMPOSITION_SINGLE, 80.0, 1, 1, 1.0),
+            two_faces: (_COMPOSITION_CONVERSATION, 80.0, 2, 2, 2.0),
         }
 
         def fake_run(args, **kwargs):
@@ -183,8 +186,8 @@ class TestCoverUtils(unittest.TestCase):
         output = os.path.join(self.temp_dir, "best.jpg")
         completed = type("CompletedProcess", (), {"returncode": 0})()
         ranks = {
-            no_face: (_COMPOSITION_NONE, 100.0, 0, 0),
-            one_face: (_COMPOSITION_SINGLE, 80.0, 1, 1),
+            no_face: (_COMPOSITION_NONE, 100.0, 0, 0, 0.0),
+            one_face: (_COMPOSITION_SINGLE, 80.0, 1, 1, 1.0),
         }
         sample_calls = []
 
@@ -225,8 +228,8 @@ class TestCoverUtils(unittest.TestCase):
         output = os.path.join(self.temp_dir, "best.jpg")
         completed = type("CompletedProcess", (), {"returncode": 0})()
         ranks = {
-            one_face: (_COMPOSITION_SINGLE, 100.0, 1, 1),
-            two_faces: (_COMPOSITION_CONVERSATION, 80.0, 2, 2),
+            one_face: (_COMPOSITION_SINGLE, 100.0, 1, 1, 1.0),
+            two_faces: (_COMPOSITION_CONVERSATION, 80.0, 2, 2, 2.0),
         }
         sample_calls = []
 
@@ -258,6 +261,164 @@ class TestCoverUtils(unittest.TestCase):
 
         self.assertEqual(result, output)
         self.assertEqual(sample_calls, [None, _DENSE_SAMPLE_FRAME_COUNT])
+
+    def test_extract_best_frame_skips_dense_pass_once_three_subjects_found(self):
+        three_faces = os.path.join(self.temp_dir, "three-faces.jpg")
+        Image.new("RGB", (1920, 1080), (42, 82, 126)).save(three_faces, "JPEG")
+        output = os.path.join(self.temp_dir, "best.jpg")
+        completed = type("CompletedProcess", (), {"returncode": 0})()
+        sample_calls = []
+
+        def fake_sample(video, temp_dir, ffmpeg, duration, frame_count=None):
+            sample_calls.append(frame_count)
+            return [(10.0, three_faces)]
+
+        def fake_run(args, **kwargs):
+            shutil.copyfile(three_faces, args[9])
+            return completed
+
+        with patch.object(cover_utils, "_find_ffmpeg", return_value="ffmpeg"), patch.object(
+            cover_utils, "_video_duration_seconds", return_value=100.0
+        ), patch.object(
+            cover_utils, "_sample_video_frames", side_effect=fake_sample
+        ), patch.object(
+            cover_utils,
+            "_frame_face_rank",
+            return_value=(_COMPOSITION_PANEL, 500.0, 3, 3, 3.0),
+        ), patch.object(cover_utils, "subprocess") as subprocess_mock:
+            subprocess_mock.run.side_effect = fake_run
+            cover_utils.extract_best_frame("/tmp/video.mp4", output)
+
+        self.assertEqual(sample_calls, [None])
+
+    def test_extract_best_frame_prefers_more_subjects_over_conversation(self):
+        two_faces = os.path.join(self.temp_dir, "two-faces.jpg")
+        three_faces = os.path.join(self.temp_dir, "three-faces.jpg")
+        Image.new("RGB", (1920, 1080), (42, 82, 126)).save(two_faces, "JPEG")
+        Image.new("RGB", (1920, 1080), (72, 112, 156)).save(three_faces, "JPEG")
+        output = os.path.join(self.temp_dir, "best.jpg")
+        completed = type("CompletedProcess", (), {"returncode": 0})()
+        ranks = {
+            two_faces: (_COMPOSITION_CONVERSATION, 900.0, 2, 2, 2.0),
+            three_faces: (_COMPOSITION_PANEL, 300.0, 3, 3, 3.0),
+        }
+
+        def fake_run(args, **kwargs):
+            # The first validated candidate is whichever frame ranked first.
+            source = three_faces if "validated-1" in args[9] else two_faces
+            shutil.copyfile(source, args[9])
+            return completed
+
+        with patch.object(cover_utils, "_find_ffmpeg", return_value="ffmpeg"), patch.object(
+            cover_utils, "_video_duration_seconds", return_value=100.0
+        ), patch.object(
+            cover_utils,
+            "_sample_video_frames",
+            return_value=[(10.0, two_faces), (20.0, three_faces)],
+        ), patch.object(
+            cover_utils,
+            "_frame_face_rank",
+            side_effect=lambda path: ranks.get(
+                path,
+                ranks[three_faces if "validated-1" in path else two_faces],
+            ),
+        ), patch.object(cover_utils, "subprocess") as subprocess_mock:
+            subprocess_mock.run.side_effect = fake_run
+            cover_utils.extract_best_frame("/tmp/video.mp4", output)
+
+        with Image.open(output) as cover:
+            pixel = cover.getpixel((5, 5))
+        self.assertLess(abs(pixel[2] - 156), 4)
+
+    def test_rank_key_caps_subjects_so_crowds_do_not_outrank_panel(self):
+        panel = _rank_key(_COMPOSITION_PANEL, 400.0, 3, 3.0)
+        crowd = _rank_key(_COMPOSITION_NONE, 900.0, 12, 5.0)
+        self.assertGreater(panel, crowd)
+
+    def test_rank_key_prefers_legible_speaker_over_wide_two_shot(self):
+        # One large face is worth more than two small ones: the interviewer
+        # cutaway must not displace the speaker's own close-up.
+        close_up = _rank_key(_COMPOSITION_SINGLE, 370.0, 1, 1.0)
+        wide_two_shot = _rank_key(_COMPOSITION_CONVERSATION, 557.0, 2, 0.72)
+        self.assertGreater(close_up, wide_two_shot)
+
+    def test_rank_key_prefers_clear_group_over_single_close_up(self):
+        # When every face is legible, the frame showing more people wins.
+        split_screen = _rank_key(_COMPOSITION_PANEL, 480.0, 3, 1.2)
+        close_up = _rank_key(_COMPOSITION_SINGLE, 370.0, 1, 1.0)
+        self.assertGreater(split_screen, close_up)
+
+    def test_visible_subjects_weights_faces_by_size(self):
+        subjects = [(0.09, 0.5, 0.4), (0.0125, 0.8, 0.4), (0.002, 0.2, 0.4)]
+        self.assertAlmostEqual(cover_utils._visible_subjects(subjects), 1.29)
+
+    def test_face_boxes_use_yunet_when_model_is_available(self):
+        detector = type(
+            "Detector",
+            (),
+            {
+                "setInputSize": lambda self, size: None,
+                "detect": lambda self, image: (
+                    None,
+                    __import__("numpy").array(
+                        [
+                            [100.0, 50.0, 80.0, 110.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.95],
+                            [600.0, 60.0, 70.0, 100.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.40],
+                        ]
+                    ),
+                ),
+            },
+        )()
+        with patch.object(cover_utils, "_yunet_detector", return_value=detector):
+            with Image.open(self.source) as image:
+                boxes = cover_utils._face_bboxes(image)
+        self.assertEqual(boxes, [(100, 50, 80, 110)])
+
+    def test_face_boxes_fall_back_to_haar_without_yunet_model(self):
+        with patch.object(cover_utils, "_yunet_detector", return_value=None), patch.object(
+            cover_utils, "_haar_face_boxes", return_value=[(10, 20, 30, 40)]
+        ) as haar_mock:
+            with Image.open(self.source) as image:
+                boxes = cover_utils._face_bboxes(image)
+            self.assertEqual(boxes, [(10, 20, 30, 40)])
+            haar_mock.assert_called_once()
+
+    def test_subject_group_fits_crop(self):
+        two_shot = [(400, 300, 200, 200), (1320, 300, 200, 200)]
+        close_pair = [(760, 300, 200, 200), (1000, 300, 200, 200)]
+        single = [(760, 300, 200, 200)]
+        source = (1920, 1080)
+
+        self.assertFalse(_subject_group_fits_crop(source, (1080, 1440), two_shot))
+        self.assertTrue(_subject_group_fits_crop(source, (1080, 1440), close_pair))
+        self.assertTrue(_subject_group_fits_crop(source, (1080, 1440), single))
+        self.assertTrue(_subject_group_fits_crop(source, (1920, 1080), two_shot))
+
+    def test_portrait_cover_letterboxes_wide_two_shot(self):
+        two_shot = self.temp_dir + "/two-shot.jpg"
+        image = Image.new("RGB", (1920, 1080), (42, 82, 126))
+        image.paste(Image.new("RGB", (200, 200), (200, 170, 140)), (400, 300))
+        image.paste(Image.new("RGB", (200, 200), (200, 170, 140)), (1320, 300))
+        image.save(two_shot, "JPEG")
+        faces = [(400, 300, 200, 200), (1320, 300, 200, 200)]
+        output = os.path.join(self.temp_dir, "letterboxed.jpg")
+
+        with patch.object(cover_utils, "_face_bboxes", return_value=faces):
+            generate_cover(
+                "/tmp/video.mp4", output, "测试标题", "wechat", source_path=two_shot
+            )
+
+        with Image.open(output) as cover:
+            self.assertEqual(cover.size, (1080, 1440))
+            self.assertEqual(cover.getpixel((10, 10)), (0, 0, 0))
+            self.assertEqual(cover.getpixel((10, 1430)), (0, 0, 0))
+            # Both faces survive: the frame is scaled to the canvas width.
+            self.assertAlmostEqual(
+                cover.getpixel((281, 640))[0], 200, delta=6
+            )
+            self.assertAlmostEqual(
+                cover.getpixel((799, 640))[0], 200, delta=6
+            )
 
     def test_generate_cover_rejects_black_explicit_source(self):
         dark = os.path.join(self.temp_dir, "dark-source.jpg")

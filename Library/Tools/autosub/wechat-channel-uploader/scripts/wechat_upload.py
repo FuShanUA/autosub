@@ -30,6 +30,7 @@ import shutil
 import time
 import tempfile
 import io
+import unicodedata
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1722,8 +1723,12 @@ async def _wujie_text(page):
 
 
 def _normalize_draft_text(text):
-    """Normalize user-visible draft text for exact, whitespace-insensitive matching."""
-    return re.sub(r"\s+", "", str(text or ""))
+    """Normalize user-visible draft text for whitespace- and width-insensitive matching.
+
+    WeChat stores full-width punctuation, so a title typed as "取代人类?别做梦了"
+    reads back as "取代人类？别做梦了"; NFKC folds both to the same form.
+    """
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or "")))
 
 
 def _draft_signature(entry):
@@ -1996,6 +2001,11 @@ async def _goto_first_draft_page(page):
     Clicking 上一页 until it is disabled converges on the first page without
     depending on the current-page element, and is a no-op once there.
     """
+    before = tuple(
+        _draft_signature(item) for item in await _draft_list_entries(page)
+    )
+    current = await _current_draft_page_number(page)
+    moved = current is not None and current != 1
     await _goto_draft_page(page, 1)
     for _ in range(20):
         try:
@@ -2012,9 +2022,20 @@ async def _goto_first_draft_page(page):
         except Exception:
             return True
         if disabled:
-            return True
+            break
+        moved = True
         await prev_button.click()
         await asyncio.sleep(0.8)
+    # The page indicator flips before the rows re-render, so a read taken
+    # right after the click still returns the previous page's drafts.
+    if moved and before:
+        for _ in range(20):
+            after = tuple(
+                _draft_signature(item) for item in await _draft_list_entries(page)
+            )
+            if after != before:
+                break
+            await asyncio.sleep(0.5)
     return True
 
 
@@ -2131,14 +2152,15 @@ async def _open_draft_entry_by_signature(page, entry):
         print(f">>> 草稿箱按标题和时间匹配到 {len(matches)} 条草稿，拒绝猜测")
         return False
     print(
-        ">>> 草稿签名未命中；期望时间="
-        f"{expected_time or '(空)'} 期望标题前40字={expected_title[:40] or '(空)'}"
+        ">>> 草稿列表未命中本次草稿；期望时间="
+        f"{expected_time or '(空)'} 期望列表文本前40字={expected_title[:40] or '(空)'}"
+        "（视频号草稿列表显示的是简介）"
     )
     for item in current_entries[:5]:
         print(
-            "    实际条目: 时间="
+            "    草稿箱现有条目: 时间="
             f"{_normalize_draft_text(item.get('time')) or '(空)'} "
-            f"标题前40字={_normalize_draft_text(item.get('title'))[:40] or '(空)'}"
+            f"文本前40字={_normalize_draft_text(item.get('title'))[:40] or '(空)'}"
         )
     try:
         result = await page.evaluate(
@@ -3455,10 +3477,13 @@ def _repair_draft_candidates(entries, desc, draft_time=None):
         if _normalize_draft_text(entry.get("title")) == expected
     ]
     if draft_time:
+        # The list shows "2026年12月20日 20:31" while logs print the same
+        # time with whitespace removed, so match on the normalized form.
+        needle = _normalize_draft_text(draft_time)
         candidates = [
             entry
             for entry in candidates
-            if str(draft_time) in str(entry.get("time") or "")
+            if needle in _normalize_draft_text(entry.get("time"))
         ]
     return candidates
 

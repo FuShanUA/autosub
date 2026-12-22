@@ -21,6 +21,9 @@ def build_spellcheck_prompt(chunk_blocks: List[Dict], terms: List[str], global_c
 ### MANDATORY NAME CORRECTIONS (must apply everywhere):
 These names were identified as ASR misspellings across the full transcript. You MUST apply these corrections in every occurrence:
 {corrections_formatted}
+
+These corrections override rule 7 below, but they never override rule 2b: a
+correction applies only where the word is actually being used as a name.
 """
     else:
         mandatory_section = ""
@@ -30,7 +33,8 @@ Your task is to review the following English subtitle transcript and perform **S
 {mandatory_section}
 ### CRITICAL RULES TO PREVENT OVER-CORRECTION:
 1. **Strict Phonetic/Acoustic Similarity**: Correct proper nouns ONLY if they sound almost identical to a glossary term (e.g., "Trey Stevens" -> "Trae Stephens", "Alex Carp" -> "Alex Karp"). Do NOT map different names or words.
-2. **No Hallucination**: Never introduce names (like "Shyam" or "Shyam Sankar") out of thin air at the end of the blocks or anywhere else, unless there is a clear acoustically similar word (e.g. "Sean", "Shame") in the input block.
+2. **No Hallucination**: Never introduce names (like "Shyam" or "Shyam Sankar") out of thin air at the end of the blocks or anywhere else, unless there is a clear acoustically similar word (e.g. "Sean") in the input block.
+2b. **Ordinary Words Keep Their Meaning**: An acoustically similar word becomes a name only where the sentence really uses it as one, such as next to other people ("You see, Sean and Ted up here" -> "Shyam and Ted"). Where the word already forms a grammatical, meaningful English phrase, leave it alone even if a mandatory correction above lists it. "It's a shame you guys aren't going anywhere" stays "shame" and must never become "Shyam"; "what a sham" stays "sham"; "lame impulses" stays "impulses" unless the surrounding domain makes the name the only sensible reading.
 3. **No Over-Correction**: Do NOT replace correct proper nouns in the input with other glossary terms just because they are in the glossary. Specifically:
    - Do NOT change "Ondas" or similar words to "Anduril" (they are different companies/names).
    - Keep "Ondas" as "Ondas".

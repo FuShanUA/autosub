@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -42,7 +43,7 @@ _PLATFORM_ALIASES = {
     "wx": "wechat",
 }
 
-_COVER_STYLE_VERSION = "kaiti-alliance-lower-safe-v17"
+_COVER_STYLE_VERSION = "kaiti-alliance-lower-safe-v19"
 _FONT_FALLBACKS = (
     os.path.join(os.path.dirname(__file__), "fonts", "LXGWWenKai-Medium.ttf"),
     "/Users/shanfu/Library/Fonts/LXGWWenKai-Medium.ttf",
@@ -73,8 +74,17 @@ _TITLE_BOTTOM_MARGIN_RATIO = 0.045
 _BILI_BADGE_WIDTH_RATIO = 0.18
 _MIN_FRAME_BRIGHTNESS = 40.0
 _MIN_FALLBACK_FRAME_BRIGHTNESS = 8.0
-_SAMPLE_FRAME_COUNT = 16
-_DENSE_SAMPLE_FRAME_COUNT = 64
+_SAMPLE_FRAME_COUNT = 24
+_DENSE_SAMPLE_FRAME_COUNT = 96
+# Host plus every guest is the target; keep sampling until that many
+# subjects turn up, then accept the best frame found.
+_DENSE_SAMPLE_MIN_SUBJECTS = 3
+_FACE_MODEL_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "models",
+    "face_detection_yunet_2023mar.onnx",
+)
+_FACE_DETECTION_CONFIDENCE = 0.6
 _COMPOSITION_NONE = 0
 _COMPOSITION_SINGLE = 1
 _COMPOSITION_PANEL = 2
@@ -88,6 +98,10 @@ _COMPOSITION_LABELS = {
 _MIN_SUBJECT_FACE_AREA = 0.0018
 _MIN_SINGLE_FACE_AREA = 0.0035
 _SUBJECT_AREA_RATIO_TO_LARGEST = 0.22
+# A face covering this share of the frame is fully legible; a larger one
+# adds nothing, so a tight close-up and a two-shot of two medium faces
+# compare on equal footing.
+_FULL_FACE_AREA = 0.05
 _MAX_PANEL_SUBJECTS = 5
 _MAX_ACCEPTABLE_SUBJECTS = 8
 
@@ -376,7 +390,74 @@ def _deduplicate_faces(detections):
 
 
 def _face_bboxes(image: Image.Image):
-    """Return deduplicated face boxes, including profile-facing faces."""
+    """Return face boxes; YuNet when its model ships, Haar cascades otherwise."""
+    boxes = _yunet_face_boxes(image)
+    if boxes is not None:
+        return boxes
+    return _haar_face_boxes(image)
+
+
+_yunet_local = threading.local()
+
+
+def _yunet_detector():
+    """Per-thread YuNet detector, or None when OpenCV cannot run it."""
+    if cv2 is None or np is None or not hasattr(cv2, "FaceDetectorYN"):
+        return None
+    if not os.path.isfile(_FACE_MODEL_PATH):
+        return None
+    detector = getattr(_yunet_local, "detector", None)
+    if detector is None:
+        try:
+            detector = cv2.FaceDetectorYN.create(
+                _FACE_MODEL_PATH,
+                "",
+                (320, 320),
+                _FACE_DETECTION_CONFIDENCE,
+                0.3,
+                5000,
+            )
+        except Exception:
+            detector = None
+        _yunet_local.detector = detector
+    return detector
+
+
+def _yunet_face_boxes(image: Image.Image):
+    """Detect faces with a small DNN; None means the detector is unavailable.
+
+    Haar cascades mistake microphones and studio props for faces, which
+    inflates the subject count of single-camera shots and hides the frames
+    that actually show everyone.
+    """
+    detector = _yunet_detector()
+    if detector is None:
+        return None
+    rgb = image.convert("RGB")
+    array = np.asarray(rgb)[:, :, ::-1].copy()
+    height, width = array.shape[:2]
+    try:
+        detector.setInputSize((width, height))
+        _, faces = detector.detect(array)
+    except Exception:
+        return None
+    if faces is None or len(faces) == 0:
+        return []
+    min_size = max(24, int(width * 0.025))
+    boxes = []
+    for face in np.asarray(faces).reshape(-1, 15):
+        x, y, box_width, box_height = (int(round(value)) for value in face[:4])
+        confidence = float(face[-1])
+        if confidence < _FACE_DETECTION_CONFIDENCE:
+            continue
+        if min(box_width, box_height) < min_size:
+            continue
+        boxes.append((x, y, box_width, box_height))
+    return boxes
+
+
+def _haar_face_boxes(image: Image.Image):
+    """Return deduplicated Haar face boxes, including profile-facing faces."""
     cascades = _face_cascades()
     if not cascades or np is None:
         return []
@@ -624,8 +705,19 @@ def _frame_face_score(path: str) -> float:
         return _face_score(rgb, faces, brightness)
 
 
-def _frame_face_rank(path: str) -> Tuple[int, float, int, int]:
-    """Return composition class, score, total faces, and subject faces."""
+def _visible_subjects(subjects) -> float:
+    """Count how many people a frame shows legibly.
+
+    Each subject face counts proportionally up to _FULL_FACE_AREA. A wide
+    shot where everyone is small therefore loses to a close-up of the
+    speaker, while a split-screen or panel where every face is clear keeps
+    the lead over any single-person frame.
+    """
+    return sum(min(1.0, area / _FULL_FACE_AREA) for area, _, _ in subjects)
+
+
+def _frame_face_rank(path: str) -> Tuple[int, float, int, int, float]:
+    """Return composition, score, face count, subject count, visible people."""
     with Image.open(path) as image:
         rgb = image.convert("RGB")
         faces = _face_bboxes(rgb)
@@ -634,7 +726,53 @@ def _frame_face_rank(path: str) -> Tuple[int, float, int, int]:
         composition, subjects, _ = _composition_metrics(
             rgb.width, rgb.height, faces
         )
-        return composition, score, len(faces), len(subjects)
+        return (
+            composition,
+            score,
+            len(faces),
+            len(subjects),
+            _visible_subjects(subjects),
+        )
+
+
+def _rank_key(
+    composition: int, score: float, subject_count: int, visible: float
+) -> Tuple[float, int, float]:
+    """Order frames so the one showing the most legible people wins.
+
+    A brief cutaway that adds one more small face must not outrank the
+    speaker's own close-up, so faces are weighted by size rather than
+    counted. Crowds beyond the acceptable limit score zero, keeping
+    audience shots below any frame with a real subject; composition and
+    score then break ties.
+    """
+    if subject_count > _MAX_ACCEPTABLE_SUBJECTS:
+        visible = 0.0
+    return (
+        visible,
+        composition,
+        score,
+    )
+
+
+def _frame_rank_key(rank: Tuple[int, float, int, int, float]) -> Tuple[float, int, float]:
+    """Rank key for a tuple returned by _frame_face_rank."""
+    composition, score, _, subject_count, visible = rank
+    return _rank_key(composition, score, subject_count, visible)
+
+
+def _ranked_candidate(frame: str, timestamp: float):
+    """Bundle a sampled frame with the values extract_best_frame ranks on."""
+    composition, score, face_count, subject_count, visible = _frame_face_rank(frame)
+    return (
+        score,
+        composition,
+        face_count,
+        subject_count,
+        visible,
+        frame,
+        timestamp,
+    )
 
 
 def _sample_video_frames(
@@ -718,14 +856,12 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
             video_path, temp_dir, ffmpeg, duration
         )
         for timestamp, frame in sampled_frames:
-            composition, score, face_count, subject_count = _frame_face_rank(frame)
-            candidates.append(
-                (score, composition, face_count, subject_count, frame, timestamp)
-            )
+            candidates.append(_ranked_candidate(frame, timestamp))
 
-        # A single subject is an acceptable fallback, but it is also weak evidence
-        # that a conversation or panel frame was missed by sparse sampling.
-        if candidates and max(item[1] for item in candidates) <= _COMPOSITION_SINGLE:
+        # Multi-person layouts are often brief cutaways between single-camera
+        # shots, so a sparse pass that has not yet found the host with every
+        # guest is weak evidence that no such frame exists.
+        if candidates and max(item[3] for item in candidates) < _DENSE_SAMPLE_MIN_SUBJECTS:
             dense_frames = _sample_video_frames(
                 video_path,
                 temp_dir,
@@ -733,14 +869,11 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
                 duration,
                 frame_count=_DENSE_SAMPLE_FRAME_COUNT,
             )
-            existing_timestamps = {item[5] for item in candidates}
+            existing_timestamps = {item[6] for item in candidates}
             for timestamp, frame in dense_frames:
                 if timestamp in existing_timestamps:
                     continue
-                composition, score, face_count, subject_count = _frame_face_rank(frame)
-                candidates.append(
-                    (score, composition, face_count, subject_count, frame, timestamp)
-                )
+                candidates.append(_ranked_candidate(frame, timestamp))
 
         if not candidates:
             raise RuntimeError(
@@ -748,7 +881,9 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
             )
 
         ranked = sorted(
-            candidates, key=lambda item: (item[1], item[0]), reverse=True
+            candidates,
+            key=lambda item: _rank_key(item[1], item[0], item[3], item[4]),
+            reverse=True,
         )
         validated = []
         selected = None
@@ -757,6 +892,7 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
             sample_composition,
             sample_face_count,
             sample_subject_count,
+            sample_visible,
             sample_path,
             timestamp,
         ) in enumerate(
@@ -797,6 +933,7 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
                 full_score,
                 full_face_count,
                 full_subject_count,
+                full_visible,
             ) = _frame_face_rank(full_frame)
             validated.append(
                 (
@@ -804,14 +941,15 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
                     full_composition,
                     full_face_count,
                     full_subject_count,
+                    full_visible,
                     full_frame,
                     timestamp,
                 )
             )
-            # A real subject should keep most of its score after returning to
-            # full resolution; low-resolution Haar false positives often do not.
+            # The frame must still show the same people at full resolution; a
+            # low-resolution false positive usually does not survive this.
             if (
-                full_composition >= sample_composition
+                full_visible >= sample_visible * 0.8
                 and full_score >= max(5.0, sample_score * 0.6)
             ):
                 selected = (
@@ -819,13 +957,17 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
                     full_composition,
                     full_face_count,
                     full_subject_count,
+                    full_visible,
                     full_frame,
                     timestamp,
                 )
                 break
 
         if selected is None and validated:
-            selected = max(validated, key=lambda item: (item[1], item[0]))
+            selected = max(
+                validated,
+                key=lambda item: _rank_key(item[1], item[0], item[3], item[4]),
+            )
         if selected is None:
             raise RuntimeError("ffmpeg could not extract a bright enough cover frame")
 
@@ -834,6 +976,7 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
             best_composition,
             best_face_count,
             best_subject_count,
+            best_visible,
             best,
             timestamp,
         ) = selected
@@ -842,7 +985,8 @@ def extract_best_frame(video_path: str, output_path: str) -> str:
         print(
             f">>> 封面选帧: {timestamp:.2f}s "
             f"(构图: {composition_label}, 人脸: {best_face_count}, "
-            f"主体: {best_subject_count}, 评分: {best_score:.2f})"
+            f"主体: {best_subject_count}, 可见: {best_visible:.2f}, "
+            f"评分: {best_score:.2f})"
         )
     return output_path
 
@@ -1433,6 +1577,60 @@ def _centering_for_faces(
     return (0.5, best_top / max_top)
 
 
+def _subject_group_fits_crop(
+    source_size: Tuple[int, int],
+    target_size: Tuple[int, int],
+    faces: Sequence[Tuple[int, int, int, int]],
+) -> bool:
+    """Whether any crop window can keep every subject face whole.
+
+    A portrait cover taken from a wide two-shot cannot hold both people;
+    cropping then silently drops one of them. The caller letterboxes instead.
+    """
+    source_width, source_height = source_size
+    target_width, target_height = target_size
+    geometry = _face_geometry(source_width, source_height, faces)
+    if len(geometry) < 2:
+        return True
+    largest = max(area for area, _, _ in geometry)
+    threshold = max(
+        _MIN_SUBJECT_FACE_AREA,
+        largest * _SUBJECT_AREA_RATIO_TO_LARGEST,
+    )
+    subjects = [
+        box for box, item in zip(faces, geometry) if item[0] >= threshold
+    ]
+    if len(subjects) < 2:
+        return True
+
+    if source_width / source_height > target_width / target_height:
+        crop_span = round(source_height * target_width / target_height)
+        group_span = max(x + width for x, _, width, _ in subjects) - min(
+            x for x, _, _, _ in subjects
+        )
+    else:
+        crop_span = round(source_width * target_height / target_width)
+        group_span = max(y + height for _, y, _, height in subjects) - min(
+            y for _, y, _, _ in subjects
+        )
+    return group_span <= crop_span
+
+
+def _letterbox_frame(source: Image.Image, size: Tuple[int, int]) -> Image.Image:
+    """Scale the whole frame into the canvas and fill the rest with black."""
+    canvas = Image.new("RGB", size, (0, 0, 0))
+    scale = min(size[0] / source.width, size[1] / source.height)
+    fitted = source.resize(
+        (max(1, round(source.width * scale)), max(1, round(source.height * scale))),
+        resample=Image.Resampling.LANCZOS,
+    )
+    canvas.paste(
+        fitted,
+        ((size[0] - fitted.width) // 2, (size[1] - fitted.height) // 2),
+    )
+    return canvas
+
+
 def _choose_source_frame(
     video_path: str,
     source_path: Optional[str],
@@ -1449,7 +1647,7 @@ def _choose_source_frame(
     if existing:
         existing_rank = _frame_face_rank(existing)
         extracted_rank = _frame_face_rank(temporary_path)
-        if existing_rank >= extracted_rank:
+        if _frame_rank_key(existing_rank) >= _frame_rank_key(extracted_rank):
             return existing
     return temporary_path
 
@@ -1607,13 +1805,18 @@ def generate_cover(
     source = _load_source_frame(video_path, source_path)
     if _image_brightness(source) < _MIN_FALLBACK_FRAME_BRIGHTNESS:
         raise RuntimeError("cover source frame is too dark")
-    centering = _centering_for_faces(source.size, size, _face_bboxes(source))
-    cover = ImageOps.fit(
-        source,
-        size,
-        method=Image.Resampling.LANCZOS,
-        centering=centering,
-    )
+    faces = _face_bboxes(source)
+    if _subject_group_fits_crop(source.size, size, faces):
+        centering = _centering_for_faces(source.size, size, faces)
+        cover = ImageOps.fit(
+            source,
+            size,
+            method=Image.Resampling.LANCZOS,
+            centering=centering,
+        )
+    else:
+        print(">>> 多人镜头超出裁切范围，封面改为留黑边")
+        cover = _letterbox_frame(source, size)
     _draw_title(
         cover,
         title,

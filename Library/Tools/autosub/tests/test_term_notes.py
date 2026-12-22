@@ -180,6 +180,21 @@ class DetectAnnotationTermsTests(unittest.TestCase):
         )
         self.assertEqual(notes, [])
 
+    def test_capitalised_single_letter_names_are_kept(self):
+        """"Captain D" is a nickname, not an ASR word split, so it stays."""
+        source_lines = dict(self.source_lines)
+        source_lines["1"] = "I should just feel like Captain D here."
+        source_lines["2"] = "cofounder s and financial s"
+        client = FakeNotesClient([
+            {"index": 1, "term": "Captain D", "note": "自嘲成了阅读障碍的代言人",
+             "kind": "reference"},
+            {"index": 2, "term": "cofounder s", "note": "切分错误", "kind": "concept"},
+        ])
+        notes = smart_translate.detect_annotation_terms(
+            source_lines, self.blocks, client, "m", level="rich",
+        )
+        self.assertEqual([n["term"] for n in notes], ["Captain D"])
+
     def test_off_level_is_not_a_budget(self):
         self.assertNotIn("off", smart_translate.NOTES_BUDGETS)
 
@@ -245,6 +260,50 @@ class DetectAnnotationTermsTests(unittest.TestCase):
         self.assertIn("Reagan Library -> 里根图书馆", client.prompt)
         self.assertIn("Balyasny: Balyasny", result)
         self.assertIn("Figma: Figma", result)
+
+
+class FakeAlignmentClient:
+    def __init__(self, reply="ALL_ALIGNED"):
+        self.reply = reply
+        self.prompts = []
+
+    def generate_batch(self, tasks, model, **kwargs):
+        out = []
+        for t in tasks:
+            self.prompts.append(t["prompt"])
+            out.append({"result": self.reply, "chunk": t["chunk"],
+                        "start_pos": t["start_pos"]})
+        return out
+
+    def generate_content(self, prompt, **kwargs):
+        self.prompts.append(prompt)
+        return "重译结果"
+
+
+class AlignmentOmissionPromptTests(unittest.TestCase):
+    def test_alignment_prompt_flags_dropped_clauses(self):
+        """The alignment check must catch CN that omits part of its own EN."""
+        blocks = _blocks(6)
+        source = {b["index"]: f"source {b['index']}" for b in blocks}
+        for b in blocks:
+            b["lines"] = [f"中文 {b['index']}"]
+        client = FakeAlignmentClient()
+        smart_translate._llm_alignment_check(blocks, source, client, "m", "casual",
+                                             "", "", "")
+        self.assertTrue(client.prompts)
+        self.assertIn("silently drops a whole clause", client.prompts[0])
+
+    def test_retranslate_prompt_forbids_dropping_clauses(self):
+        blocks = _blocks(6)
+        source = {b["index"]: f"source {b['index']}" for b in blocks}
+        for b in blocks:
+            b["lines"] = [f"中文 {b['index']}"]
+        client = FakeAlignmentClient(reply="1")
+        smart_translate._llm_alignment_check(blocks, source, client, "m", "casual",
+                                             "", "", "")
+        retranslate = [p for p in client.prompts if "TARGET BLOCK" in p]
+        self.assertTrue(retranslate)
+        self.assertIn("Translate EVERY clause", retranslate[-1])
 
 
 class WriteAnnotationOutputsTests(unittest.TestCase):

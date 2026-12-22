@@ -322,6 +322,74 @@ class TestAutoSubStudioGUI(_IsolatedSettings, unittest.TestCase):
             root.destroy()
             Style.instance = None
 
+    def test_draft_group_mirrors_public_flags_and_fits_the_drawer(self):
+        root, gui = self._build_studio()
+        try:
+            gui.notebook.set("输出")
+            root.update_idletasks()
+
+            # Both groups keep every box inside the 356px drawer. The old
+            # one-line force group asked for 473px of a 306px column, which
+            # halved 微信视频号 and pushed 小红书 out of sight.
+            for boxes in (gui.draft_checkboxes, gui.force_checkboxes):
+                self.assertEqual(
+                    {"all", "bili", "wechat", "xhs"}, set(boxes)
+                )
+                for box in boxes.values():
+                    row = box.master
+                    self.assertLessEqual(row.winfo_reqwidth(), row.winfo_width())
+                    self.assertLessEqual(
+                        box.winfo_x() + box.winfo_reqwidth(), row.winfo_width()
+                    )
+
+            # A ticked draft box is exactly an unticked public flag, which is
+            # what the uploaders read.
+            self.assertTrue(gui.draft_all_var.get())
+            gui.xhs_enabled_var.set(True)
+            gui._on_studio_platform_switch("Bilibili")
+            gui._on_studio_pub_mode("公开发布")
+            self.assertTrue(gui.bili_public_var.get())
+            self.assertFalse(gui.draft_bili_var.get())
+            self.assertFalse(gui.draft_all_var.get())
+            self.assertTrue(gui.draft_wechat_var.get())
+
+            # The master defines all three at once, in both directions.
+            gui.draft_all_var.set(True)
+            self.assertFalse(gui.bili_public_var.get())
+            self.assertFalse(gui.wechat_public_var.get())
+            self.assertFalse(gui.xhs_public_var.get())
+            gui.draft_all_var.set(False)
+            self.assertTrue(gui.bili_public_var.get())
+            self.assertTrue(gui.wechat_public_var.get())
+            self.assertTrue(gui.xhs_public_var.get())
+            self.assertFalse(gui.draft_all_var.get())
+
+            # Defining the three separately re-ticks the master, and the
+            # editor's segmented control plus the checklist card follow.
+            for var in gui.draft_vars.values():
+                var.set(True)
+            self.assertTrue(gui.draft_all_var.get())
+            gui._on_studio_platform_switch("小红书")
+            root.update_idletasks()
+            self.assertEqual(gui.platform_pub_seg.get(), "保存草稿")
+            self.assertIn("保存草稿", gui._studio_platform_cards["xhs"][3].cget("text"))
+
+            # Saving persists the public flags; the draft boxes add no second
+            # source of truth.
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = os.path.join(tmp, "settings.json")
+                with patch.object(autosub_gui, "SETTINGS_FILE", cfg):
+                    self.assertTrue(gui.save_settings(silent=True))
+                with open(cfg, "r", encoding="utf-8") as fh:
+                    saved = json.load(fh)
+            self.assertFalse(saved["bili_public"])
+            self.assertFalse(saved["wechat_public"])
+            self.assertFalse(saved["xhs_public"])
+            self.assertNotIn("draft_all", saved)
+        finally:
+            root.destroy()
+            Style.instance = None
+
     def test_timeline_settles_when_the_run_finishes(self):
         root, gui = self._build_studio()
         try:
